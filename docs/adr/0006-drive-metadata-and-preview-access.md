@@ -21,8 +21,11 @@ We also want to preserve exact GPS coordinates (when present in camera EXIF) to 
    - Never expose GPS coordinates, location clusters, filenames, paths, or Drive IDs in `stats/library` or in this public Git repository.
    - `firestore.rules` restricts `files/{driveFileId}` reads and writes strictly to allowlisted accounts.
 
-3. **Authenticated browser-side previews (zero Firebase bandwidth):**
-   - Phase 2+ authenticated UI will offer an optional client-side Google OAuth `drive.readonly` grant so the browser fetches thumbnails and previews directly from Google Drive APIs, avoiding any server-side proxy or Firebase Storage/Hosting transfer cost.
+3. **Zero-OAuth browser previews (no full-Drive scope requested):**
+   - Google Drive does not offer a single-folder `drive.readonly` OAuth scope for user sign-in (`drive.readonly` grants read access to the entire personal Drive).
+   - Therefore, `photo-gc.web.app` requests **basic Firebase Sign-In only** (email/identity — zero Google Drive OAuth permissions).
+   - Inside the authenticated File Detail Drawer, previews embed Google Drive's standard `/file/d/{id}/preview` iframe alongside an **Open in Google Drive** link, relying strictly on the user's normal browser session with zero Firebase Hosting bandwidth.
+   - A future optional folder-scoped thumbnail proxy (powered by `indexer@photo-gc.iam.gserviceaccount.com`) or isolated `kreier.sync@gmail.com` access can be evaluated later if inline grid thumbnails are needed.
    - Never commit or host real catalog snapshots (JSON/SQLite) in `public/` or GitHub Pages.
 
 ## Consequences

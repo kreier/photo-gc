@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.3.2";
+  const APP_VERSION = "0.4.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -268,54 +268,15 @@
     }
 
     /**
-     * Fetch Drive preview metadata directly from Google Drive API v3 using the
-     * user's short-lived in-memory OAuth `drive.readonly` token (0 Firebase bytes).
+     * Build zero-OAuth Google Drive preview & viewer URLs.
+     * Uses the user's normal Google browser session — requests NO Drive OAuth scopes.
      */
-    async fetchDrivePreview(driveFileId, accessToken) {
-      if (!accessToken) return { status: "no_token" };
-      const url =
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}` +
-        `?fields=id,thumbnailLink,webViewLink,mimeType,size&supportsAllDrives=true`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (res.status === 401) return { status: "expired", code: 401 };
-      if (!res.ok) {
-        let detail = "";
-        try {
-          const errJson = await res.json();
-          detail = errJson?.error?.message || "";
-        } catch (_) {}
-        return { status: "error", code: res.status, detail };
-      }
-      const data = await res.json();
-      const rawThumb = data.thumbnailLink || null;
+    getDriveUrls(driveFileId) {
+      const encoded = encodeURIComponent(driveFileId);
       return {
-        status: "ok",
-        rawThumbnailLink: rawThumb,
-        thumbnailLink: rawThumb,
-        webViewLink: data.webViewLink || null,
-        mimeType: data.mimeType || "",
-        sizeBytes: Number(data.size || 0),
+        previewUrl: `https://drive.google.com/file/d/${encoded}/preview`,
+        viewUrl: `https://drive.google.com/file/d/${encoded}/view`,
       };
-    }
-
-    /**
-     * Fallback: download image bytes directly via Drive API with Bearer token
-     * as a Blob URL when Google's lh3 thumbnail hotlink fails (e.g. cookies/CORS).
-     */
-    async fetchDriveMediaBlobUrl(driveFileId, accessToken, mimeType) {
-      if (!accessToken) return null;
-      const url =
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}` +
-        `?alt=media&supportsAllDrives=true`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      const typed = mimeType && !blob.type ? new Blob([blob], { type: mimeType }) : blob;
-      return URL.createObjectURL(typed);
     }
   }
 
