@@ -7,10 +7,10 @@ service cloud.firestore {
     }
 
     // Restrict management access to explicitly allowlisted accounts.
-    // Add your primary Google account email here alongside kreier.sync@gmail.com.
     function isAuthorizedUser() {
       return isSignedIn() && request.auth.token.email in [
-        "kreier.sync@gmail.com"
+        "kreier.sync@gmail.com",
+        "matthias.kreier@gmail.com"
       ];
     }
 
