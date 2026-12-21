@@ -478,6 +478,22 @@ pre.json-box {
   background: #020617;
 }
 
+.thumb-sm {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.file-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
 .form-stack {
   display: flex;
   flex-direction: column;

@@ -7,6 +7,7 @@
 (function (global) {
   "use strict";
 
+  const APP_VERSION = "0.3.1";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -274,26 +275,52 @@
       if (!accessToken) return { status: "no_token" };
       const url =
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}` +
-        `?fields=id,thumbnailLink,webViewLink,mimeType&supportsAllDrives=true`;
+        `?fields=id,thumbnailLink,webViewLink,mimeType,size&supportsAllDrives=true`;
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      if (res.status === 401) return { status: "expired" };
-      if (!res.ok) return { status: "error", code: res.status };
-      const data = await res.json();
-      let thumb = data.thumbnailLink || null;
-      if (thumb && /=s\d+$/.test(thumb)) {
-        thumb = thumb.replace(/=s\d+$/, "=s720");
+      if (res.status === 401) return { status: "expired", code: 401 };
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const errJson = await res.json();
+          detail = errJson?.error?.message || "";
+        } catch (_) {}
+        return { status: "error", code: res.status, detail };
       }
+      const data = await res.json();
+      const rawThumb = data.thumbnailLink || null;
       return {
         status: "ok",
-        thumbnailLink: thumb,
+        rawThumbnailLink: rawThumb,
+        thumbnailLink: rawThumb,
         webViewLink: data.webViewLink || null,
+        mimeType: data.mimeType || "",
+        sizeBytes: Number(data.size || 0),
       };
+    }
+
+    /**
+     * Fallback: download image bytes directly via Drive API with Bearer token
+     * as a Blob URL when Google's lh3 thumbnail hotlink fails (e.g. cookies/CORS).
+     */
+    async fetchDriveMediaBlobUrl(driveFileId, accessToken, mimeType) {
+      if (!accessToken) return null;
+      const url =
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}` +
+        `?alt=media&supportsAllDrives=true`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const typed = mimeType && !blob.type ? new Blob([blob], { type: mimeType }) : blob;
+      return URL.createObjectURL(typed);
     }
   }
 
   global.PhotoGcCatalog = {
+    APP_VERSION,
     CatalogClient,
     formatBytes,
     formatTimestamp,

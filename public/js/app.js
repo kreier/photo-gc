@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const { CatalogClient, formatBytes, formatTimestamp, parseTagList } = window.PhotoGcCatalog;
+  const { APP_VERSION, CatalogClient, formatBytes, formatTimestamp, parseTagList } = window.PhotoGcCatalog;
 
   function esc(val) {
     return String(val ?? "")
@@ -58,6 +58,10 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     const readsEl = document.getElementById("readsPill");
+    const appVersionEl = document.getElementById("appVersion");
+    const footerVersionEl = document.getElementById("footerVersion");
+    if (appVersionEl) appVersionEl.textContent = `v${APP_VERSION}`;
+    if (footerVersionEl) footerVersionEl.textContent = `photo-gc v${APP_VERSION}`;
     const authBtn = document.getElementById("authBtn");
     const userEmailEl = document.getElementById("userEmail");
     const statsBanner = document.getElementById("statsBanner");
@@ -93,6 +97,7 @@
     const state = {
       authorized: false,
       driveToken: null, // Strictly in-memory OAuth access token for Drive previews.
+      previewCache: new Map(), // driveFileId -> preview result / blobUrl
       activeTab: "overview",
       stats: null,
       folders: [],
@@ -119,7 +124,9 @@
     connectDriveBtn.addEventListener("click", async () => {
       if (state.driveToken) {
         state.driveToken = null;
+        state.previewCache.clear();
         updateDriveStatusUi();
+        if (state.activeTab === "files") drawFilesView();
         return;
       }
       try {
@@ -134,6 +141,7 @@
         }
         state.driveToken = token;
         updateDriveStatusUi();
+        if (state.activeTab === "files") drawFilesView();
       } catch (err) {
         drivePreviewStatus.textContent = `Drive connect failed: ${err.message}`;
       }
@@ -335,24 +343,58 @@
           `
         );
 
-        // Fetch live Drive thumbnail asynchronously if connected.
+        // Fetch live Drive thumbnail asynchronously if connected, with Bearer-blob fallback & diagnostics.
         if (state.driveToken) {
-          catalog.fetchDrivePreview(driveFileId, state.driveToken).then((preview) => {
+          const loadDetailPreview = async () => {
             const slot = document.getElementById("previewSlot");
             if (!slot) return;
-            if (preview.status === "expired") {
-              state.driveToken = null;
-              updateDriveStatusUi();
-              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Drive preview token expired — reconnect above.</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
-              return;
-            }
-            if (preview.status === "ok" && preview.thumbnailLink) {
+            try {
+              const preview = await catalog.fetchDrivePreview(driveFileId, state.driveToken);
+              if (preview.status === "expired") {
+                state.driveToken = null;
+                updateDriveStatusUi();
+                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Drive preview token expired (HTTP 401) — click Connect Drive previews again.</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+                return;
+              }
+              if (preview.status === "error") {
+                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Drive API HTTP ${esc(preview.code)}${preview.detail ? `: ${esc(preview.detail)}` : ""}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+                return;
+              }
               const viewUrl = preview.webViewLink || driveUrl;
-              slot.innerHTML = `<img src="${esc(preview.thumbnailLink)}" alt="${esc(effectiveTitle)}" class="preview-img" referrerpolicy="no-referrer" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
-            } else {
-              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">No thumbnail returned by Drive.</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+              const fallbackToBlob = async (reason) => {
+                const isImage = (f.mimeType || preview.mimeType || "").startsWith("image/");
+                const sizeOk = (f.sizeBytes || preview.sizeBytes || 0) <= 10 * 1024 * 1024;
+                if (isImage && sizeOk && state.driveToken) {
+                  slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Loading image via Drive API…</span>`;
+                  const blobUrl = await catalog.fetchDriveMediaBlobUrl(
+                    driveFileId,
+                    state.driveToken,
+                    f.mimeType || preview.mimeType
+                  );
+                  if (blobUrl) {
+                    slot.innerHTML = `<img src="${blobUrl}" alt="${esc(effectiveTitle)}" class="preview-img" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+                    return;
+                  }
+                }
+                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">${esc(reason)}</span><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+              };
+
+              if (preview.thumbnailLink) {
+                slot.innerHTML = `<img id="drawerPreviewImg" src="${esc(preview.thumbnailLink)}" alt="${esc(effectiveTitle)}" class="preview-img" referrerpolicy="no-referrer" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+                const imgEl = document.getElementById("drawerPreviewImg");
+                if (imgEl) {
+                  imgEl.addEventListener("error", () => {
+                    fallbackToBlob("Drive thumbnail URL blocked by browser/CORS — tap link below to view.");
+                  }, { once: true });
+                }
+              } else {
+                await fallbackToBlob("No thumbnail generated by Drive yet for this file.");
+              }
+            } catch (err) {
+              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Preview error: ${esc(err.message)}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
             }
-          }).catch(() => {});
+          };
+          loadDetailPreview();
         }
 
         // Save manual overrides (1 write, never mutates extracted EXIF).
@@ -578,28 +620,40 @@
 
       const rowsDesktop = state.files.items
         .map(
-          (f) => `
+          (f) => {
+            const fid = f.driveFileId || f.id;
+            const thumb = state.driveToken
+              ? `<img class="thumb-sm" data-thumb-id="${esc(fid)}" alt="" referrerpolicy="no-referrer" />`
+              : "";
+            return `
           <tr>
-            <td><button class="link-btn" data-file-id="${esc(f.driveFileId || f.id)}">${esc(f.manual?.title || f.name)}</button><div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div></td>
+            <td><div class="file-cell">${thumb}<div><button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button><div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div></div></div></td>
             <td>${stateBadge(f.state)}</td>
             <td>${esc(f.ext || "")}</td>
             <td>${esc(formatBytes(f.sizeBytes))}</td>
             <td>${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")}</td>
             <td>${f.hasGps ? `<span class="badge ok">GPS</span>` : `<span class="muted">—</span>`}</td>
-          </tr>`
+          </tr>`;
+          }
         )
         .join("");
 
       const cardsMobile = state.files.items
         .map(
-          (f) => `
+          (f) => {
+            const fid = f.driveFileId || f.id;
+            const thumb = state.driveToken
+              ? `<img class="thumb-sm" data-thumb-id="${esc(fid)}" alt="" referrerpolicy="no-referrer" />`
+              : "";
+            return `
           <div class="item-card">
-            <div class="item-row">
-              <button class="link-btn" data-file-id="${esc(f.driveFileId || f.id)}">${esc(f.manual?.title || f.name)}</button>
+            <div class="file-cell" style="justify-content:space-between;">
+              <div class="file-cell" style="min-width:0;">${thumb}<button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button></div>
               ${stateBadge(f.state)}
             </div>
             <div class="muted" style="font-size:0.78rem;">${esc(formatBytes(f.sizeBytes))} &middot; ${esc(f.ext || "")} &middot; ${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")} ${f.hasGps ? "&middot; GPS" : ""}</div>
-          </div>`
+          </div>`;
+          }
         )
         .join("");
 
@@ -647,6 +701,47 @@
       viewContent.querySelectorAll("[data-file-id]").forEach((btn) => {
         btn.addEventListener("click", () => showFileDetail(btn.dataset.fileId));
       });
+      if (state.driveToken) {
+        const imgs = Array.from(viewContent.querySelectorAll("img[data-thumb-id]"));
+        const loadThumb = async (imgEl) => {
+          const id = imgEl.dataset.thumbId;
+          if (!id || !state.driveToken || imgEl.dataset.loaded) return;
+          imgEl.dataset.loaded = "1";
+          if (state.previewCache.has(id)) {
+            const cached = state.previewCache.get(id);
+            if (cached) imgEl.src = cached;
+            return;
+          }
+          try {
+            const p = await catalog.fetchDrivePreview(id, state.driveToken);
+            if (p.status === "ok" && p.thumbnailLink) {
+              state.previewCache.set(id, p.thumbnailLink);
+              imgEl.src = p.thumbnailLink;
+            } else {
+              state.previewCache.set(id, null);
+              if (p.status === "expired") {
+                state.driveToken = null;
+                updateDriveStatusUi();
+              }
+            }
+          } catch (_) {
+            state.previewCache.set(id, null);
+          }
+        };
+        if ("IntersectionObserver" in window) {
+          const observer = new IntersectionObserver((entries, obs) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                obs.unobserve(entry.target);
+                loadThumb(entry.target);
+              }
+            }
+          }, { rootMargin: "120px" });
+          imgs.forEach((img) => observer.observe(img));
+        } else {
+          imgs.slice(0, 20).forEach(loadThumb);
+        }
+      }
       const more = document.getElementById("loadMoreFiles");
       if (more) more.addEventListener("click", () => loadFilesPage(true));
     }
