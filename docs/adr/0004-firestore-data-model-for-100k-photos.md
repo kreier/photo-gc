@@ -1,6 +1,6 @@
 # ADR-0004: Quota-Aware Firestore Data Model for 100k+ Photos
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0005](0005-photo-file-version-firestore-model.md)
 - **Date:** 2026-12-21
 
 ## Context

@@ -33,13 +33,20 @@ See the [Architecture Decision Records](docs/adr/README.md) and the [Project Doc
 │       ├── 0001-firebase-spark-plan-architecture.md
 │       ├── 0002-google-drive-service-account-and-sync-account.md
 │       ├── 0003-public-stats-and-authenticated-workspace.md
-│       └── 0004-firestore-data-model-for-100k-photos.md
+│       ├── 0004-firestore-data-model-for-100k-photos.md
+│       ├── 0005-photo-file-version-firestore-model.md
+│       └── 0006-drive-metadata-and-preview-access.md
+├── src/photo_gc/               # Python Google Drive indexer (Phase 1)
+├── tests/                      # Synthetic unittest suite (no real Drive required)
+├── public/                     # Static frontend deployed to photo-gc.web.app
 ├── AGENTS.md                   # Instructions for AI coding agents
+├── pyproject.toml              # Python packaging & optional Drive/Firebase extras
+├── requirements.txt            # Convenience dependencies for local Drive/Firebase sync
 ├── .env.example                # Example environment variables for local sync/dev
 ├── .firebaserc                 # Firebase project alias (photo-gc)
 ├── firebase.json               # Firebase Hosting & Firestore configuration
 ├── firestore.indexes.json      # Firestore composite indexes
-├── firestore.rules             # Security rules (public stats, private library)
+├── firestore.rules             # Security rules (public stats/library only, private catalog)
 └── README.md
 ```
 

@@ -14,19 +14,58 @@ service cloud.firestore {
       ];
     }
 
-    // Public pre-aggregated library statistics (ADR-0003).
+    // Public pre-aggregated library statistics ONLY (ADR-0003, ADR-0005).
     // Updated out-of-band by the Drive sync worker via Firebase Admin SDK.
-    match /stats/{docId} {
+    // Must never contain filenames, Drive IDs, paths, or GPS coordinates.
+    match /stats/library {
       allow read: if true;
       allow write: if false;
     }
 
-    // Private photo library, folder tree, categories, and queued operations.
-    match /photos/{photoId} {
+    // Private sync watermarks and Drive changes.list tokens.
+    match /syncState/{rootId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    // Private catalog, scan history, findings, provenance, and safe operation queue (ADR-0005).
+    match /scanRoots/{rootId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /scanRuns/{runId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /scanEvents/{eventId} {
       allow read, write: if isAuthorizedUser();
     }
 
     match /folders/{folderId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /files/{driveFileId} {
+      allow read, write: if isAuthorizedUser();
+
+      match /versions/{versionId} {
+        allow read, write: if isAuthorizedUser();
+      }
+    }
+
+    // Lazily materialized logical Photo records (ADR-0005).
+    match /photos/{photoId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /findings/{findingId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /derivations/{derivationId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /duplicateGroups/{sha256} {
       allow read, write: if isAuthorizedUser();
     }
 

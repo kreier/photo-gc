@@ -1,0 +1,5 @@
+# Optional runtime dependencies for real Google Drive + Firestore sync.
+# Core indexer logic and synthetic unit tests use Python standard library only.
+google-api-python-client>=2.120.0
+google-auth>=2.29.0
+firebase-admin>=6.5.0

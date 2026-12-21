@@ -135,6 +135,22 @@ token.json
 *.pem
 *.key
 
+# Python tooling & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local private catalog dumps & state (never commit personal metadata)
+*.db
+*.sqlite
+*.sqlite3
+.photo-gc-state/
+catalog*.json
+dry-run*.json
+
 # TernJS port file
 .tern-port
 

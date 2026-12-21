@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photo-gc"
+version = "0.1.0"
+description = "Deterministic Google Drive photo indexer and quota-aware Firestore sync for photo-gc"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+drive = [
+  "google-api-python-client>=2.120.0",
+  "google-auth>=2.29.0",
+]
+firebase = [
+  "firebase-admin>=6.5.0",
+]
+sync = [
+  "google-api-python-client>=2.120.0",
+  "google-auth>=2.29.0",
+  "firebase-admin>=6.5.0",
+]
+
+[project.scripts]
+photo-gc = "photo_gc.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

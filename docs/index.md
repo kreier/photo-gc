@@ -23,11 +23,13 @@ All key architectural choices are documented as Architecture Decision Records (A
 - [ADR-0001: Firebase Spark Plan Architecture](adr/0001-firebase-spark-plan-architecture.md)
 - [ADR-0002: Google Drive Service Account and Dedicated Sync Account](adr/0002-google-drive-service-account-and-sync-account.md)
 - [ADR-0003: Public Library Statistics and Authenticated Workspace](adr/0003-public-stats-and-authenticated-workspace.md)
-- [ADR-0004: Quota-Aware Firestore Data Model for 100k+ Photos](adr/0004-firestore-data-model-for-100k-photos.md)
+- [ADR-0004: Quota-Aware Firestore Data Model for 100k+ Photos](adr/0004-firestore-data-model-for-100k-photos.md) *(superseded by ADR-0005)*
+- [ADR-0005: Lazy Photo-File-Version Firestore Data Model](adr/0005-photo-file-version-firestore-model.md)
+- [ADR-0006: Google Drive Metadata Indexing, Exact GPS Storage, and Browser Previews](adr/0006-drive-metadata-and-preview-access.md)
 
 ## Roadmap
 
-1. **Foundation & Docs** *(Current)*: Repository structure, ADRs, Firebase Spark configuration, and GitHub Pages documentation.
-2. **Drive Indexer (Service Account)**: Incremental scanner that indexes the shared Google Drive folder tree and writes `stats/library`, `folders/`, and `photos/` to Firestore.
-3. **Public Stats & Auth UI (`photo-gc.web.app`)**: Static SPA on Firebase Hosting showing public stats and gated photo organization tools.
-4. **Write & Move Operations (`kreier.sync@gmail.com`)**: OAuth2 worker/integration for moving, categorizing, and creating files in Google Drive.
+1. **Foundation & Docs** *(Done)*: Repository structure, ADRs, Firebase Spark configuration, and GitHub Pages documentation.
+2. **Drive Indexer (Service Account)** *(In progress)*: Deterministic scanner (`src/photo_gc/`) using Drive API v3 server-computed checksums & EXIF metadata, writing `stats/library`, `syncState/`, `scanRoots/`, `scanRuns/`, `scanEvents/`, `folders/`, `files/`, lazy `photos/`, `findings/`, and `duplicateGroups/`.
+3. **Public Stats & Data Inspector UI (`photo-gc.web.app`)**: Mobile-friendly web app on Firebase Hosting showing public stats and authenticated read-only inspection, Drive previews, and metadata overrides.
+4. **Write & Move Operations (`kreier.sync@gmail.com`)**: OAuth2 worker/integration for safe approve → quarantine → verify move and organization workflows in Google Drive.

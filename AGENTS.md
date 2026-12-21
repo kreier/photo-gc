@@ -24,16 +24,18 @@ Instructions and architectural guardrails for AI coding agents working in `photo
    - Never expose individual file IDs, filenames, paths, or thumbnails to unauthenticated users in `firestore.rules`.
 
 4. **Security & Secrets**
-   - Never commit service account JSON keys, OAuth `credentials.json`, `token.json`, or `.env` files.
-   - Keep `firestore.rules` strict: public read is allowed **only** on `stats/{docId}`.
+   - Never commit service account JSON keys, OAuth `credentials.json`, `token.json`, `.env` files, or private catalog exports (`*.db`, `*.sqlite`, `catalog*.json`).
+   - Keep `firestore.rules` strict: public read is allowed **only** on `stats/library`. Private metadata (including exact GPS coordinates and `syncState`) must stay strictly behind the authorized email allowlist.
 
 ## Repository Layout
 
 - `docs/adr/` — Architecture Decision Records (MADR-lite format). Read these before making structural changes, and add a new ADR when introducing significant architectural decisions.
 - `docs/` — Project documentation published to GitHub Pages via `.github/workflows/pages.yml`.
+- `src/photo_gc/` — Deterministic Python Google Drive indexer & quota-aware Firestore writer.
+- `tests/` — Synthetic unit tests (zero Drive/Firebase credentials required).
 - `.github/workflows/` — CI/CD workflows (GitHub Pages deployment, future lint/test/sync workflows).
 - `firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json` — Firebase Spark configuration.
-- `public/` (to be built/populated) — Static frontend deployed to `photo-gc.web.app`.
+- `public/` — Static frontend deployed to `photo-gc.web.app`.
 
 ## Working Conventions
 
