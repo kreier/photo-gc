@@ -121,6 +121,22 @@
       }
     }
 
+    async function connectDrivePreviews() {
+      const provider = new firebase.auth.GoogleAuthProvider();
+      provider.addScope("https://www.googleapis.com/auth/drive.readonly");
+      const result = auth.currentUser
+        ? await auth.currentUser.reauthenticateWithPopup(provider)
+        : await auth.signInWithPopup(provider);
+      const token = result?.credential?.accessToken || null;
+      if (!token) {
+        throw new Error("Google did not return an OAuth access token.");
+      }
+      state.driveToken = token;
+      updateDriveStatusUi();
+      if (state.activeTab === "files") drawFilesView();
+      return token;
+    }
+
     connectDriveBtn.addEventListener("click", async () => {
       if (state.driveToken) {
         state.driveToken = null;
@@ -130,18 +146,7 @@
         return;
       }
       try {
-        const provider = new firebase.auth.GoogleAuthProvider();
-        provider.addScope("https://www.googleapis.com/auth/drive.readonly");
-        const result = auth.currentUser
-          ? await auth.currentUser.reauthenticateWithPopup(provider)
-          : await auth.signInWithPopup(provider);
-        const token = result?.credential?.accessToken || null;
-        if (!token) {
-          throw new Error("Google did not return an OAuth access token.");
-        }
-        state.driveToken = token;
-        updateDriveStatusUi();
-        if (state.activeTab === "files") drawFilesView();
+        await connectDrivePreviews();
       } catch (err) {
         drivePreviewStatus.textContent = `Drive connect failed: ${err.message}`;
       }
@@ -250,9 +255,12 @@
           effectiveTitle,
           `
           <div id="previewSlot" class="preview-box">
-            <span class="muted" style="font-size:0.8rem;">
-              ${state.driveToken ? "Loading Drive preview…" : "Connect Drive previews above to show thumbnails directly from Google (0 Firebase bandwidth)."}
-            </span>
+            ${
+              state.driveToken
+                ? `<span class="muted" style="font-size:0.8rem;">Loading Drive preview…</span>`
+                : `<button id="drawerConnectDriveBtn" type="button">Load preview from Google Drive</button>
+                   <span class="muted" style="font-size:0.76rem;">Grants temporary read-only preview access in this tab (0 Firebase bandwidth).</span>`
+            }
             <a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>
           </div>
           <div class="chip-row">
@@ -344,57 +352,79 @@
         );
 
         // Fetch live Drive thumbnail asynchronously if connected, with Bearer-blob fallback & diagnostics.
-        if (state.driveToken) {
-          const loadDetailPreview = async () => {
-            const slot = document.getElementById("previewSlot");
-            if (!slot) return;
-            try {
-              const preview = await catalog.fetchDrivePreview(driveFileId, state.driveToken);
-              if (preview.status === "expired") {
-                state.driveToken = null;
-                updateDriveStatusUi();
-                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Drive preview token expired (HTTP 401) — click Connect Drive previews again.</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
-                return;
-              }
-              if (preview.status === "error") {
-                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Drive API HTTP ${esc(preview.code)}${preview.detail ? `: ${esc(preview.detail)}` : ""}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
-                return;
-              }
-              const viewUrl = preview.webViewLink || driveUrl;
-              const fallbackToBlob = async (reason) => {
-                const isImage = (f.mimeType || preview.mimeType || "").startsWith("image/");
-                const sizeOk = (f.sizeBytes || preview.sizeBytes || 0) <= 10 * 1024 * 1024;
-                if (isImage && sizeOk && state.driveToken) {
-                  slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Loading image via Drive API…</span>`;
-                  const blobUrl = await catalog.fetchDriveMediaBlobUrl(
-                    driveFileId,
-                    state.driveToken,
-                    f.mimeType || preview.mimeType
-                  );
-                  if (blobUrl) {
-                    slot.innerHTML = `<img src="${blobUrl}" alt="${esc(effectiveTitle)}" class="preview-img" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
-                    return;
-                  }
-                }
-                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">${esc(reason)}</span><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
-              };
-
-              if (preview.thumbnailLink) {
-                slot.innerHTML = `<img id="drawerPreviewImg" src="${esc(preview.thumbnailLink)}" alt="${esc(effectiveTitle)}" class="preview-img" referrerpolicy="no-referrer" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
-                const imgEl = document.getElementById("drawerPreviewImg");
-                if (imgEl) {
-                  imgEl.addEventListener("error", () => {
-                    fallbackToBlob("Drive thumbnail URL blocked by browser/CORS — tap link below to view.");
-                  }, { once: true });
-                }
-              } else {
-                await fallbackToBlob("No thumbnail generated by Drive yet for this file.");
-              }
-            } catch (err) {
-              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Preview error: ${esc(err.message)}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+        const loadDetailPreview = async () => {
+          const slot = document.getElementById("previewSlot");
+          if (!slot || !state.driveToken) return;
+          try {
+            const preview = await catalog.fetchDrivePreview(driveFileId, state.driveToken);
+            if (preview.status === "expired") {
+              state.driveToken = null;
+              updateDriveStatusUi();
+              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Drive preview token expired (HTTP 401) — reconnect below.</span><button id="drawerConnectDriveBtn" type="button">Reconnect Drive previews</button><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+              const rb = document.getElementById("drawerConnectDriveBtn");
+              if (rb) rb.addEventListener("click", handleDrawerConnect);
+              return;
             }
-          };
+            if (preview.status === "error") {
+              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Drive API HTTP ${esc(preview.code)}${preview.detail ? `: ${esc(preview.detail)}` : ""}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+              return;
+            }
+            const viewUrl = preview.webViewLink || driveUrl;
+            const fallbackToBlob = async (reason) => {
+              const isImage = (f.mimeType || preview.mimeType || "").startsWith("image/");
+              const sizeOk = (f.sizeBytes || preview.sizeBytes || 0) <= 10 * 1024 * 1024;
+              if (isImage && sizeOk && state.driveToken) {
+                slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Loading image via Drive API…</span>`;
+                const blobUrl = await catalog.fetchDriveMediaBlobUrl(
+                  driveFileId,
+                  state.driveToken,
+                  f.mimeType || preview.mimeType
+                );
+                if (blobUrl) {
+                  slot.innerHTML = `<img src="${blobUrl}" alt="${esc(effectiveTitle)}" class="preview-img" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+                  return;
+                }
+              }
+              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">${esc(reason)}</span><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+            };
+
+            if (preview.thumbnailLink) {
+              slot.innerHTML = `<img id="drawerPreviewImg" src="${esc(preview.thumbnailLink)}" alt="${esc(effectiveTitle)}" class="preview-img" referrerpolicy="no-referrer" /><a href="${esc(viewUrl)}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open full image in Google Drive</a>`;
+              const imgEl = document.getElementById("drawerPreviewImg");
+              if (imgEl) {
+                imgEl.addEventListener("error", () => {
+                  fallbackToBlob("Drive thumbnail URL blocked by browser/CORS — tap link below to view.");
+                }, { once: true });
+              }
+            } else {
+              await fallbackToBlob("No thumbnail generated by Drive yet for this file.");
+            }
+          } catch (err) {
+            slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Preview error: ${esc(err.message)}</span><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+          }
+        };
+
+        const handleDrawerConnect = async () => {
+          const slot = document.getElementById("previewSlot");
+          if (slot) slot.innerHTML = `<span class="muted" style="font-size:0.8rem;">Waiting for Google permission popup…</span>`;
+          try {
+            await connectDrivePreviews();
+            await loadDetailPreview();
+          } catch (err) {
+            drivePreviewStatus.textContent = `Drive connect failed: ${err.message}`;
+            if (slot) {
+              slot.innerHTML = `<span class="muted" style="font-size:0.8rem;color:var(--warn);">Could not connect Drive: ${esc(err.message)}</span><button id="drawerConnectDriveBtn" type="button">Try again</button><a href="${driveUrl}" target="_blank" rel="noopener" style="font-size:0.82rem;">Open in Google Drive</a>`;
+              const retryBtn = document.getElementById("drawerConnectDriveBtn");
+              if (retryBtn) retryBtn.addEventListener("click", handleDrawerConnect);
+            }
+          }
+        };
+
+        if (state.driveToken) {
           loadDetailPreview();
+        } else {
+          const dBtn = document.getElementById("drawerConnectDriveBtn");
+          if (dBtn) dBtn.addEventListener("click", handleDrawerConnect);
         }
 
         // Save manual overrides (1 write, never mutates extracted EXIF).
@@ -667,6 +697,7 @@
             <option value="quarantined" ${state.files.filterState === "quarantined" ? "selected" : ""}>Quarantined</option>
             <option value="missing" ${state.files.filterState === "missing" ? "selected" : ""}>Missing</option>
           </select>
+          ${!state.driveToken ? `<button id="filesConnectDriveBtn" type="button" style="font-size:0.78rem;padding:0.35rem 0.65rem;">Show thumbnails</button>` : ""}
           <span class="muted" style="font-size:0.8rem;">Showing ${state.files.items.length} loaded</span>
         </div>
         <div class="table-wrap desktop-only">
@@ -698,6 +729,20 @@
         state.files.filterYear = "";
         loadFilesPage(false);
       });
+      const filesConnectBtn = document.getElementById("filesConnectDriveBtn");
+      if (filesConnectBtn) {
+        filesConnectBtn.addEventListener("click", async () => {
+          filesConnectBtn.disabled = true;
+          filesConnectBtn.textContent = "Connecting…";
+          try {
+            await connectDrivePreviews();
+          } catch (err) {
+            filesConnectBtn.disabled = false;
+            filesConnectBtn.textContent = "Show thumbnails";
+            drivePreviewStatus.textContent = `Drive connect failed: ${err.message}`;
+          }
+        });
+      }
       viewContent.querySelectorAll("[data-file-id]").forEach((btn) => {
         btn.addEventListener("click", () => showFileDetail(btn.dataset.fileId));
       });
