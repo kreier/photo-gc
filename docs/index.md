@@ -30,6 +30,6 @@ All key architectural choices are documented as Architecture Decision Records (A
 ## Roadmap
 
 1. **Foundation & Docs** *(Done)*: Repository structure, ADRs, Firebase Spark configuration, and GitHub Pages documentation.
-2. **Drive Indexer (Service Account)** *(In progress)*: Deterministic scanner (`src/photo_gc/`) using Drive API v3 server-computed checksums & EXIF metadata, writing `stats/library`, `syncState/`, `scanRoots/`, `scanRuns/`, `scanEvents/`, `folders/`, `files/`, lazy `photos/`, `findings/`, and `duplicateGroups/`.
-3. **Public Stats & Data Inspector UI (`photo-gc.web.app`)**: Mobile-friendly web app on Firebase Hosting showing public stats and authenticated read-only inspection, Drive previews, and metadata overrides.
-4. **Write & Move Operations (`kreier.sync@gmail.com`)**: OAuth2 worker/integration for safe approve → quarantine → verify move and organization workflows in Google Drive.
+2. **Drive Indexer (Service Account)** *(Done)*: Deterministic scanner (`src/photo_gc/`) using Drive API v3 server-computed checksums & EXIF metadata, writing `stats/library`, `syncState/`, `scanRoots/`, `scanRuns/`, `scanEvents/`, `folders/`, `files/`, lazy `photos/`, `findings/`, and `duplicateGroups/`. Includes `--no-initial-discovery-events` for bulk 100k+ imports.
+3. **Public Stats, Previews & Data Inspector UI (`photo-gc.web.app`)** *(Done)*: Mobile-friendly PWA on Firebase Hosting with aggregate charts, 9-tab Data Inspector, in-memory OAuth `drive.readonly` thumbnails, manual metadata overrides, and private GPS location clusters.
+4. **Safe Write & Move Operations (`kreier.sync@gmail.com`)** *(Done — awaiting OAuth bootstrap)*: `photo-gc auth-oauth` + `photo-gc apply-ops` worker enforcing `pending → approved → execute → verify SHA-256` with reversible `_quarantine/` moves and explicit refusal of permanent deletion.

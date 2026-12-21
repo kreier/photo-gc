@@ -3,3 +3,5 @@
 google-api-python-client>=2.120.0
 google-auth>=2.29.0
 firebase-admin>=6.5.0
+# Optional for one-time `photo-gc auth-oauth` bootstrap (kreier.sync@gmail.com):
+# google-auth-oauthlib>=1.2.0

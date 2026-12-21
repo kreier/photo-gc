@@ -91,16 +91,24 @@
     <div id="authNotice" class="banner hidden"></div>
 
     <section id="workspace" class="hidden" aria-label="Authenticated Data Inspector">
-      <div class="section-heading" style="margin-top:0.5rem;">
-        <span>Data Inspector</span>
-        <span class="badge ok">Authorized</span>
+      <div class="section-heading" style="margin-top:0.5rem;flex-wrap:wrap;">
+        <div class="chip-row" style="align-items:center;">
+          <span>Data Inspector</span>
+          <span class="badge ok">Authorized</span>
+        </div>
+        <div class="chip-row" style="align-items:center;">
+          <span id="drivePreviewStatus" class="muted" style="font-size:0.78rem;"></span>
+          <button id="connectDriveBtn" class="secondary" type="button" style="font-size:0.78rem;padding:0.32rem 0.65rem;">Connect Drive previews</button>
+        </div>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="Inspector sections">
         <button class="tab-btn active" type="button" data-tab="overview">Overview</button>
         <button class="tab-btn" type="button" data-tab="folders">Folders</button>
         <button class="tab-btn" type="button" data-tab="files">Files</button>
+        <button class="tab-btn" type="button" data-tab="locations">Locations</button>
         <button class="tab-btn" type="button" data-tab="duplicates">Duplicates</button>
+        <button class="tab-btn" type="button" data-tab="operations">Operations</button>
         <button class="tab-btn" type="button" data-tab="findings">Findings</button>
         <button class="tab-btn" type="button" data-tab="runs">Scan Runs</button>
         <button class="tab-btn" type="button" data-tab="events">Events</button>

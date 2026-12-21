@@ -1,11 +1,13 @@
 /**
- * Decoupled Firestore data-access & formatting layer for photo-gc.
+ * Decoupled Firestore + Drive-preview data layer for photo-gc.
  * Keeping all queries here makes a future React/TypeScript migration straightforward.
  *
- * Tracks session Firestore reads so Spark quota usage stays transparent.
+ * Tracks session Firestore reads and writes so Spark quota usage stays transparent.
  */
 (function (global) {
   "use strict";
+
+  const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
@@ -28,16 +30,33 @@
     return Number.isNaN(d.getTime()) ? String(val) : d.toLocaleString();
   }
 
+  function parseTagList(raw) {
+    return Array.from(
+      new Set(
+        String(raw || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+  }
+
   class CatalogClient {
-    constructor(db, onReadCount) {
+    constructor(db, onUsage) {
       this.db = db;
       this.readCount = 0;
-      this.onReadCount = onReadCount || function () {};
+      this.writeCount = 0;
+      this.onUsage = onUsage || function () {};
     }
 
     _recordReads(n) {
       this.readCount += Math.max(0, n);
-      this.onReadCount(this.readCount);
+      this.onUsage(this.readCount, this.writeCount);
+    }
+
+    _recordWrites(n) {
+      this.writeCount += Math.max(0, n);
+      this.onUsage(this.readCount, this.writeCount);
     }
 
     async fetchPublicStats() {
@@ -47,7 +66,6 @@
     }
 
     async checkAuthorized() {
-      // Lightweight allowlist check against private scanRoots (max 1 read).
       const snap = await this.db.collection("scanRoots").limit(1).get();
       this._recordReads(Math.max(1, snap.size));
       return true;
@@ -80,7 +98,6 @@
     async fetchFiles({ state = "all", parentId = "", year = "", cursor = null, pageSize = 50 } = {}) {
       let query = this.db.collection("files");
 
-      // Match composite indexes defined in firestore.indexes.json.
       if (parentId) {
         query = query.where("parentId", "==", parentId);
       } else if (year) {
@@ -104,6 +121,20 @@
       return { items, nextCursor };
     }
 
+    async fetchGeotaggedFiles({ cursor = null, pageSize = 100 } = {}) {
+      let query = this.db
+        .collection("files")
+        .where("hasGps", "==", true)
+        .orderBy("takenAt", "desc")
+        .limit(pageSize);
+      if (cursor) query = query.startAfter(cursor);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+      return { items, nextCursor };
+    }
+
     async fetchFileById(driveFileId) {
       const snap = await this.db.collection("files").doc(driveFileId).get();
       this._recordReads(1);
@@ -114,6 +145,23 @@
       const snap = await this.db.collection("photos").doc(photoId).get();
       this._recordReads(1);
       return snap.exists ? { id: snap.id, ...snap.data() } : null;
+    }
+
+    async updateFileManualMetadata(driveFileId, { tags, categories, manual }) {
+      const now = new Date().toISOString();
+      const payload = {
+        tags: Array.isArray(tags) ? tags : parseTagList(tags),
+        categories: Array.isArray(categories) ? categories : parseTagList(categories),
+        manual: {
+          title: (manual?.title || "").trim() || null,
+          notes: (manual?.notes || "").trim() || null,
+          takenAt: (manual?.takenAt || "").trim() || null,
+          updatedAt: now,
+        },
+      };
+      await this.db.collection("files").doc(driveFileId).set(payload, { merge: true });
+      this._recordWrites(1);
+      return payload;
     }
 
     async fetchDuplicates({ cursor = null, pageSize = 50 } = {}) {
@@ -160,11 +208,95 @@
       const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
       return { items, nextCursor };
     }
+
+    async fetchOperations({ status = "all", cursor = null, pageSize = 50 } = {}) {
+      let query = this.db.collection("operations");
+      if (status !== "all") {
+        query = query.where("status", "==", status).orderBy("createdAt", "asc");
+      } else {
+        query = query.orderBy("createdAt", "desc");
+      }
+      query = query.limit(pageSize);
+      if (cursor) query = query.startAfter(cursor);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+      return { items, nextCursor };
+    }
+
+    async queueOperation(op) {
+      const type = String(op.type || "").toLowerCase();
+      if (!SAFE_OP_TYPES.has(type)) {
+        throw new Error(`Unsupported or unsafe operation type: ${type}`);
+      }
+      const now = new Date().toISOString();
+      const doc = {
+        type,
+        status: op.status === "approved" ? "approved" : "pending",
+        driveFileId: String(op.driveFileId),
+        fromParentId: op.fromParentId || "",
+        fromRelPath: op.fromRelPath || "",
+        fromName: op.fromName || "",
+        expectedSha256: op.expectedSha256 || null,
+        targetParentId: op.targetParentId || null,
+        targetRelPath: op.targetRelPath || null,
+        targetName: op.targetName || null,
+        previousParentId: op.previousParentId || null,
+        previousName: op.previousName || null,
+        restoreState: op.restoreState || null,
+        reason: op.reason || "",
+        createdAt: now,
+        updatedAt: now,
+      };
+      const ref = await this.db.collection("operations").add(doc);
+      this._recordWrites(1);
+      return { id: ref.id, ...doc };
+    }
+
+    async updateOperationStatus(opId, status) {
+      const allowed = new Set(["pending", "approved", "cancelled"]);
+      if (!allowed.has(status)) {
+        throw new Error(`Invalid UI status transition: ${status}`);
+      }
+      await this.db.collection("operations").doc(opId).set(
+        { status, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+      this._recordWrites(1);
+    }
+
+    /**
+     * Fetch Drive preview metadata directly from Google Drive API v3 using the
+     * user's short-lived in-memory OAuth `drive.readonly` token (0 Firebase bytes).
+     */
+    async fetchDrivePreview(driveFileId, accessToken) {
+      if (!accessToken) return { status: "no_token" };
+      const url =
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}` +
+        `?fields=id,thumbnailLink,webViewLink,mimeType&supportsAllDrives=true`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (res.status === 401) return { status: "expired" };
+      if (!res.ok) return { status: "error", code: res.status };
+      const data = await res.json();
+      let thumb = data.thumbnailLink || null;
+      if (thumb && /=s\d+$/.test(thumb)) {
+        thumb = thumb.replace(/=s\d+$/, "=s720");
+      }
+      return {
+        status: "ok",
+        thumbnailLink: thumb,
+        webViewLink: data.webViewLink || null,
+      };
+    }
   }
 
   global.PhotoGcCatalog = {
     CatalogClient,
     formatBytes,
     formatTimestamp,
+    parseTagList,
   };
 })(window);

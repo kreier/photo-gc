@@ -354,6 +354,7 @@ def _upsert_file_item(
     now: str,
     seq_counter: list[int],
     summary: dict[str, int],
+    emit_discovery_events: bool = True,
 ) -> None:
     def emit(event_type: str, entity_type: str, entity_id: str, rel_path: str, details: dict[str, Any]) -> None:
         seq_counter[0] += 1
@@ -424,13 +425,14 @@ def _upsert_file_item(
         merged_files[item.id] = new_rec
         plan.file_upserts[item.id] = new_rec
         summary["discovered"] += 1
-        emit(
-            "file_discovered",
-            "file",
-            item.id,
-            item.rel_path,
-            {"sha256": item.sha256, "sizeBytes": size_bytes},
-        )
+        if emit_discovery_events:
+            emit(
+                "file_discovered",
+                "file",
+                item.id,
+                item.rel_path,
+                {"sha256": item.sha256, "sizeBytes": size_bytes},
+            )
         return
 
     # Existing physical File (matched by stable Drive file ID).
@@ -522,6 +524,7 @@ def plan_full_scan(
     scan_status: str = "completed",
     errors: list[dict[str, Any]] | None = None,
     new_page_token: str | None = None,
+    emit_discovery_events: bool = True,
     now: str | None = None,
     run_id: str | None = None,
 ) -> ScanPlan:
@@ -671,6 +674,7 @@ def plan_full_scan(
             now=ts,
             seq_counter=seq,
             summary=summary,
+            emit_discovery_events=emit_discovery_events,
         )
 
     # Safe missing detection: ONLY on complete, error-free full scans!

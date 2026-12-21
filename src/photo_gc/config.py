@@ -65,6 +65,7 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "Thumbs.db",
     "desktop.ini",
     "_photo-gc/**",
+    "_quarantine/**",
 )
 
 GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."

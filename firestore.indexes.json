@@ -49,6 +49,14 @@
       ]
     },
     {
+      "collectionGroup": "files",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "hasGps", "order": "ASCENDING" },
+        { "fieldPath": "takenAt", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "findings",
       "queryScope": "COLLECTION",
       "fields": [

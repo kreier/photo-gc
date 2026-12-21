@@ -115,13 +115,145 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local JSON state cache (gitignored under .photo-gc-state/)",
     )
+    scan.add_argument(
+        "--no-initial-discovery-events",
+        action="store_true",
+        help="Skip emitting per-file `file_discovered` events during bulk initial imports (cuts writes ~50%%)",
+    )
+
+    auth_cmd = sub.add_parser(
+        "auth-oauth",
+        help="One-time OAuth2 login for kreier.sync@gmail.com (writes gitignored token.json)",
+    )
+    auth_cmd.add_argument(
+        "--client-secrets",
+        type=Path,
+        default=Path("credentials.json"),
+        help="Path to Desktop OAuth client secrets JSON (default: credentials.json)",
+    )
+    auth_cmd.add_argument(
+        "--token",
+        type=Path,
+        default=Path("token.json"),
+        help="Output path for OAuth2 refresh token (default: token.json)",
+    )
+
+    ops_cmd = sub.add_parser(
+        "apply-ops",
+        help="Process approved operations/ queue safely via kreier.sync@gmail.com OAuth2 (dry-run by default)",
+    )
+    ops_cmd.add_argument(
+        "--root-folder-id",
+        default=os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", ""),
+        help="Google Drive root folder ID (or set GOOGLE_DRIVE_ROOT_FOLDER_ID)",
+    )
+    ops_cmd.add_argument(
+        "--credentials",
+        default=os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "./service-account.json"),
+        help="Path to Service Account JSON key for Firestore access",
+    )
+    ops_cmd.add_argument(
+        "--token",
+        type=Path,
+        default=Path("token.json"),
+        help="Path to OAuth2 token JSON for kreier.sync@gmail.com (default: token.json)",
+    )
+    ops_cmd.add_argument(
+        "--project-id",
+        default=os.environ.get("FIREBASE_PROJECT_ID", "photo-gc"),
+        help="Firebase project ID (default: photo-gc)",
+    )
+    ops_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum approved operations to process per run (default: 50)",
+    )
+    ops_cmd.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually perform Drive mutations (default is --dry-run)",
+    )
     return parser
+
+
+def _cmd_auth_oauth(args: argparse.Namespace) -> int:
+    from .oauth_drive import run_oauth_bootstrap
+
+    run_oauth_bootstrap(args.client_secrets, args.token)
+    print(f"Saved OAuth2 token to {args.token} (gitignored — never commit this file).")
+    return 0
+
+
+def _cmd_apply_ops(args: argparse.Namespace) -> int:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+    from google.cloud.firestore_v1.base_query import FieldFilter
+
+    from .oauth_drive import OAuthDriveClient
+    from .ops_worker import execute_operation
+
+    if not args.root_folder_id:
+        print("Error: --root-folder-id (or GOOGLE_DRIVE_ROOT_FOLDER_ID) is required.", file=sys.stderr)
+        return 1
+    if not Path(args.credentials).exists():
+        print(f"Error: credentials file not found: {args.credentials}", file=sys.stderr)
+        return 1
+
+    if not firebase_admin._apps:
+        cred = credentials.Certificate(args.credentials)
+        firebase_admin.initialize_app(cred, options={"projectId": args.project_id})
+    db = firestore.client()
+
+    drive = OAuthDriveClient(args.token)
+    snaps = list(
+        db.collection("operations")
+        .where(filter=FieldFilter("status", "==", "approved"))
+        .order_by("createdAt")
+        .limit(args.limit)
+        .stream()
+    )
+    if not snaps:
+        print("No approved operations pending.")
+        return 0
+
+    dry_run = not args.execute
+    mode = "DRY RUN" if dry_run else "EXECUTE"
+    print(f"=== photo-gc apply-ops [{mode}] — {len(snaps)} approved op(s) ===")
+
+    failed = 0
+    for snap in snaps:
+        op = snap.to_dict() or {}
+        res = execute_operation(
+            snap.id,
+            op,
+            drive=drive,
+            root_folder_id=args.root_folder_id,
+            dry_run=dry_run,
+        )
+        print(f"[{res.status.upper()}] {res.op_id} ({res.op_type}): {res.message}")
+        if res.status == "failed":
+            failed += 1
+
+        if not dry_run:
+            if res.op_update:
+                db.collection("operations").document(snap.id).set(res.op_update, merge=True)
+            if res.file_update and op.get("driveFileId"):
+                db.collection("files").document(str(op["driveFileId"])).set(res.file_update, merge=True)
+            if res.event_doc:
+                db.collection("scanEvents").document(res.event_doc["eventId"]).set(res.event_doc)
+
+    return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "auth-oauth":
+        return _cmd_auth_oauth(args)
+    if args.command == "apply-ops":
+        return _cmd_apply_ops(args)
     if args.command != "scan":
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -175,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             scan_status=status,
             errors=errors,
             new_page_token=start_token,
+            emit_discovery_events=not args.no_initial_discovery_events,
         )
 
     if args.write_firestore and fs_store is not None:

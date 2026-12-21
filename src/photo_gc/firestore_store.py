@@ -181,16 +181,18 @@ class FirestoreCatalogStore:
 
     def load_state(self, root_id: str) -> CatalogState:
         """Load current root catalog state from Firestore."""
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
         files = {
             doc.id: doc.to_dict()
             for doc in self._db.collection("files")
-            .where("scanRootId", "==", root_id)
+            .where(filter=FieldFilter("scanRootId", "==", root_id))
             .stream()
         }
         findings = {
             doc.id: doc.to_dict()
             for doc in self._db.collection("findings")
-            .where("scanRootId", "==", root_id)
+            .where(filter=FieldFilter("scanRootId", "==", root_id))
             .stream()
         }
         photos = {
