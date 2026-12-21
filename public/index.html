@@ -2,159 +2,129 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>photo-gc — Google Drive Photo Library</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --surface: #1e293b;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0ea5e9;
-      --ok: #34d399;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }
-    header {
-      border-bottom: 1px solid var(--border);
-      padding: 1rem 1.5rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      max-width: 960px;
-      width: 100%;
-      margin: 0 auto;
-    }
-    .brand { font-weight: 700; font-size: 1.2rem; letter-spacing: -0.02em; }
-    .brand span { color: var(--accent); }
-    .auth-bar { display: flex; align-items: center; gap: 0.75rem; font-size: 0.9rem; }
-    .user-email { color: var(--muted); }
-    button {
-      background: var(--accent);
-      color: #0f172a;
-      border: none;
-      border-radius: 6px;
-      padding: 0.45rem 0.9rem;
-      font-weight: 600;
-      cursor: pointer;
-      font-size: 0.875rem;
-    }
-    button:hover { background: var(--accent-hover); }
-    button.secondary {
-      background: transparent;
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    button.secondary:hover { background: var(--surface); }
-    main {
-      max-width: 960px;
-      width: 100%;
-      margin: 2rem auto;
-      padding: 0 1.5rem;
-      flex: 1;
-    }
-    h1 { font-size: 1.75rem; margin-bottom: 0.4rem; }
-    .subtitle { color: var(--muted); margin-bottom: 1.75rem; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 1rem;
-      margin-bottom: 2rem;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1.25rem;
-    }
-    .card-label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-    .card-value { font-size: 1.75rem; font-weight: 700; margin-top: 0.35rem; }
-    .panel {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1.25rem 1.5rem;
-      margin-bottom: 1.25rem;
-    }
-    .panel h2 { font-size: 1.1rem; margin-bottom: 0.5rem; }
-    .status-badge {
-      display: inline-block;
-      font-size: 0.75rem;
-      padding: 0.15rem 0.55rem;
-      border-radius: 999px;
-      background: rgba(52, 211, 153, 0.15);
-      color: var(--ok);
-      margin-bottom: 0.75rem;
-    }
-    footer {
-      text-align: center;
-      color: var(--muted);
-      font-size: 0.8rem;
-      padding: 1.5rem;
-      border-top: 1px solid var(--border);
-    }
-    footer a { color: var(--accent); text-decoration: none; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="description" content="Public statistics and private Google Drive photo catalog inspector powered by Firebase Spark." />
+  <title>photo-gc — Photo Archive Inspector</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
-  <header>
-    <div class="brand">photo-<span>gc</span></div>
-    <div class="auth-bar">
-      <span id="userEmail" class="user-email"></span>
-      <button id="authBtn" type="button">Sign in with Google</button>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-wrap">
+        <img src="/icon.svg" alt="" class="brand-icon" />
+        <div class="brand">photo-<span>gc</span></div>
+      </div>
+      <div class="auth-bar">
+        <span id="readsPill" class="quota-pill" title="Firestore document reads used in this browser session">0 reads</span>
+        <span id="userEmail" class="user-email"></span>
+        <button id="authBtn" type="button">Sign in</button>
+      </div>
     </div>
   </header>
 
   <main>
-    <h1>Photo Library Overview</h1>
-    <p class="subtitle">Public summary statistics for the Google Drive photo archive.</p>
+    <div class="hero">
+      <div>
+        <h1>Photo Library Overview</h1>
+        <p class="subtitle">Aggregate statistics for the Google Drive photo archive.</p>
+      </div>
+      <div id="lastSyncText" class="muted" style="font-size:0.82rem;">Loading…</div>
+    </div>
 
-    <div class="grid">
+    <div id="statsBanner" class="banner">Loading library statistics from Firestore…</div>
+
+    <section class="kpi-grid" aria-label="Library summary metrics">
       <div class="card">
         <div class="card-label">Total Photos</div>
-        <div id="totalPhotos" class="card-value">—</div>
+        <div id="kpiPhotos" class="card-value">—</div>
+        <div id="kpiFiles" class="card-sub">—</div>
       </div>
       <div class="card">
-        <div class="card-label">Total Size</div>
-        <div id="totalSize" class="card-value">—</div>
+        <div class="card-label">Storage Size</div>
+        <div id="kpiSize" class="card-value">—</div>
+        <div class="card-sub">Google Drive</div>
       </div>
       <div class="card">
-        <div class="card-label">Folders Indexed</div>
-        <div id="totalFolders" class="card-value">—</div>
+        <div class="card-label">Folders</div>
+        <div id="kpiFolders" class="card-value">—</div>
+        <div class="card-sub">Indexed tree</div>
       </div>
       <div class="card">
-        <div class="card-label">Last Sync</div>
-        <div id="lastSync" class="card-value" style="font-size: 1.1rem;">—</div>
+        <div class="card-label">Duplicates</div>
+        <div id="kpiDuplicates" class="card-value">—</div>
+        <div id="kpiDupBytes" class="card-sub">Exact SHA-256</div>
       </div>
-    </div>
+      <div class="card">
+        <div class="card-label">With GPS</div>
+        <div id="kpiGps" class="card-value">—</div>
+        <div id="kpiGpsPct" class="card-sub">Private coords</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Findings</div>
+        <div id="kpiFindings" class="card-value">—</div>
+        <div class="card-sub">Unclassified</div>
+      </div>
+    </section>
 
-    <div id="publicNotice" class="panel">
-      <h2>Public Dashboard</h2>
-      <p id="statsStatus" style="color: var(--muted);">Loading library statistics from Firestore...</p>
-    </div>
+    <section class="charts-grid" aria-label="Aggregate distributions">
+      <div class="card">
+        <div class="section-heading">By Year</div>
+        <div id="chartYear"><p class="muted" style="font-size:0.84rem;">—</p></div>
+      </div>
+      <div class="card">
+        <div class="section-heading">By Extension</div>
+        <div id="chartExt"><p class="muted" style="font-size:0.84rem;">—</p></div>
+      </div>
+      <div class="card">
+        <div class="section-heading">By Camera</div>
+        <div id="chartCamera"><p class="muted" style="font-size:0.84rem;">—</p></div>
+      </div>
+      <div class="card">
+        <div class="section-heading">By MIME Type</div>
+        <div id="chartMime"><p class="muted" style="font-size:0.84rem;">—</p></div>
+      </div>
+    </section>
 
-    <div id="workspacePanel" class="panel" style="display: none;">
-      <span class="status-badge">Authenticated</span>
-      <h2>Photo Management Workspace</h2>
-      <p style="color: var(--muted);">
-        Signed in and authorized. Folder browsing, categorization, tagging, and Drive move queues will appear here.
-      </p>
-    </div>
+    <div id="authNotice" class="banner hidden"></div>
+
+    <section id="workspace" class="hidden" aria-label="Authenticated Data Inspector">
+      <div class="section-heading" style="margin-top:0.5rem;">
+        <span>Data Inspector</span>
+        <span class="badge ok">Authorized</span>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Inspector sections">
+        <button class="tab-btn active" type="button" data-tab="overview">Overview</button>
+        <button class="tab-btn" type="button" data-tab="folders">Folders</button>
+        <button class="tab-btn" type="button" data-tab="files">Files</button>
+        <button class="tab-btn" type="button" data-tab="duplicates">Duplicates</button>
+        <button class="tab-btn" type="button" data-tab="findings">Findings</button>
+        <button class="tab-btn" type="button" data-tab="runs">Scan Runs</button>
+        <button class="tab-btn" type="button" data-tab="events">Events</button>
+      </nav>
+
+      <div id="viewContent"></div>
+    </section>
   </main>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer">
+      <div class="drawer-header">
+        <h2 id="drawerTitle" style="font-size:1.05rem;word-break:break-word;">Detail</h2>
+        <button id="drawerClose" class="secondary" type="button">Close</button>
+      </div>
+      <div id="drawerBody" style="display:flex;flex-direction:column;gap:0.9rem;"></div>
+    </div>
+  </div>
 
   <footer>
     Hosted on Firebase Spark &middot;
     <a href="https://github.com/kreier/photo-gc" target="_blank" rel="noopener">kreier/photo-gc</a>
+    &middot;
+    <a href="https://kreier.github.io/photo-gc/" target="_blank" rel="noopener">Docs</a>
   </footer>
 
   <!-- Firebase Hosting reserved SDK URLs (auto-configured on photo-gc.web.app) -->
@@ -163,79 +133,7 @@
   <script src="/__/firebase/11.0.2/firebase-firestore-compat.js"></script>
   <script src="/__/firebase/init.js"></script>
 
-  <script>
-    function formatBytes(bytes) {
-      if (!bytes || bytes <= 0) return "0 B";
-      const units = ["B", "KB", "MB", "GB", "TB"];
-      const i = Math.floor(Math.log(bytes) / Math.log(1024));
-      return (bytes / Math.pow(1024, i)).toFixed(i > 1 ? 2 : 0) + " " + units[i];
-    }
-
-    document.addEventListener("DOMContentLoaded", () => {
-      if (typeof firebase === "undefined") {
-        document.getElementById("statsStatus").textContent =
-          "Firebase SDK not available (deploy to Firebase Hosting or run via firebase serve).";
-        return;
-      }
-
-      const auth = firebase.auth();
-      const db = firebase.firestore();
-      const authBtn = document.getElementById("authBtn");
-      const userEmailEl = document.getElementById("userEmail");
-      const workspacePanel = document.getElementById("workspacePanel");
-
-      // Load public pre-aggregated stats (1 Firestore read)
-      db.collection("stats").doc("library").get()
-        .then((doc) => {
-          const statusEl = document.getElementById("statsStatus");
-          if (!doc.exists) {
-            statusEl.textContent =
-              "No stats/library document found yet. Run the Google Drive indexer to populate library statistics.";
-            return;
-          }
-          const data = doc.data();
-          document.getElementById("totalPhotos").textContent =
-            (data.totalPhotos ?? 0).toLocaleString();
-          document.getElementById("totalSize").textContent =
-            formatBytes(data.totalBytes ?? 0);
-          document.getElementById("totalFolders").textContent =
-            (data.totalFolders ?? 0).toLocaleString();
-          document.getElementById("lastSync").textContent =
-            data.lastSyncedAt && data.lastSyncedAt.toDate
-              ? data.lastSyncedAt.toDate().toLocaleString()
-              : (data.lastSyncedAt || "—");
-          statusEl.textContent = "Showing pre-aggregated statistics from stats/library.";
-        })
-        .catch((err) => {
-          document.getElementById("statsStatus").textContent =
-            "Could not load stats/library: " + err.message;
-        });
-
-      auth.onAuthStateChanged((user) => {
-        if (user) {
-          userEmailEl.textContent = user.email;
-          authBtn.textContent = "Sign out";
-          authBtn.classList.add("secondary");
-          workspacePanel.style.display = "block";
-        } else {
-          userEmailEl.textContent = "";
-          authBtn.textContent = "Sign in with Google";
-          authBtn.classList.remove("secondary");
-          workspacePanel.style.display = "none";
-        }
-      });
-
-      authBtn.addEventListener("click", () => {
-        if (auth.currentUser) {
-          auth.signOut();
-        } else {
-          const provider = new firebase.auth.GoogleAuthProvider();
-          auth.signInWithPopup(provider).catch((err) => {
-            alert("Sign-in error: " + err.message);
-          });
-        }
-      });
-    });
-  </script>
+  <script src="/js/catalog.js"></script>
+  <script src="/js/app.js"></script>
 </body>
 </html>
