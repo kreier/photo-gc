@@ -124,6 +124,16 @@ dist
 
 # Firebase cache directory
 .firebase/
+firebase-debug.log
+firestore-debug.log
+
+# Google Cloud & OAuth credentials (never commit secrets)
+*service-account*.json
+service_account*.json
+credentials.json
+token.json
+*.pem
+*.key
 
 # TernJS port file
 .tern-port

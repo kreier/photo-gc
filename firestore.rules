@@ -1,0 +1,46 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // Restrict management access to explicitly allowlisted accounts.
+    // Add your primary Google account email here alongside kreier.sync@gmail.com.
+    function isAuthorizedUser() {
+      return isSignedIn() && request.auth.token.email in [
+        "kreier.sync@gmail.com"
+      ];
+    }
+
+    // Public pre-aggregated library statistics (ADR-0003).
+    // Updated out-of-band by the Drive sync worker via Firebase Admin SDK.
+    match /stats/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Private photo library, folder tree, categories, and queued operations.
+    match /photos/{photoId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /folders/{folderId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /categories/{categoryId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /operations/{opId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    // Deny all other paths by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
