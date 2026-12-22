@@ -65,6 +65,7 @@ function resolveThumbPath(driveFileId, sha256) {
 exports.getOrCreateThumbnail = onCall(
   {
     region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
     memory: "512MiB",
     timeoutSeconds: 60,
     maxInstances: 10,

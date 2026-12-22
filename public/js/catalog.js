@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.4.0";
+  const APP_VERSION = "0.5.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -43,8 +43,11 @@
   }
 
   class CatalogClient {
-    constructor(db, onUsage) {
+    constructor(db, onUsage, { storage = null, functions = null } = {}) {
       this.db = db;
+      this.storage = storage;
+      this.functions = functions;
+      this.thumbUrlCache = new Map();
       this.readCount = 0;
       this.writeCount = 0;
       this.onUsage = onUsage || function () {};
@@ -265,6 +268,52 @@
         { merge: true }
       );
       this._recordWrites(1);
+    }
+
+    /**
+     * Resolve a private Cloud Storage thumbnail URL for an image file.
+     * - Reads `thumbs/{sha256}.webp` directly when already generated (0 Function calls).
+     * - When `generateIfMissing` is true, invokes `getOrCreateThumbnail` in `us-west1`.
+     */
+    async getThumbnailUrl(file, { generateIfMissing = false } = {}) {
+      if (!this.storage || !file) return null;
+      const mimeType = String(file.mimeType || "");
+      if (mimeType && !mimeType.startsWith("image/")) return null;
+
+      const driveFileId = file.driveFileId || file.id;
+      const cachedPath = file.thumbStatus === "ready" && file.thumbPath ? file.thumbPath : null;
+      if (cachedPath && this.thumbUrlCache.has(cachedPath)) {
+        return { url: this.thumbUrlCache.get(cachedPath), thumbPath: cachedPath, cached: true };
+      }
+
+      if (cachedPath) {
+        try {
+          const url = await this.storage.ref(cachedPath).getDownloadURL();
+          this.thumbUrlCache.set(cachedPath, url);
+          return { url, thumbPath: cachedPath, cached: true };
+        } catch (_err) {
+          if (!generateIfMissing) return null;
+        }
+      }
+
+      if (!generateIfMissing || !this.functions || !driveFileId) return null;
+
+      const fn = this.functions.httpsCallable("getOrCreateThumbnail");
+      const res = await fn({ driveFileId });
+      const data = res && res.data ? res.data : {};
+      if (!data.thumbPath) {
+        throw new Error("Thumbnail function did not return a thumbPath.");
+      }
+
+      const url = await this.storage.ref(data.thumbPath).getDownloadURL();
+      this.thumbUrlCache.set(data.thumbPath, url);
+      return {
+        url,
+        thumbPath: data.thumbPath,
+        width: data.width || null,
+        height: data.height || null,
+        cached: Boolean(data.cached),
+      };
     }
 
     /**

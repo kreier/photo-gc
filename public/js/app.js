@@ -86,11 +86,19 @@
 
     const auth = firebase.auth();
     const db = firebase.firestore();
-    const catalog = new CatalogClient(db, (reads, writes) => {
-      const rTxt = `${reads} read${reads === 1 ? "" : "s"}`;
-      const wTxt = writes > 0 ? ` · ${writes} write${writes === 1 ? "" : "s"}` : "";
-      readsEl.textContent = rTxt + wTxt;
-    });
+    const storage = typeof firebase.storage === "function" ? firebase.storage() : null;
+    const functions = typeof firebase.app().functions === "function"
+      ? firebase.app().functions("us-west1")
+      : null;
+    const catalog = new CatalogClient(
+      db,
+      (reads, writes) => {
+        const rTxt = `${reads} read${reads === 1 ? "" : "s"}`;
+        const wTxt = writes > 0 ? ` · ${writes} write${writes === 1 ? "" : "s"}` : "";
+        readsEl.textContent = rTxt + wTxt;
+      },
+      { storage, functions }
+    );
 
     const state = {
       authorized: false,
@@ -205,10 +213,18 @@
         const manual = f.manual || {};
         const effectiveTitle = manual.title || f.name || driveFileId;
         const { previewUrl, viewUrl: driveUrl } = catalog.getDriveUrls(driveFileId);
+        const isImage = String(f.mimeType || "").startsWith("image/");
 
-        openDrawer(
-          effectiveTitle,
-          `
+        const previewHtml = isImage
+          ? `
+          <div id="previewSlot" class="preview-box">
+            <div id="thumbStatus" class="muted" style="font-size:0.82rem;">Loading WebP thumbnail…</div>
+            <div class="item-row" style="width:100%;font-size:0.78rem;flex-wrap:wrap;gap:0.4rem;">
+              <button id="btnToggleDriveEmbed" class="secondary" type="button" style="font-size:0.74rem;padding:0.22rem 0.55rem;">Load Drive embed</button>
+              <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
+            </div>
+          </div>`
+          : `
           <div id="previewSlot" class="preview-box">
             <iframe
               src="${esc(previewUrl)}"
@@ -221,7 +237,12 @@
               <span class="muted">Zero-OAuth Drive embed (uses your browser session)</span>
               <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
             </div>
-          </div>
+          </div>`;
+
+        openDrawer(
+          effectiveTitle,
+          `
+          ${previewHtml}
           <div class="chip-row">
             ${stateBadge(f.state)}
             <span class="badge info">${esc(f.ext || f.mimeType || "")}</span>
@@ -309,6 +330,88 @@
           </div>
           `
         );
+
+        // Load or lazily generate private WebP thumbnail for image files, with Drive embed fallback.
+        if (isImage) {
+          const previewSlot = document.getElementById("previewSlot");
+          const thumbStatus = document.getElementById("thumbStatus");
+          const embedBtn = document.getElementById("btnToggleDriveEmbed");
+
+          const showDriveEmbed = (reason) => {
+            if (!previewSlot) return;
+            previewSlot.innerHTML = `
+              <iframe
+                src="${esc(previewUrl)}"
+                title="${esc(effectiveTitle)}"
+                class="preview-iframe"
+                loading="lazy"
+                allow="autoplay"
+              ></iframe>
+              <div class="item-row" style="width:100%;font-size:0.78rem;">
+                <span class="muted">${esc(reason || "Zero-OAuth Drive embed (uses your browser session)")}</span>
+                <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
+              </div>`;
+          };
+
+          if (embedBtn) {
+            embedBtn.addEventListener("click", () => showDriveEmbed());
+          }
+
+          (async () => {
+            try {
+              const thumb = await catalog.getThumbnailUrl(f, { generateIfMissing: true });
+              if (!thumb || !thumb.url || !previewSlot || !thumbSlotStillOpen(driveFileId)) return;
+              const img = document.createElement("img");
+              img.src = thumb.url;
+              img.alt = effectiveTitle;
+              img.className = "thumb-img";
+              img.loading = "eager";
+              const label = thumb.cached
+                ? "Cached WebP thumbnail (Cloud Storage)"
+                : "Generated WebP thumbnail (Cloud Storage)";
+              if (thumbStatus) {
+                thumbStatus.replaceWith(img);
+              }
+              if (embedBtn) {
+                embedBtn.title = label;
+              }
+              const metaNote = document.createElement("span");
+              metaNote.className = "muted";
+              metaNote.style.fontSize = "0.74rem";
+              metaNote.textContent = label + (thumb.width && thumb.height ? ` · ${thumb.width}×${thumb.height}` : "");
+              previewSlot.appendChild(metaNote);
+
+              // Also refresh in-memory row thumbnail so the Files list shows it immediately.
+              f.thumbPath = thumb.thumbPath;
+              f.thumbStatus = "ready";
+              const rowItem = state.files.items.find((it) => (it.driveFileId || it.id) === driveFileId);
+              if (rowItem) {
+                rowItem.thumbPath = thumb.thumbPath;
+                rowItem.thumbStatus = "ready";
+              }
+              document.querySelectorAll(`[data-thumb-for="${CSS.escape(driveFileId)}"]`).forEach((el) => {
+                const mini = document.createElement("img");
+                mini.src = thumb.url;
+                mini.alt = "";
+                mini.className = "thumb-mini";
+                mini.loading = "lazy";
+                el.replaceWith(mini);
+              });
+            } catch (err) {
+              if (!thumbSlotStillOpen(driveFileId)) return;
+              showDriveEmbed(`Thumbnail unavailable (${err.message || "error"}) — showing Drive embed`);
+            }
+          })();
+        }
+
+        function thumbSlotStillOpen(expectedId) {
+          return (
+            !drawerBackdrop.classList.contains("hidden") &&
+            drawerBackdrop.dataset.activeFileId === expectedId
+          );
+        }
+
+        drawerBackdrop.dataset.activeFileId = driveFileId;
 
         // Save manual overrides (1 write, never mutates extracted EXIF).
         document.getElementById("manualMetaForm").addEventListener("submit", async (e) => {
@@ -534,9 +637,20 @@
       const rowsDesktop = state.files.items
         .map((f) => {
           const fid = f.driveFileId || f.id;
+          const thumbEl = f.thumbStatus === "ready" && f.thumbPath
+            ? `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">…</span>`
+            : `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}">${esc((f.ext || "img").slice(0, 4))}</span>`;
           return `
           <tr>
-            <td><button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button><div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div></td>
+            <td>
+              <div class="file-cell">
+                ${thumbEl}
+                <div>
+                  <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
+                  <div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div>
+                </div>
+              </div>
+            </td>
             <td>${stateBadge(f.state)}</td>
             <td>${esc(f.ext || "")}</td>
             <td>${esc(formatBytes(f.sizeBytes))}</td>
@@ -549,13 +663,21 @@
       const cardsMobile = state.files.items
         .map((f) => {
           const fid = f.driveFileId || f.id;
+          const thumbEl = f.thumbStatus === "ready" && f.thumbPath
+            ? `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">…</span>`
+            : `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}">${esc((f.ext || "img").slice(0, 4))}</span>`;
           return `
           <div class="item-card">
-            <div class="item-row">
-              <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
-              ${stateBadge(f.state)}
+            <div class="file-cell">
+              ${thumbEl}
+              <div style="flex:1;min-width:0;">
+                <div class="item-row">
+                  <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
+                  ${stateBadge(f.state)}
+                </div>
+                <div class="muted" style="font-size:0.78rem;">${esc(formatBytes(f.sizeBytes))} &middot; ${esc(f.ext || "")} &middot; ${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")} ${f.hasGps ? "&middot; GPS" : ""}</div>
+              </div>
             </div>
-            <div class="muted" style="font-size:0.78rem;">${esc(formatBytes(f.sizeBytes))} &middot; ${esc(f.ext || "")} &middot; ${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")} ${f.hasGps ? "&middot; GPS" : ""}</div>
           </div>`;
         })
         .join("");
@@ -603,6 +725,23 @@
       });
       viewContent.querySelectorAll("[data-file-id]").forEach((btn) => {
         btn.addEventListener("click", () => showFileDetail(btn.dataset.fileId));
+      });
+      // Hydrate only already-generated thumbnails from Cloud Storage (0 Function calls while scrolling).
+      viewContent.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
+        const fid = placeholder.dataset.thumbFor;
+        const path = placeholder.dataset.thumbPath;
+        catalog
+          .getThumbnailUrl({ driveFileId: fid, thumbPath: path, thumbStatus: "ready", mimeType: "image/webp" })
+          .then((res) => {
+            if (!res || !res.url || !placeholder.isConnected) return;
+            const img = document.createElement("img");
+            img.src = res.url;
+            img.alt = "";
+            img.className = "thumb-mini";
+            img.loading = "lazy";
+            placeholder.replaceWith(img);
+          })
+          .catch(() => {});
       });
       const more = document.getElementById("loadMoreFiles");
       if (more) more.addEventListener("click", () => loadFilesPage(true));
