@@ -28,6 +28,7 @@ Adopt a **compact, lazy-materialized `Photo → File → FileVersion` model** in
      - `scanRootId`, `parentId`, `relPath`, `name`, `mimeType`, `ext`, `sizeBytes`, `state` (`present` | `missing` | `excluded` | `trashed`)
      - `sha256`, `md5`, `headRevisionId`, `modifiedTime`, `createdTime`, `takenAt`, `takenAtSource`, `year`
      - Extracted technical metadata (`width`, `height`, `rotation`, `durationMillis`, `cameraMake`, `cameraModel`, `hasGps`, exact private `gps: { lat, lng, alt? }`)
+     - Optional thumbnail & perceptual-hash metadata populated by the Blaze thumbnail pipeline ([ADR-0007](0007-firebase-blaze-plan-and-thumbnail-pipeline.md)): `thumbPath` (`thumbs/{sha256}.webp`), `thumbStatus`, `thumbWidth`, `thumbHeight`, and optional `dhash`/`phash`
      - `categories`, `tags`, `manual` overrides (manual always takes precedence over extracted metadata)
      - `currentVersion`, `versionCount`, and inline `versions[]` (populated only when `versionCount > 1`; overflow to `files/{driveFileId}/versions/{v}` if needed)
    - `photos/{photoId}` *(lazily materialized)*: Created only when a logical Photo has multiple physical Files (duplicates, RAW+JPEG/companion groups), derivation edges, or explicit Photo-level manual metadata/decisions.

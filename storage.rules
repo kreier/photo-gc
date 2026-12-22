@@ -1,0 +1,28 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // Restrict thumbnail access to the same allowlist as firestore.rules (ADR-0007).
+    function isAuthorizedUser() {
+      return isSignedIn() && request.auth.token.email in [
+        "kreier.sync@gmail.com",
+        "matthias.kreier@gmail.com"
+      ];
+    }
+
+    // Content-addressed private WebP thumbnails (written by Cloud Functions / Admin SDK).
+    match /thumbs/{thumbFile} {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
+    // Deny all other paths by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

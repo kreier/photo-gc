@@ -8,11 +8,10 @@ Instructions and architectural guardrails for AI coding agents working in `photo
 
 ## Core Architectural Constraints
 
-1. **Firebase Spark Plan Only**
-   - Hosting, Authentication, and Firestore must operate strictly within Firebase **Spark (free) tier** limits:
-     - Firestore: 1 GiB storage, 50,000 reads/day, 20,000 writes/day, 20,000 deletes/day.
-     - **Do not** introduce Firebase Cloud Functions (Node.js 20+ / 2nd gen require the Blaze plan).
-   - Heavy Drive indexing and batch sync run outside Firebase Functions (e.g., local CLI scripts, GitHub Actions workflows, or a Google Cloud free-tier worker) and write pre-aggregated stats + indexed metadata to Firestore.
+1. **Firebase Blaze Plan with Spark-Style Quota Discipline**
+   - `photo-gc` runs on the Firebase **Blaze (pay-as-you-go)** plan (see `docs/adr/0007-firebase-blaze-plan-and-thumbnail-pipeline.md`), enabling Cloud Functions (2nd gen) and Cloud Storage for Firebase.
+   - Keep Spark-tier quota discipline to minimize cost: pre-aggregate `stats/library` (1 read per public visit), paginate authenticated queries (`limit(50)` + `startAfter`), lazily materialize `photos/{photoId}`, and configure GCP billing budget alerts.
+   - Bulk historical Drive indexing and thumbnail backfills run outside Cloud Functions (via `src/photo_gc/` CLI scripts or future Cloud Run jobs) to avoid unnecessary cold starts; Cloud Functions handle incremental / on-demand thumbnail generation and authenticated server-side Drive access.
 
 2. **Google Drive Access Model**
    - **Service Account (Phase 1+)**: A dedicated Google Cloud Service Account is granted access to the root photo folder and its subfolders in Google Drive. Use it for read-only indexing, metadata extraction, and supported operations.
@@ -25,7 +24,7 @@ Instructions and architectural guardrails for AI coding agents working in `photo
 
 4. **Security & Secrets**
    - Never commit service account JSON keys, OAuth `credentials.json`, `token.json`, `.env` files, or private catalog exports (`*.db`, `*.sqlite`, `catalog*.json`).
-   - Keep `firestore.rules` strict: public read is allowed **only** on `stats/library`. Private metadata (including exact GPS coordinates and `syncState`) must stay strictly behind the authorized email allowlist.
+   - Keep `firestore.rules` (and future `storage.rules` for `thumbs/{sha256}.webp`) strict: public read is allowed **only** on `stats/library`. Private metadata (including exact GPS coordinates, thumbnails, and `syncState`) must stay strictly behind the authorized email allowlist.
 
 ## Repository Layout
 
@@ -34,7 +33,7 @@ Instructions and architectural guardrails for AI coding agents working in `photo
 - `src/photo_gc/` — Deterministic Python Google Drive indexer & quota-aware Firestore writer.
 - `tests/` — Synthetic unit tests (zero Drive/Firebase credentials required).
 - `.github/workflows/` — CI/CD workflows (GitHub Pages deployment, future lint/test/sync workflows).
-- `firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json` — Firebase Spark configuration.
+- `firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json` — Firebase configuration (Hosting, Firestore; future `storage.rules` and `functions/`).
 - `public/` — Static frontend deployed to `photo-gc.web.app`.
 
 ## Working Conventions

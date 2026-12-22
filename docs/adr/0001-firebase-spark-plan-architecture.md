@@ -1,6 +1,6 @@
 # ADR-0001: Firebase Spark Plan Architecture
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0007](0007-firebase-blaze-plan-and-thumbnail-pipeline.md)
 - **Date:** 2026-12-21
 
 ## Context

@@ -25,7 +25,7 @@ We also want to preserve exact GPS coordinates (when present in camera EXIF) to 
    - Google Drive does not offer a single-folder `drive.readonly` OAuth scope for user sign-in (`drive.readonly` grants read access to the entire personal Drive).
    - Therefore, `photo-gc.web.app` requests **basic Firebase Sign-In only** (email/identity — zero Google Drive OAuth permissions).
    - Inside the authenticated File Detail Drawer, previews embed Google Drive's standard `/file/d/{id}/preview` iframe alongside an **Open in Google Drive** link, relying strictly on the user's normal browser session with zero Firebase Hosting bandwidth.
-   - A future optional folder-scoped thumbnail proxy (powered by `indexer@photo-gc.iam.gserviceaccount.com`) or isolated `kreier.sync@gmail.com` access can be evaluated later if inline grid thumbnails are needed.
+   - *(Updated by [ADR-0007](0007-firebase-blaze-plan-and-thumbnail-pipeline.md)):* Following the upgrade to Firebase Blaze, inline grid thumbnails will be generated server-side and cached in private Cloud Storage at `thumbs/{sha256}.webp`, keeping zero-OAuth Drive sign-in intact while retaining `/file/d/{id}/preview` and **Open in Google Drive** as fallbacks for originals and unprocessed items.
    - Never commit or host real catalog snapshots (JSON/SQLite) in `public/` or GitHub Pages.
 
 ## Consequences

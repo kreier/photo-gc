@@ -1,6 +1,6 @@
 # photo-gc
 
-Manage a 100k+ photo collection in Google Drive with [photo-gc.web.app](https://photo-gc.web.app) on **Firebase (Spark plan)** and **Google Cloud**.
+Manage a 100k+ photo collection in Google Drive with [photo-gc.web.app](https://photo-gc.web.app) on **Firebase (Blaze plan)** and **Google Cloud**.
 
 ## Overview
 
@@ -11,7 +11,7 @@ Manage a 100k+ photo collection in Google Drive with [photo-gc.web.app](https://
 
 ## Architecture & Constraints
 
-- **Firebase Spark Plan**: Runs on Firebase Hosting, Firebase Auth, and Cloud Firestore without requiring Blaze billing or Cloud Functions.
+- **Firebase Blaze Plan (with Spark-style quota discipline)**: Uses Firebase Hosting, Firebase Auth, Cloud Firestore, Cloud Storage (for private `thumbs/{sha256}.webp`), and 2nd-gen Cloud Functions for on-demand thumbnail generation while keeping public dashboard loads to a single Firestore read (`stats/library`). See [ADR-0007](docs/adr/0007-firebase-blaze-plan-and-thumbnail-pipeline.md).
 - **Two-Tier Google Drive Access**:
   1. **Service Account** (initial): Granted access to the dedicated Google Drive photo folder and subfolders for indexing and metadata sync.
   2. **Dedicated Account (`kreier.sync@gmail.com`)** (later versions): Used via OAuth2 for file creation, moves, and write operations that Google Drive service accounts cannot perform on personal Drive folders.
@@ -35,7 +35,8 @@ See the [Architecture Decision Records](docs/adr/README.md) and the [Project Doc
 │       ├── 0003-public-stats-and-authenticated-workspace.md
 │       ├── 0004-firestore-data-model-for-100k-photos.md
 │       ├── 0005-photo-file-version-firestore-model.md
-│       └── 0006-drive-metadata-and-preview-access.md
+│       ├── 0006-drive-metadata-and-preview-access.md
+│       └── 0007-firebase-blaze-plan-and-thumbnail-pipeline.md
 ├── src/photo_gc/               # Python Google Drive indexer (Phase 1)
 ├── tests/                      # Synthetic unittest suite (no real Drive required)
 ├── public/                     # Static frontend deployed to photo-gc.web.app
