@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.5.0";
+  const APP_VERSION = "0.6.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {

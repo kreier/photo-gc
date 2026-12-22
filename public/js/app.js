@@ -108,7 +108,7 @@
       roots: [],
       runs: [],
       files: { items: [], cursor: null, filterParent: "", filterYear: "", filterState: "all" },
-      locations: { items: [], cursor: null },
+      locations: { items: [], cursor: null, map: null, cluster: null },
       duplicates: { items: [], cursor: null },
       operations: { items: [], cursor: null, filterStatus: "all" },
       findings: { items: [], cursor: null, filterState: "all" },
@@ -769,10 +769,24 @@
       drawLocationsView();
     }
 
+    function destroyLocationsMap() {
+      if (state.locations.map) {
+        try {
+          state.locations.map.remove();
+        } catch (_err) {}
+        state.locations.map = null;
+        state.locations.cluster = null;
+      }
+    }
+
     function drawLocationsView() {
+      destroyLocationsMap();
+
       const clusters = new Map();
+      const geoFiles = [];
       for (const f of state.locations.items) {
         if (!f.gps || typeof f.gps.lat !== "number" || typeof f.gps.lng !== "number") continue;
+        geoFiles.push(f);
         // Group roughly into ~1.1 km cells (0.01 deg).
         const rLat = (Math.round(f.gps.lat * 100) / 100).toFixed(2);
         const rLng = (Math.round(f.gps.lng * 100) / 100).toFixed(2);
@@ -809,10 +823,130 @@
         })
         .join("");
 
+      const hasLeaflet = typeof window.L !== "undefined";
+      const mapHtml = hasLeaflet
+        ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
+        : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
+
       viewContent.innerHTML = `
-        <div class="banner">Private GPS clusters (~1 km grid) built from <strong>${state.locations.items.length}</strong> loaded geotagged files (out of ${(state.stats?.hasGpsCount ?? 0).toLocaleString()} total).</div>
+        <div class="banner">Interactive map &amp; ~1 km clusters built from <strong>${geoFiles.length}</strong> loaded geotagged files (out of ${(state.stats?.hasGpsCount ?? 0).toLocaleString()} total). Only cached WebP thumbnails load on the map (0 Function calls).</div>
+        ${mapHtml}
         <div class="list-stack">${cards || `<div class="panel muted">No geotagged photos loaded.</div>`}</div>
         ${state.locations.cursor ? `<div class="pager"><button id="loadMoreLocations" class="secondary">Load next 100 geotagged files</button></div>` : ""}`;
+
+      if (hasLeaflet) {
+        const mapEl = document.getElementById("locationsMap");
+        const map = window.L.map(mapEl, { worldCopyJump: true }).setView([20, 0], 2);
+        window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          attribution: "&copy; OpenStreetMap contributors",
+          maxZoom: 19,
+        }).addTo(map);
+
+        const clusterLayer = typeof window.L.markerClusterGroup === "function"
+          ? window.L.markerClusterGroup({
+              showCoverageOnHover: false,
+              maxClusterRadius: 56,
+              iconCreateFunction: (cluster) => {
+                const count = cluster.getChildCount();
+                const children = cluster.getAllChildMarkers();
+                let thumbUrl = null;
+                for (const m of children) {
+                  if (m._photoThumbUrl) {
+                    thumbUrl = m._photoThumbUrl;
+                    break;
+                  }
+                }
+                const body = thumbUrl
+                  ? `<img src="${esc(thumbUrl)}" alt="" /><span class="map-cluster-count">${count}</span>`
+                  : `<span class="map-cluster-count" style="position:static;">${count}</span>`;
+                return window.L.divIcon({
+                  className: "map-cluster-icon",
+                  html: `<div class="map-cluster-bubble">${body}</div>`,
+                  iconSize: [48, 48],
+                  iconAnchor: [24, 24],
+                });
+              },
+            })
+          : window.L.layerGroup();
+
+        const bounds = [];
+        for (const f of geoFiles) {
+          const fid = f.driveFileId || f.id;
+          const lat = f.gps.lat;
+          const lng = f.gps.lng;
+          bounds.push([lat, lng]);
+
+          const extLabel = esc((f.ext || "img").slice(0, 4));
+          const makePinIcon = (thumbUrl) =>
+            window.L.divIcon({
+              className: "map-pin-icon",
+              html: thumbUrl
+                ? `<div class="map-thumb-pin"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /></div>`
+                : `<div class="map-thumb-pin">${extLabel}</div>`,
+              iconSize: [42, 42],
+              iconAnchor: [21, 21],
+              popupAnchor: [0, -22],
+            });
+
+          const marker = window.L.marker([lat, lng], { icon: makePinIcon(null) });
+          const coordText = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+          const dateText = (f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—";
+          const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
+
+          const buildPopupHtml = (thumbUrl) => `
+            <div class="map-popup">
+              ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
+              <strong>${esc(f.manual?.title || f.name || fid)}</strong>
+              <div>${esc(dateText)} &middot; <span class="mono">${esc(coordText)}</span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+                <button type="button" data-map-detail="${esc(fid)}" style="padding:0.2rem 0.5rem;font-size:0.74rem;">Details</button>
+                <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a>
+              </div>
+            </div>`;
+
+          marker.bindPopup(buildPopupHtml(null));
+          marker.on("popupopen", (ev) => {
+            const container = ev.popup.getElement();
+            if (!container) return;
+            const btn = container.querySelector("[data-map-detail]");
+            if (btn) {
+              btn.addEventListener("click", () => showFileDetail(btn.dataset.mapDetail));
+            }
+          });
+
+          if (f.thumbStatus === "ready" && f.thumbPath) {
+            catalog
+              .getThumbnailUrl({
+                driveFileId: fid,
+                thumbPath: f.thumbPath,
+                thumbStatus: "ready",
+                mimeType: f.mimeType || "image/webp",
+              })
+              .then((res) => {
+                if (!res || !res.url || state.locations.map !== map) return;
+                marker._photoThumbUrl = res.url;
+                marker.setIcon(makePinIcon(res.url));
+                marker.setPopupContent(buildPopupHtml(res.url));
+                if (typeof clusterLayer.refreshClusters === "function") {
+                  clusterLayer.refreshClusters(marker);
+                }
+              })
+              .catch(() => {});
+          }
+
+          clusterLayer.addLayer(marker);
+        }
+
+        map.addLayer(clusterLayer);
+        if (bounds.length === 1) {
+          map.setView(bounds[0], 13);
+        } else if (bounds.length > 1) {
+          map.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 });
+        }
+
+        state.locations.map = map;
+        state.locations.cluster = clusterLayer;
+      }
 
       viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
         btn.addEventListener("click", () => showFileDetail(btn.dataset.locFile));

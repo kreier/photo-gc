@@ -8,7 +8,8 @@
     "node": "24"
   },
   "scripts": {
-    "check": "node --check index.js"
+    "check": "node --check index.js && node --check backfill_thumbs.js",
+    "backfill": "node backfill_thumbs.js"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0",
