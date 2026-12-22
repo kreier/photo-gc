@@ -64,7 +64,7 @@ function resolveThumbPath(driveFileId, sha256) {
  */
 exports.getOrCreateThumbnail = onCall(
   {
-    region: "us-central1",
+    region: "us-west1",
     memory: "512MiB",
     timeoutSeconds: 60,
     maxInstances: 10,

@@ -28,7 +28,7 @@ The `photo-gc` Firebase project has now been upgraded to the **Blaze (pay-as-you
 4. **Hybrid Backfill + On-Demand Processing:**
    - **Bulk historical backfills** (e.g., `raw/S24/` or the 100k+ archive) can run via the local CLI (`src/photo_gc/`) to download each file once, generate thumbnails, upload them to Cloud Storage, and extract deeper metadata (`dhash`/`phash`, full EXIF orientation, XMP/MakerNotes) without incurring thousands of Function cold starts.
    - **Incremental & newly viewed items** are handled lazily by Cloud Functions (or queued by scan events).
-   - **Runtime choice:** `functions/` uses **Node.js 20+ with `sharp`** (`libvips`) for fast cold starts, low memory overhead, and fast WebP thumbnail generation, while `src/photo_gc/` remains in Python for bulk CLI indexing/backfills and future deeper analysis (`dhash`/`phash`, HEIC/RAW, EXIF/XMP).
+   - **Runtime choice:** `functions/` uses **Node.js 24 with `sharp`** (`libvips`) on Cloud Functions 2nd gen (`us-west1`, matching Cloud Storage) for fast cold starts, low memory overhead, and fast WebP thumbnail generation, while `src/photo_gc/` remains in Python for bulk CLI indexing/backfills and future deeper analysis (`dhash`/`phash`, HEIC/RAW, EXIF/XMP).
 
 ## Consequences
 

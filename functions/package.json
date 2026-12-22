@@ -5,7 +5,7 @@
   "description": "Cloud Functions (2nd gen) for photo-gc thumbnail generation using sharp",
   "main": "index.js",
   "engines": {
-    "node": "20"
+    "node": "24"
   },
   "scripts": {
     "check": "node --check index.js"
