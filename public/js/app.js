@@ -2,7 +2,6 @@
   "use strict";
 
   const { APP_VERSION, CatalogClient, formatBytes, formatTimestamp, parseTagList } = window.PhotoGcCatalog;
-  const ACTIONS_SCAN_URL = "https://github.com/kreier/photo-gc/actions/workflows/scan.yml";
 
   function esc(val) {
     return String(val ?? "")
@@ -79,6 +78,11 @@
     const viewContent = document.getElementById("viewContent");
     const reviewBadge = document.getElementById("reviewBadge");
     const scanNotice = document.getElementById("scanNotice");
+    const scanProgressCard = document.getElementById("scanProgressCard");
+    const scanProgressTitle = document.getElementById("scanProgressTitle");
+    const scanProgressPct = document.getElementById("scanProgressPct");
+    const scanProgressBar = document.getElementById("scanProgressBar");
+    const scanProgressMsg = document.getElementById("scanProgressMsg");
     const btnQuickRefresh = document.getElementById("btnQuickRefresh");
     const btnQuickCounts = document.getElementById("btnQuickCounts");
     const btnQuickFull = document.getElementById("btnQuickFull");
@@ -130,6 +134,8 @@
       roots: [],
       runs: [],
       scanRequests: [],
+      activeScanUnsub: null,
+      scanInFlight: false,
       files: { items: [], cursor: null, filterParent: "", filterYear: "", filterState: "all" },
       locations: { items: [], cursor: null, map: null, cluster: null },
       duplicates: { items: [], cursor: null },
@@ -237,70 +243,140 @@
       }
     }
 
-    async function refreshScanStatusBanner() {
-      if (!state.authorized) return;
-      try {
-        const reqs = await catalog.fetchScanRequests(10);
-        state.scanRequests = reqs;
-        const active = reqs.filter((r) => r.status === "pending" || r.status === "running");
-        if (active.length) {
-          const latest = active[0];
-          const label = latest.mode === "counts" ? "file/folder count" : `${latest.mode} metadata`;
-          showScanNotice(
-            `<span><strong>${active.length} scan${active.length === 1 ? "" : "s"} queued</strong> (latest: ${esc(label)}, ${esc(latest.status)}).</span>` +
-              `<a href="${ACTIONS_SCAN_URL}" target="_blank" rel="noopener">Run in GitHub Actions →</a>`,
-            "warn"
-          );
-        } else {
-          hideScanNotice();
-        }
-      } catch (_err) {
-        // Ignore gracefully if firestore.rules for scanRequests isn't deployed yet.
+    function renderProgressCard(run) {
+      if (!scanProgressCard) return;
+      if (!run) {
+        scanProgressCard.classList.add("hidden");
+        return;
       }
+      const p = run.progress || {};
+      const pct = Math.max(2, Math.min(100, Number(p.percent) || 0));
+      const modeLabel = run.mode === "counts" ? "Updating folder counts" : "Scanning metadata & years";
+      if (scanProgressTitle) scanProgressTitle.textContent = modeLabel;
+      if (scanProgressPct) scanProgressPct.textContent = `${pct}%`;
+      if (scanProgressBar) scanProgressBar.style.width = `${pct}%`;
+      if (scanProgressMsg) scanProgressMsg.textContent = p.message || `${p.phase || "running"}…`;
+      scanProgressCard.classList.remove("hidden");
+    }
+
+    function startActiveScanListener() {
+      if (state.activeScanUnsub) return;
+      state.activeScanUnsub = catalog.subscribeActiveScanRuns(
+        (activeRuns) => {
+          const current = activeRuns[0] || null;
+          if (current) {
+            renderProgressCard(current);
+            setScanButtonsDisabled(true);
+          } else if (!state.scanInFlight) {
+            renderProgressCard(null);
+            setScanButtonsDisabled(false);
+          }
+        },
+        () => {}
+      );
+    }
+
+    function stopActiveScanListener() {
+      if (state.activeScanUnsub) {
+        state.activeScanUnsub();
+        state.activeScanUnsub = null;
+      }
+      renderProgressCard(null);
     }
 
     async function triggerScanRequest(mode) {
-      if (!state.authorized) return;
-      const label = mode === "counts"
-        ? "file & folder count scan"
-        : "full metadata scan (years, cameras, GPS, duplicates)";
+      if (!state.authorized || state.scanInFlight) return;
       const rootId = state.roots[0]?.rootId || "primary";
+      state.scanInFlight = true;
       setScanButtonsDisabled(true);
-      showScanNotice(`<span>Queuing ${esc(label)}…</span>`);
-      try {
-        const req = await catalog.queueScanRequest({
-          mode,
-          rootId,
-          requestedBy: auth.currentUser?.email || "",
+
+      if (mode === "counts") {
+        hideScanNotice();
+        renderProgressCard({
+          mode: "counts",
+          progress: { percent: 25, message: "Walking Google Drive folders via Cloud Function…" },
         });
-        state.scanRequests.unshift(req);
-        showScanNotice(
-          `<span>Queued <strong>${esc(label)}</strong> (${esc(req.id.slice(0, 8))}). Process via <code>photo-gc process-scans</code> or GitHub Actions.</span>` +
-            `<a href="${ACTIONS_SCAN_URL}" target="_blank" rel="noopener">Open Drive Scan →</a>`,
-          "ok"
-        );
-        if (state.activeTab === "system" && state.systemSubTab === "scans") {
-          await renderSystem();
+        try {
+          const res = await catalog.refreshFolderCounts(rootId);
+          if (res.stats) state.stats = res.stats;
+          if (Array.isArray(res.folders)) state.folders = res.folders;
+          updateReviewBadge();
+          const s = res.summary || {};
+          const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+          showScanNotice(
+            `<span><strong>Counts updated</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.totalFolders || 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes || 0))}</span>`,
+            "ok"
+          );
+          await loadPublicDashboard();
+          await switchTab(state.activeTab);
+        } catch (err) {
+          showScanNotice(`<span>Count scan failed: ${esc(err.message)}</span>`, "err");
+        } finally {
+          state.scanInFlight = false;
+          renderProgressCard(null);
+          setScanButtonsDisabled(false);
         }
+        return;
+      }
+
+      // Full metadata scan (years taken, cameras, GPS, duplicates) with live Firestore progress.
+      hideScanNotice();
+      renderProgressCard({
+        mode: "full",
+        progress: { percent: 4, message: "Starting metadata scan Cloud Function…" },
+      });
+      try {
+        const res = await catalog.runMetadataScan({ rootId });
+        if (res.stats) state.stats = res.stats;
+        state.folders = [];
+        updateReviewBadge();
+        const s = res.summary || {};
+        const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+        const partialNote = s.truncatedByWriteCap ? " (partial — re-run to continue)" : "";
+        showScanNotice(
+          `<span><strong>Metadata scan ${esc(res.status || "done")}${esc(partialNote)}</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years · ${Number(s.discovered || 0)} new, ${Number(s.modified || 0)} updated</span>`,
+          res.status === "completed" ? "ok" : "warn"
+        );
+        await loadPublicDashboard();
+        await switchTab(state.activeTab);
       } catch (err) {
-        showScanNotice(`<span>Could not queue scan: ${esc(err.message)}</span>`, "err");
+        showScanNotice(`<span>Metadata scan failed: ${esc(err.message)}</span>`, "err");
       } finally {
+        state.scanInFlight = false;
+        renderProgressCard(null);
         setScanButtonsDisabled(false);
       }
     }
 
     async function refreshAllData() {
-      if (btnQuickRefresh) btnQuickRefresh.disabled = true;
+      if (btnQuickRefresh) {
+        btnQuickRefresh.disabled = true;
+        btnQuickRefresh.textContent = "Refreshing…";
+      }
       try {
         state.folders = [];
         state.roots = [];
         await loadPublicDashboard();
         if (state.authorized) {
-          await refreshScanStatusBanner();
           await switchTab(state.activeTab);
+          const s = state.stats;
+          if (s) {
+            const t = new Date().toLocaleTimeString();
+            showScanNotice(
+              `<span>Refreshed at ${esc(t)} · ${(s.totalFiles ?? 0).toLocaleString()} files · ${(s.totalFolders ?? 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes ?? 0))}</span>`,
+              "ok"
+            );
+          } else {
+            showScanNotice(`<span>Refreshed — no library stats found yet.</span>`, "warn");
+          }
         }
+      } catch (err) {
+        showScanNotice(`<span>Refresh failed: ${esc(err.message)}</span>`, "err");
       } finally {
-        if (btnQuickRefresh) btnQuickRefresh.disabled = false;
+        if (btnQuickRefresh) {
+          btnQuickRefresh.disabled = false;
+          btnQuickRefresh.textContent = "Refresh";
+        }
       }
     }
 
@@ -1326,102 +1402,86 @@
     }
 
     async function renderSystemScansInto(container) {
-      container.innerHTML = `<p class="muted">Loading scan queue &amp; run history…</p>`;
+      container.innerHTML = `<p class="muted">Loading scan history…</p>`;
       const [roots, runs, reqs] = await Promise.all([
         state.roots.length ? state.roots : catalog.fetchScanRoots(),
         catalog.fetchScanRuns(20),
-        catalog.fetchScanRequests(15).catch(() => []),
+        catalog.fetchScanRequests(10).catch(() => []),
       ]);
       state.roots = roots;
       state.runs = runs;
-      state.scanRequests = reqs;
+      const stalePending = reqs.filter((q) => q.status === "pending");
 
-      const reqsHtml = reqs.length
-        ? reqs
-            .map((q) => {
-              const summary = q.resultSummary
-                ? ` · ${Number(q.resultSummary.totalFiles || 0).toLocaleString()} files, ${Number(q.resultSummary.totalFolders || 0).toLocaleString()} folders${q.resultSummary.years ? `, ${q.resultSummary.years} yr buckets` : ""}`
-                : "";
-              const cancelBtn = q.status === "pending"
-                ? `<button class="secondary" style="font-size:0.74rem;padding:0.22rem 0.55rem;" data-cancel-scan="${esc(q.id)}">Cancel</button>`
-                : "";
-              return `
-                <div class="item-card">
-                  <div class="item-row">
-                    <div class="chip-row">
-                      <span class="badge info">${esc(q.mode)}</span>
-                      ${stateBadge(q.status)}
-                    </div>
-                    <div class="chip-row" style="align-items:center;">
-                      <span class="muted" style="font-size:0.75rem;">${esc(formatTimestamp(q.requestedAt))}</span>
-                      ${cancelBtn}
-                    </div>
-                  </div>
-                  <div class="muted" style="font-size:0.78rem;">${esc(q.requestedBy || "web")}${esc(summary)}</div>
-                  ${q.error ? `<div style="color:var(--err);font-size:0.76rem;">${esc(q.error)}</div>` : ""}
-                </div>`;
-            })
-            .join("")
-        : `<div class="panel muted">No scan requests queued yet.</div>`;
+      const staleHtml = stalePending.length
+        ? `
+          <div class="banner warn" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
+            <span>${stalePending.length} old queued request${stalePending.length === 1 ? "" : "s"} left over from before native Cloud Function scanning.</span>
+            <button id="btnClearStaleReqs" class="secondary" type="button" style="font-size:0.75rem;padding:0.25rem 0.6rem;">Clear stale queue</button>
+          </div>`
+        : "";
 
       const runsHtml = runs
-        .map(
-          (r) => `
+        .map((r) => {
+          const prog = r.status === "running" && r.progress
+            ? `<div class="progress-track" style="margin-top:0.35rem;"><div class="progress-fill" style="width:${Math.max(2, Math.min(100, Number(r.progress.percent) || 0))}%;"></div></div>
+               <div class="muted" style="font-size:0.74rem;">${esc(r.progress.message || "")} (${esc(r.progress.percent ?? 0)}%)</div>`
+            : "";
+          return `
           <div class="item-card">
             <div class="item-row">
               <span class="mono">${esc(r.runId)}</span>
               <div class="chip-row"><span class="badge info">${esc(r.mode)}</span> ${stateBadge(r.status)}</div>
             </div>
-            <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)} &middot; hash ${esc((r.configHash || "").slice(0, 12))}</div>
-            <div class="mono muted" style="font-size:0.76rem;">${esc(JSON.stringify(r.summary || {}))}</div>
-          </div>`
-        )
+            <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)}</div>
+            ${prog}
+            ${r.summary ? `<div class="mono muted" style="font-size:0.76rem;">${esc(JSON.stringify(r.summary))}</div>` : ""}
+          </div>`;
+        })
         .join("");
 
       container.innerHTML = `
         <div class="panel">
           <div class="section-heading">Session &amp; Architecture</div>
           <div class="kv-grid">
-            <div class="kv-key">Session Quota</div><div id="sysSessionUsage" class="kv-val mono">${usage.reads} read${usage.reads === 1 ? "" : "s"} · ${usage.writes} write${usage.writes === 1 ? "" : "s"}</div>
+            <div class="kv-key">Session Usage</div><div id="sysSessionUsage" class="kv-val mono">${usage.reads} read${usage.reads === 1 ? "" : "s"} · ${usage.writes} write${usage.writes === 1 ? "" : "s"}</div>
             <div class="kv-key">Signed in as</div><div class="kv-val">${esc(auth.currentUser?.email || "—")}</div>
-            <div class="kv-key">Plan</div><div class="kv-val">Firebase Blaze (free-tier quota discipline)</div>
-            <div class="kv-key">Drive OAuth</div><div class="kv-val muted">None requested in browser; server-side Service Account only</div>
+            <div class="kv-key">Runtime</div><div class="kv-val">Firebase Blaze · Cloud Functions 2nd gen (Node.js 24, us-west1)</div>
+            <div class="kv-key">Drive OAuth</div><div class="kv-val muted">None in browser; server-side Service Account only</div>
           </div>
         </div>
 
         <div class="panel">
-          <div class="section-heading">
-            <span>Drive Scan Runner</span>
-            <a href="${ACTIONS_SCAN_URL}" target="_blank" rel="noopener" style="font-size:0.8rem;">Open GitHub Actions →</a>
-          </div>
+          <div class="section-heading">Native Drive Scanner (Cloud Functions)</div>
+          <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
+            <strong>Update Counts</strong> refreshes files, folders, and sizes in ~1–3 seconds. <strong>Scan Metadata</strong> extracts years taken, cameras, GPS, SHA-256 duplicates, and findings with live progress above.
+          </p>
           <div class="chip-row" style="margin-bottom:0.65rem;">
             <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
             <button type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
           </div>
-          <pre class="json-box"># Process requests queued from the buttons above:
-PYTHONPATH=src .venv/bin/python -m photo_gc process-scans --root-folder-id &lt;FOLDER_ID&gt; --no-initial-discovery-events
-
-# Or run directly:
-PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode counts --root-folder-id &lt;FOLDER_ID&gt; --write-firestore
+          <details>
+            <summary class="muted" style="font-size:0.78rem;cursor:pointer;">CLI commands for 100k+ bulk offline imports</summary>
+            <pre class="json-box" style="margin-top:0.45rem;">PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode counts --root-folder-id &lt;FOLDER_ID&gt; --write-firestore
 PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &lt;FOLDER_ID&gt; --write-firestore --no-initial-discovery-events</pre>
+          </details>
         </div>
 
-        <div class="section-heading">Queued Scan Requests</div>
-        <div class="list-stack" style="margin-bottom:1rem;">${reqsHtml}</div>
+        ${staleHtml}
         <div class="section-heading">Scan Run History</div>
         <div class="list-stack">${runsHtml || `<div class="panel muted">No scan runs yet.</div>`}</div>`;
 
       container.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
         btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
       });
-      container.querySelectorAll("[data-cancel-scan]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          await catalog.cancelScanRequest(btn.dataset.cancelScan);
-          await refreshScanStatusBanner();
+      const clearBtn = document.getElementById("btnClearStaleReqs");
+      if (clearBtn) {
+        clearBtn.addEventListener("click", async () => {
+          clearBtn.disabled = true;
+          const n = await catalog.clearStaleScanRequests();
+          showScanNotice(`<span>Cleared ${n} stale queued request${n === 1 ? "" : "s"}.</span>`, "ok");
           await renderSystemScansInto(container);
         });
-      });
+      }
     }
 
     async function loadEventsInto(container, append = false) {
@@ -1551,6 +1611,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &l
         authNotice.classList.add("hidden");
         workspace.classList.add("hidden");
         publicDashboard.classList.remove("hidden");
+        stopActiveScanListener();
         destroyLocationsMap();
         return;
       }
@@ -1566,7 +1627,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &l
         publicDashboard.classList.add("hidden");
         workspace.classList.remove("hidden");
         updateReviewBadge();
-        refreshScanStatusBanner();
+        startActiveScanListener();
         switchTab(state.activeTab);
       } catch (_err) {
         state.authorized = false;

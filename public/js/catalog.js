@@ -7,9 +7,8 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.7.0";
+  const APP_VERSION = "0.8.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
-  const SCAN_MODES = new Set(["counts", "full", "incremental"]);
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
@@ -102,31 +101,63 @@
       return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     }
 
-    async queueScanRequest({ mode = "counts", rootId = "primary", requestedBy = "" } = {}) {
-      const normalized = String(mode || "").toLowerCase();
-      if (!SCAN_MODES.has(normalized)) {
-        throw new Error(`Unsupported scan mode: ${normalized}`);
+    async refreshFolderCounts(rootId = "primary") {
+      if (!this.functions) {
+        throw new Error("Firebase Functions SDK is not loaded.");
       }
-      const now = new Date().toISOString();
-      const doc = {
-        mode: normalized,
-        rootId: String(rootId || "primary"),
-        status: "pending",
-        requestedBy: String(requestedBy || ""),
-        requestedAt: now,
-        updatedAt: now,
-      };
-      const ref = await this.db.collection("scanRequests").add(doc);
-      this._recordWrites(1);
-      return { id: ref.id, ...doc };
+      const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 120000 });
+      const res = await fn({ rootId });
+      return res && res.data ? res.data : {};
     }
 
-    async cancelScanRequest(requestId) {
-      await this.db.collection("scanRequests").doc(requestId).set(
-        { status: "cancelled", updatedAt: new Date().toISOString() },
-        { merge: true }
-      );
-      this._recordWrites(1);
+    async runMetadataScan({ rootId = "primary", maxWrites = 18000 } = {}) {
+      if (!this.functions) {
+        throw new Error("Firebase Functions SDK is not loaded.");
+      }
+      const fn = this.functions.httpsCallable("runMetadataScan", { timeout: 540000 });
+      const res = await fn({ rootId, maxWrites });
+      return res && res.data ? res.data : {};
+    }
+
+    subscribeActiveScanRuns(onUpdate, onError) {
+      return this.db
+        .collection("scanRuns")
+        .where("status", "==", "running")
+        .limit(5)
+        .onSnapshot(
+          (snap) => {
+            this._recordReads(Math.max(1, snap.size));
+            const runs = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+            onUpdate(runs);
+          },
+          (err) => {
+            if (onError) onError(err);
+          }
+        );
+    }
+
+    async clearStaleScanRequests() {
+      const snap = await this.db
+        .collection("scanRequests")
+        .where("status", "==", "pending")
+        .limit(50)
+        .get();
+      this._recordReads(snap.size);
+      if (snap.empty) return 0;
+      const now = new Date().toISOString();
+      const batch = this.db.batch();
+      for (const doc of snap.docs) {
+        batch.set(
+          doc.ref,
+          { status: "cancelled", note: "Cleared (replaced by native Cloud Functions)", updatedAt: now },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+      this._recordWrites(snap.size);
+      return snap.size;
     }
 
     async fetchFolders(limitCount = 200) {

@@ -1,10 +1,14 @@
-name: Drive Scan
+name: Drive Scan (Bulk CLI Backup)
+
+# Routine folder count updates and metadata scans run natively via Firebase Cloud Functions
+# (refreshFolderCounts / runMetadataScan) on the Blaze plan. This workflow is kept only as an
+# optional manual runner for bulk 100k+ scans or dry-run diagnostics.
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Scan mode to run (queue processes pending scanRequests from photo-gc.web.app)"
+        description: "Scan mode to run"
         required: true
         type: choice
         default: counts
@@ -41,9 +45,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip

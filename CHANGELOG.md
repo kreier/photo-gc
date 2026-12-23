@@ -5,6 +5,26 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-23
+
+### Added
+- **Native Blaze-plan Cloud Functions for scanning** (`functions/scanner.js`, `functions/index.js`):
+  - `refreshFolderCounts` (2nd gen, Node.js 24, `us-west1`): fast Drive tree walk returning exact file/folder counts and total bytes in ~1–3 seconds, updating `folders/`, `stats/library` (preserving metadata breakdowns), and `scanRuns/`.
+  - `runMetadataScan` (2nd gen, Node.js 24, `us-west1`, `1GiB`, `timeoutSeconds: 540`): extracts years taken, camera make/model, MIME/extension breakdowns, exact private GPS, SHA-256 duplicates, and findings while preserving manual overrides and cached WebP thumbnails, streaming live progress (`phase`, `percent`, `message`) to `scanRuns/{runId}`.
+  - Automatically supersedes stale `pending` documents in `scanRequests/`.
+- **Live scan progress bar & Refresh feedback** in `photo-gc.web.app`:
+  - **Refresh** now visibly shows `Refreshing…` and confirms with file/folder counts and timestamp.
+  - **Update Counts** invokes `refreshFolderCounts` directly and updates `Library`, `Folders`, and `Stats` immediately.
+  - **Scan Metadata** invokes `runMetadataScan` directly with a real-time Firestore `onSnapshot` progress bar (reconnects on page reload).
+  - **Clear stale queue** button in **System** cleans up any leftover `scanRequests` from `v0.7.0`.
+- Unit test suite for the Cloud Function scanner logic (`functions/scanner.test.js`).
+
+### Changed
+- Removed the dead `scanRequests` queue UX and GitHub Actions redirects from the primary web workspace.
+- Updated `.github/workflows/scan.yml` to **`actions/checkout@v7`** and **`actions/setup-python@v7`** (native **Node.js 24**, fixing Node 20 deprecation warnings) and `ref: ${{ github.ref_name }}` (fixing stale SHA checkout errors on manual dispatch).
+- Updated `firestore.rules` comments and `docs/index.md` to reflect Blaze-native Cloud Functions for routine scans (keeping Python CLI for 100k+ bulk offline imports).
+- Bumped frontend version and PWA shell cache to `v0.8.0` (`photo-gc-shell-v10`).
+
 ## [0.7.0] - 2026-12-23
 
 ### Added

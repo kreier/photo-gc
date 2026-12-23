@@ -15,7 +15,8 @@ service cloud.firestore {
     }
 
     // Public pre-aggregated library statistics ONLY (ADR-0003, ADR-0005).
-    // Updated out-of-band by the Drive sync worker via Firebase Admin SDK.
+    // Updated by Firebase Cloud Functions (refreshFolderCounts / runMetadataScan)
+    // or the Drive indexer CLI via Firebase Admin SDK.
     // Must never contain filenames, Drive IDs, paths, or GPS coordinates.
     match /stats/library {
       allow read: if true;
@@ -77,7 +78,7 @@ service cloud.firestore {
       allow read, write: if isAuthorizedUser();
     }
 
-    // Queued scan requests (counts or full metadata scan) processed out-of-band.
+    // Legacy queued scan requests (routine scans now run directly in Cloud Functions).
     match /scanRequests/{requestId} {
       allow read, write: if isAuthorizedUser();
     }

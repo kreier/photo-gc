@@ -353,6 +353,34 @@ main {
 .scan-inline.warn { background: var(--warn-dim); border-color: rgba(251, 191, 36, 0.35); color: #fde68a; }
 .scan-inline.err { background: var(--err-dim); border-color: rgba(248, 113, 113, 0.35); color: #fecaca; }
 
+/* Live scan progress card (v0.8.0) */
+.progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.75rem 0.95rem;
+  margin-bottom: 0.85rem;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: var(--surface);
+}
+
+.progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+  transition: width 0.35s ease;
+}
+
 /* Sub-tabs inside Review / System */
 .subtabs {
   display: flex;
