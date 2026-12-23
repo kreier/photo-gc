@@ -77,6 +77,11 @@ service cloud.firestore {
       allow read, write: if isAuthorizedUser();
     }
 
+    // Queued scan requests (counts or full metadata scan) processed out-of-band.
+    match /scanRequests/{requestId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
     // Deny all other paths by default.
     match /{document=**} {
       allow read, write: if false;

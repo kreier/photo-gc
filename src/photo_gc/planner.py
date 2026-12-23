@@ -16,8 +16,9 @@ from .classifier import (
     classify_drive_item,
     detect_companion_proposals,
     extract_technical_metadata,
+    is_excluded,
 )
-from .config import SCANNER_VERSION, ScanRootConfig
+from .config import GOOGLE_FOLDER_MIME, SCANNER_VERSION, ScanRootConfig
 from .models import (
     DriveItem,
     ScanEvent,
@@ -44,6 +45,7 @@ class CatalogState:
     folders: dict[str, dict[str, Any]] = field(default_factory=dict)
     duplicate_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_state: dict[str, Any] = field(default_factory=dict)
+    public_stats: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -263,6 +265,8 @@ def _compute_public_stats(
     findings: dict[str, dict[str, Any]],
     duplicate_groups: dict[str, dict[str, Any]],
     now: str,
+    scan_mode: str = "full",
+    existing_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strictly aggregate `stats/library` document."""
     by_year: dict[str, int] = {}
@@ -319,6 +323,7 @@ def _compute_public_stats(
     )
     dup_extra_bytes = sum(int(g.get("extraBytes") or 0) for g in duplicate_groups.values())
 
+    prev = existing_stats or {}
     doc = {
         "totalPhotos": len(photo_ids),
         "totalFiles": total_files,
@@ -335,6 +340,9 @@ def _compute_public_stats(
         "byCamera": dict(sorted(by_camera.items())),
         "byCategory": dict(sorted(by_category.items())),
         "lastSyncedAt": now,
+        "lastScanMode": scan_mode,
+        "lastCountsScanAt": prev.get("lastCountsScanAt"),
+        "lastFullScanAt": now if scan_mode == "full" else prev.get("lastFullScanAt"),
         "scannerVersion": SCANNER_VERSION,
     }
     assert_public_stats_safe(doc)
@@ -770,6 +778,8 @@ def plan_full_scan(
         findings=merged_findings,
         duplicate_groups=dup_groups,
         now=ts,
+        scan_mode="full",
+        existing_stats=existing_state.public_stats,
     )
 
     if allow_missing_detection:
@@ -940,6 +950,8 @@ def plan_incremental_scan(
         findings=merged_findings,
         duplicate_groups=dup_groups,
         now=ts,
+        scan_mode="incremental",
+        existing_stats=existing_state.public_stats,
     )
     plan.sync_state_update = {
         "rootId": config.root_id,
@@ -948,4 +960,139 @@ def plan_incremental_scan(
         "lastIncrementalScanAt": ts,
         "updatedAt": ts,
     }
+    return plan
+
+
+def plan_counts_scan(
+    *,
+    config: ScanRootConfig,
+    observed_items: list[DriveItem],
+    existing_stats: dict[str, Any] | None = None,
+    scan_status: str = "completed",
+    errors: list[dict[str, Any]] | None = None,
+    now: str | None = None,
+    run_id: str | None = None,
+) -> ScanPlan:
+    """Plan a lightweight counts-only scan (zero per-file writes).
+
+    Updates `folders/` rollups, `scanRuns/`, and aggregate counts inside
+    `stats/library` while preserving previously extracted metadata distributions
+    (`byYear`, `byCamera`, `byMimeType`, `byExtension`, `byCategory`, etc.).
+    """
+    ts = now or _utc_now()
+    rid = run_id or f"cnt_{ts.replace(':', '').replace('-', '')}_{uuid.uuid4().hex[:6]}"
+    err_list = list(errors or [])
+
+    folder_map: dict[str, dict[str, Any]] = {
+        config.drive_folder_id: {
+            "folderId": config.drive_folder_id,
+            "name": "root",
+            "parentId": "",
+            "relPath": "",
+            "directFileCount": 0,
+            "totalFileCount": 0,
+            "totalBytes": 0,
+            "lastSyncedAt": ts,
+        }
+    }
+
+    non_folder_items: list[DriveItem] = []
+    excluded = 0
+
+    ordered_items = sorted(observed_items, key=lambda i: (i.rel_path.lower(), i.rel_path, i.id))
+    for item in ordered_items:
+        if item.trashed:
+            continue
+        if is_excluded(item.rel_path, item.name, config.exclude_patterns):
+            excluded += 1
+            continue
+        if item.mime_type == GOOGLE_FOLDER_MIME:
+            folder_map[item.id] = {
+                "folderId": item.id,
+                "name": item.name,
+                "parentId": item.parent_id,
+                "relPath": item.rel_path,
+                "directFileCount": 0,
+                "totalFileCount": 0,
+                "totalBytes": 0,
+                "lastSyncedAt": ts,
+            }
+        else:
+            non_folder_items.append(item)
+
+    total_files = 0
+    total_bytes = 0
+    for item in non_folder_items:
+        size = int(item.size_bytes or 0)
+        total_files += 1
+        total_bytes += size
+        pid = str(item.parent_id or "")
+        if pid in folder_map:
+            folder_map[pid]["directFileCount"] += 1
+        seen: set[str] = set()
+        cursor = pid
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            if cursor not in folder_map:
+                break
+            folder_map[cursor]["totalFileCount"] += 1
+            folder_map[cursor]["totalBytes"] += size
+            cursor = str(folder_map[cursor].get("parentId", ""))
+
+    summary: dict[str, int] = {
+        "totalFiles": total_files,
+        "totalFolders": len(folder_map),
+        "totalBytes": total_bytes,
+        "excluded": excluded,
+        "errors": len(err_list),
+    }
+
+    plan = ScanPlan(
+        scan_run=ScanRun(
+            run_id=rid,
+            root_id=config.root_id,
+            mode="counts",
+            status=scan_status,
+            scanner_version=SCANNER_VERSION,
+            config_snapshot=config.reproducibility_snapshot(),
+            config_hash=config.config_hash,
+            started_at=ts,
+            completed_at=ts,
+            summary=summary,
+            errors=err_list,
+        ),
+        scan_root_doc=config.to_firestore_doc(),
+    )
+
+    # On total failure with no observed items, leave stats/folders untouched.
+    if scan_status == "failed" and not observed_items:
+        return plan
+
+    plan.folder_upserts = folder_map
+
+    prev = existing_stats or {}
+    preserve_photo_count = prev.get("totalFiles") == total_files and prev.get("totalPhotos") is not None
+    stats_doc = {
+        "totalPhotos": int(prev["totalPhotos"]) if preserve_photo_count else total_files,
+        "totalFiles": total_files,
+        "missingFiles": int(prev.get("missingFiles") or 0),
+        "totalBytes": total_bytes,
+        "totalFolders": len(folder_map),
+        "duplicateGroupCount": int(prev.get("duplicateGroupCount") or 0),
+        "duplicateExtraBytes": int(prev.get("duplicateExtraBytes") or 0),
+        "findingsCount": int(prev.get("findingsCount") or 0),
+        "hasGpsCount": int(prev.get("hasGpsCount") or 0),
+        "byYear": dict(prev.get("byYear") or {}),
+        "byMimeType": dict(prev.get("byMimeType") or {}),
+        "byExtension": dict(prev.get("byExtension") or {}),
+        "byCamera": dict(prev.get("byCamera") or {}),
+        "byCategory": dict(prev.get("byCategory") or {}),
+        "lastSyncedAt": ts,
+        "lastScanMode": "counts",
+        "lastCountsScanAt": ts,
+        "lastFullScanAt": prev.get("lastFullScanAt"),
+        "scannerVersion": SCANNER_VERSION,
+    }
+    assert_public_stats_safe(stats_doc)
+    plan.stats_library = stats_doc
     return plan

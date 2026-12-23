@@ -14,6 +14,8 @@ from .models import DriveItem
 
 DRIVE_READONLY_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 
+COUNTS_FILE_FIELDS = "id,name,parents,mimeType,size,trashed"
+
 FILE_FIELDS = (
     "id,name,parents,mimeType,fileExtension,size,sha256Checksum,md5Checksum,"
     "headRevisionId,createdTime,modifiedTime,trashed,"
@@ -56,7 +58,7 @@ class GoogleDriveClient:
         )
         self._service = build("drive", "v3", credentials=creds, cache_discovery=False)
 
-    def _list_children(self, folder_id: str) -> list[dict[str, Any]]:
+    def _list_children(self, folder_id: str, *, fields: str = FILE_FIELDS) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         page_token: str | None = None
         query = f"'{folder_id}' in parents and trashed = false"
@@ -67,7 +69,7 @@ class GoogleDriveClient:
                 .list(
                     q=query,
                     pageSize=1000,
-                    fields=f"nextPageToken,files({FILE_FIELDS})",
+                    fields=f"nextPageToken,files({fields})",
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                     pageToken=page_token,
@@ -81,7 +83,7 @@ class GoogleDriveClient:
         return results
 
     def list_tree(
-        self, config: ScanRootConfig
+        self, config: ScanRootConfig, *, fields: str = FILE_FIELDS
     ) -> tuple[list[DriveItem], list[dict[str, Any]]]:
         """Recursively list the configured root folder in deterministic order."""
         items: list[DriveItem] = []
@@ -92,7 +94,7 @@ class GoogleDriveClient:
         while queue:
             folder_id, prefix = queue.popleft()
             try:
-                children = self._list_children(folder_id)
+                children = self._list_children(folder_id, fields=fields)
             except Exception as exc:  # pragma: no cover - requires live Drive API
                 errors.append({"folderId": folder_id, "relPath": prefix, "error": str(exc)})
                 continue
@@ -111,6 +113,12 @@ class GoogleDriveClient:
                         queue.append((item.id, rel_path))
 
         return items, errors
+
+    def list_counts_tree(
+        self, config: ScanRootConfig
+    ) -> tuple[list[DriveItem], list[dict[str, Any]]]:
+        """Fast recursive listing fetching only minimal fields for file/folder counts."""
+        return self.list_tree(config, fields=COUNTS_FILE_FIELDS)
 
     def get_start_page_token(self) -> str:
         resp = (

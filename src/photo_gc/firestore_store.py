@@ -26,6 +26,7 @@ def save_local_state(path: Path, state: CatalogState) -> None:
         "folders": state.folders,
         "duplicateGroups": state.duplicate_groups,
         "syncState": state.sync_state,
+        "publicStats": state.public_stats,
     }
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -42,6 +43,7 @@ def load_local_state(path: Path) -> CatalogState:
         folders=dict(raw.get("folders") or {}),
         duplicate_groups=dict(raw.get("duplicateGroups") or {}),
         sync_state=dict(raw.get("syncState") or {}),
+        public_stats=dict(raw.get("publicStats") or {}),
     )
 
 
@@ -54,6 +56,7 @@ def apply_plan_to_state(state: CatalogState, plan: ScanPlan) -> CatalogState:
         folders={**state.folders, **plan.folder_upserts},
         duplicate_groups={**state.duplicate_groups, **plan.duplicate_group_upserts},
         sync_state=dict(plan.sync_state_update or state.sync_state),
+        public_stats=dict(plan.stats_library or state.public_stats),
     )
     for sha in plan.duplicate_group_deletes:
         next_state.duplicate_groups.pop(sha, None)
@@ -134,6 +137,7 @@ class InMemoryCatalogStore:
                 k: dict(v) for k, v in self.collections.get("duplicateGroups", {}).items()
             },
             sync_state=dict(self.collections.get("syncState", {}).get(root_id) or {}),
+            public_stats=dict(self.collections.get("stats", {}).get("library") or {}),
         )
 
     def commit_plan(
@@ -161,7 +165,7 @@ class InMemoryCatalogStore:
 
 
 class FirestoreCatalogStore:
-    """Firebase Admin SDK Firestore writer with Spark quota guardrails."""
+    """Firebase Admin SDK Firestore writer with free-tier quota guardrails (Blaze plan)."""
 
     def __init__(self, credentials_path: str, project_id: str | None = None) -> None:
         try:
@@ -207,6 +211,7 @@ class FirestoreCatalogStore:
         }
         sync_snap = self._db.collection("syncState").document(root_id).get()
         sync_state = sync_snap.to_dict() if sync_snap.exists else {}
+        public_stats = self.load_public_stats()
         return CatalogState(
             files=files,
             photos=photos,
@@ -214,7 +219,29 @@ class FirestoreCatalogStore:
             folders=folders,
             duplicate_groups=dup_groups,
             sync_state=sync_state or {},
+            public_stats=public_stats,
         )
+
+    def load_public_stats(self) -> dict[str, Any]:
+        """Load current public `stats/library` document (1 Firestore read)."""
+        snap = self._db.collection("stats").document("library").get()
+        return dict(snap.to_dict() or {}) if snap.exists else {}
+
+    def list_pending_scan_requests(self, *, limit: int = 10) -> list[tuple[str, dict[str, Any]]]:
+        """Return pending scan requests ordered oldest-first."""
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
+        snaps = (
+            self._db.collection("scanRequests")
+            .where(filter=FieldFilter("status", "==", "pending"))
+            .order_by("requestedAt")
+            .limit(limit)
+            .stream()
+        )
+        return [(s.id, dict(s.to_dict() or {})) for s in snaps]
+
+    def update_scan_request(self, request_id: str, updates: dict[str, Any]) -> None:
+        self._db.collection("scanRequests").document(request_id).set(updates, merge=True)
 
     def commit_plan(
         self,

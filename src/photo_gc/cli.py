@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import ScanRootConfig
@@ -15,7 +16,11 @@ from .firestore_store import (
     load_local_state,
     save_local_state,
 )
-from .planner import CatalogState, ScanPlan, plan_full_scan, plan_incremental_scan
+from .planner import CatalogState, ScanPlan, plan_counts_scan, plan_full_scan, plan_incremental_scan
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -38,17 +43,27 @@ def _print_summary(plan: ScanPlan, *, dry_run: bool) -> None:
     print(f"Run ID       : {plan.scan_run.run_id}")
     print(f"Status       : {plan.scan_run.status}")
     print(f"Config Hash  : {plan.scan_run.config_hash[:16]}...")
-    print(
-        "Counts       : "
-        f"discovered={summary.get('discovered', 0)} "
-        f"unchanged={summary.get('unchanged', 0)} "
-        f"moved={summary.get('moved', 0)} "
-        f"modified={summary.get('modified', 0)} "
-        f"missing={summary.get('missing', 0)} "
-        f"findings={summary.get('findings', 0)} "
-        f"excluded={summary.get('excluded', 0)} "
-        f"errors={summary.get('errors', 0)}"
-    )
+    if plan.scan_run.mode == "counts":
+        print(
+            "Counts       : "
+            f"files={summary.get('totalFiles', 0):,} "
+            f"folders={summary.get('totalFolders', 0):,} "
+            f"bytes={_format_bytes(summary.get('totalBytes', 0))} "
+            f"excluded={summary.get('excluded', 0)} "
+            f"errors={summary.get('errors', 0)}"
+        )
+    else:
+        print(
+            "Counts       : "
+            f"discovered={summary.get('discovered', 0)} "
+            f"unchanged={summary.get('unchanged', 0)} "
+            f"moved={summary.get('moved', 0)} "
+            f"modified={summary.get('modified', 0)} "
+            f"missing={summary.get('missing', 0)} "
+            f"findings={summary.get('findings', 0)} "
+            f"excluded={summary.get('excluded', 0)} "
+            f"errors={summary.get('errors', 0)}"
+        )
     if stats:
         print(f"Total Photos : {stats['totalPhotos']:,}")
         print(f"Total Files  : {stats['totalFiles']:,}")
@@ -62,7 +77,7 @@ def _print_summary(plan: ScanPlan, *, dry_run: bool) -> None:
         print(f"By Extension : {stats['byExtension']}")
         print(f"By Year      : {stats['byYear']}")
         print(f"By Camera    : {stats['byCamera']}")
-    print(f"Est. Writes  : {plan.estimated_writes:,} docs (Spark limit: 20,000/day)")
+    print(f"Est. Writes  : {plan.estimated_writes:,} docs (free-tier allowance: 20,000/day)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,9 +109,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Firebase project ID (default: photo-gc)",
     )
     scan.add_argument(
+        "--mode",
+        choices=("counts", "full", "incremental"),
+        default="full",
+        help="Scan mode: 'counts' (fast files/folders/bytes only), 'full' (EXIF/years/hashes), or 'incremental'",
+    )
+    scan.add_argument(
         "--incremental",
         action="store_true",
-        help="Use Google Drive changes.list watermark instead of a full tree walk",
+        help="Shortcut for --mode incremental (uses Drive changes.list watermark)",
     )
     scan.add_argument(
         "--write-firestore",
@@ -174,6 +195,48 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Actually perform Drive mutations (default is --dry-run)",
     )
+
+    proc_cmd = sub.add_parser(
+        "process-scans",
+        help="Process pending scanRequests/ queued from photo-gc.web.app (counts or full metadata scan)",
+    )
+    proc_cmd.add_argument(
+        "--root-id",
+        default=os.environ.get("PHOTO_GC_ROOT_ID", "primary"),
+        help="Default logical root ID (default: primary)",
+    )
+    proc_cmd.add_argument(
+        "--root-folder-id",
+        default=os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", ""),
+        help="Google Drive root folder ID (or set GOOGLE_DRIVE_ROOT_FOLDER_ID)",
+    )
+    proc_cmd.add_argument(
+        "--credentials",
+        default=os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "./service-account.json"),
+        help="Path to Service Account JSON key",
+    )
+    proc_cmd.add_argument(
+        "--project-id",
+        default=os.environ.get("FIREBASE_PROJECT_ID", "photo-gc"),
+        help="Firebase project ID (default: photo-gc)",
+    )
+    proc_cmd.add_argument(
+        "--max-writes",
+        type=int,
+        default=18000,
+        help="Safety cap on Firestore writes per scan request (default: 18000)",
+    )
+    proc_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="Maximum pending scan requests to process per run (default: 5)",
+    )
+    proc_cmd.add_argument(
+        "--no-initial-discovery-events",
+        action="store_true",
+        help="Skip per-file discovery events on full scans to conserve Firestore writes",
+    )
     return parser
 
 
@@ -246,6 +309,132 @@ def _cmd_apply_ops(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _execute_scan(
+    *,
+    mode: str,
+    config: ScanRootConfig,
+    drive: GoogleDriveClient,
+    fs_store: FirestoreCatalogStore | None,
+    existing_state: CatalogState,
+    emit_discovery_events: bool,
+) -> ScanPlan:
+    if mode == "counts":
+        items, errors = drive.list_counts_tree(config)
+        status = "completed" if not errors else ("failed" if not items else "partial")
+        existing_stats = (
+            fs_store.load_public_stats()
+            if fs_store is not None
+            else existing_state.public_stats
+        )
+        return plan_counts_scan(
+            config=config,
+            observed_items=items,
+            existing_stats=existing_stats,
+            scan_status=status,
+            errors=errors,
+        )
+
+    if mode == "incremental" and existing_state.sync_state.get("startPageToken"):
+        token = str(existing_state.sync_state["startPageToken"])
+        changed_items, removed_ids, new_token = drive.list_changes(token)
+        return plan_incremental_scan(
+            config=config,
+            changed_items=changed_items,
+            removed_ids=removed_ids,
+            existing_state=existing_state,
+            new_page_token=new_token,
+        )
+
+    start_token = drive.get_start_page_token()
+    items, errors = drive.list_tree(config)
+    status = "completed" if not errors else ("failed" if not items else "partial")
+    return plan_full_scan(
+        config=config,
+        observed_items=items,
+        existing_state=existing_state,
+        scan_status=status,
+        errors=errors,
+        new_page_token=start_token,
+        emit_discovery_events=emit_discovery_events,
+    )
+
+
+def _cmd_process_scans(args: argparse.Namespace) -> int:
+    if not args.root_folder_id:
+        print("Error: --root-folder-id (or GOOGLE_DRIVE_ROOT_FOLDER_ID) is required.", file=sys.stderr)
+        return 1
+    if not Path(args.credentials).exists():
+        print(f"Error: credentials file not found: {args.credentials}", file=sys.stderr)
+        return 1
+
+    fs_store = FirestoreCatalogStore(args.credentials, project_id=args.project_id)
+    pending = fs_store.list_pending_scan_requests(limit=args.limit)
+    if not pending:
+        print("No pending scan requests.")
+        return 0
+
+    drive = GoogleDriveClient(args.credentials)
+    print(f"=== photo-gc process-scans — {len(pending)} pending request(s) ===")
+
+    failed = 0
+    for req_id, req in pending:
+        mode = str(req.get("mode", "counts")).lower()
+        if mode not in {"counts", "full", "incremental"}:
+            err = f"Unsupported scan mode: {mode}"
+            fs_store.update_scan_request(req_id, {"status": "failed", "error": err, "updatedAt": _utc_now()})
+            print(f"[FAILED] {req_id}: {err}")
+            failed += 1
+            continue
+
+        root_id = str(req.get("rootId") or args.root_id)
+        config = ScanRootConfig(root_id=root_id, drive_folder_id=args.root_folder_id)
+        fs_store.update_scan_request(req_id, {"status": "running", "startedAt": _utc_now(), "updatedAt": _utc_now()})
+
+        try:
+            # For counts mode, skip loading all files/ to conserve Firestore read quota.
+            existing_state = CatalogState() if mode == "counts" else fs_store.load_state(config.root_id)
+            plan = _execute_scan(
+                mode=mode,
+                config=config,
+                drive=drive,
+                fs_store=fs_store,
+                existing_state=existing_state,
+                emit_discovery_events=not args.no_initial_discovery_events,
+            )
+            written = fs_store.commit_plan(plan, max_writes=args.max_writes)
+            _print_summary(plan, dry_run=False)
+            ts = _utc_now()
+            stats = plan.stats_library or {}
+            fs_store.update_scan_request(
+                req_id,
+                {
+                    "status": "completed" if plan.scan_run.status == "completed" else "partial",
+                    "runId": plan.scan_run.run_id,
+                    "writes": written,
+                    "resultSummary": {
+                        "totalFiles": stats.get("totalFiles", 0),
+                        "totalFolders": stats.get("totalFolders", 0),
+                        "totalBytes": stats.get("totalBytes", 0),
+                        "years": len(stats.get("byYear") or {}),
+                    },
+                    "error": None,
+                    "completedAt": ts,
+                    "updatedAt": ts,
+                },
+            )
+            print(f"[DONE] {req_id} ({mode}): {written:,} Firestore writes")
+        except Exception as exc:
+            err = str(exc)
+            fs_store.update_scan_request(
+                req_id,
+                {"status": "failed", "error": err, "updatedAt": _utc_now()},
+            )
+            print(f"[FAILED] {req_id} ({mode}): {err}", file=sys.stderr)
+            failed += 1
+
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -254,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_auth_oauth(args)
     if args.command == "apply-ops":
         return _cmd_apply_ops(args)
+    if args.command == "process-scans":
+        return _cmd_process_scans(args)
     if args.command != "scan":
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -272,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    mode = "incremental" if args.incremental else args.mode
     config = ScanRootConfig(
         root_id=args.root_id,
         drive_folder_id=args.root_folder_id,
@@ -282,33 +474,19 @@ def main(argv: list[str] | None = None) -> int:
     existing_state = CatalogState()
     if args.write_firestore:
         fs_store = FirestoreCatalogStore(args.credentials, project_id=args.project_id)
-        existing_state = fs_store.load_state(config.root_id)
+        if mode != "counts":
+            existing_state = fs_store.load_state(config.root_id)
     elif args.local_state is not None:
         existing_state = load_local_state(args.local_state)
 
-    if args.incremental and existing_state.sync_state.get("startPageToken"):
-        token = str(existing_state.sync_state["startPageToken"])
-        changed_items, removed_ids, new_token = drive.list_changes(token)
-        plan = plan_incremental_scan(
-            config=config,
-            changed_items=changed_items,
-            removed_ids=removed_ids,
-            existing_state=existing_state,
-            new_page_token=new_token,
-        )
-    else:
-        start_token = drive.get_start_page_token()
-        items, errors = drive.list_tree(config)
-        status = "completed" if not errors else ("failed" if not items else "partial")
-        plan = plan_full_scan(
-            config=config,
-            observed_items=items,
-            existing_state=existing_state,
-            scan_status=status,
-            errors=errors,
-            new_page_token=start_token,
-            emit_discovery_events=not args.no_initial_discovery_events,
-        )
+    plan = _execute_scan(
+        mode=mode,
+        config=config,
+        drive=drive,
+        fs_store=fs_store,
+        existing_state=existing_state,
+        emit_discovery_events=not args.no_initial_discovery_events,
+    )
 
     if args.write_firestore and fs_store is not None:
         written = fs_store.commit_plan(plan, max_writes=args.max_writes)

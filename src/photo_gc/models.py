@@ -23,6 +23,9 @@ PUBLIC_STATS_ALLOWED_KEYS = frozenset(
         "byCamera",
         "byCategory",
         "lastSyncedAt",
+        "lastScanMode",
+        "lastCountsScanAt",
+        "lastFullScanAt",
         "scannerVersion",
     }
 )

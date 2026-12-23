@@ -1,14 +1,15 @@
 /**
- * Decoupled Firestore + Drive-preview data layer for photo-gc.
+ * Decoupled Firestore + Cloud Storage + Cloud Functions data layer for photo-gc.
  * Keeping all queries here makes a future React/TypeScript migration straightforward.
  *
- * Tracks session Firestore reads and writes so Spark quota usage stays transparent.
+ * Tracks session Firestore reads and writes so Blaze free-tier usage stays transparent.
  */
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.6.0";
+  const APP_VERSION = "0.7.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
+  const SCAN_MODES = new Set(["counts", "full", "incremental"]);
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
@@ -89,6 +90,43 @@
         .get();
       this._recordReads(snap.size);
       return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    }
+
+    async fetchScanRequests(limitCount = 15) {
+      const snap = await this.db
+        .collection("scanRequests")
+        .orderBy("requestedAt", "desc")
+        .limit(limitCount)
+        .get();
+      this._recordReads(snap.size);
+      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    }
+
+    async queueScanRequest({ mode = "counts", rootId = "primary", requestedBy = "" } = {}) {
+      const normalized = String(mode || "").toLowerCase();
+      if (!SCAN_MODES.has(normalized)) {
+        throw new Error(`Unsupported scan mode: ${normalized}`);
+      }
+      const now = new Date().toISOString();
+      const doc = {
+        mode: normalized,
+        rootId: String(rootId || "primary"),
+        status: "pending",
+        requestedBy: String(requestedBy || ""),
+        requestedAt: now,
+        updatedAt: now,
+      };
+      const ref = await this.db.collection("scanRequests").add(doc);
+      this._recordWrites(1);
+      return { id: ref.id, ...doc };
+    }
+
+    async cancelScanRequest(requestId) {
+      await this.db.collection("scanRequests").doc(requestId).set(
+        { status: "cancelled", updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+      this._recordWrites(1);
     }
 
     async fetchFolders(limitCount = 200) {

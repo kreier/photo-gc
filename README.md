@@ -23,7 +23,8 @@ See the [Architecture Decision Records](docs/adr/README.md) and the [Project Doc
 
 ```text
 ├── .github/workflows/
-│   └── pages.yml               # Builds and deploys docs/ to GitHub Pages
+│   ├── pages.yml               # Builds and deploys docs/ to GitHub Pages
+│   └── scan.yml                # Manual Drive scan workflow (counts/full/incremental/queue)
 ├── docs/
 │   ├── _config.yml             # Jekyll configuration for GitHub Pages
 │   ├── index.md                # Project documentation home
@@ -37,17 +38,20 @@ See the [Architecture Decision Records](docs/adr/README.md) and the [Project Doc
 │       ├── 0005-photo-file-version-firestore-model.md
 │       ├── 0006-drive-metadata-and-preview-access.md
 │       └── 0007-firebase-blaze-plan-and-thumbnail-pipeline.md
-├── src/photo_gc/               # Python Google Drive indexer (Phase 1)
+├── functions/                  # Node.js 24 Cloud Functions (sharp WebP thumbnails + backfill)
+├── src/photo_gc/               # Python Google Drive indexer, scan queue & safe ops worker
 ├── tests/                      # Synthetic unittest suite (no real Drive required)
 ├── public/                     # Static frontend deployed to photo-gc.web.app
 ├── AGENTS.md                   # Instructions for AI coding agents
+├── CHANGELOG.md                # Release history and notable changes
 ├── pyproject.toml              # Python packaging & optional Drive/Firebase extras
 ├── requirements.txt            # Convenience dependencies for local Drive/Firebase sync
 ├── .env.example                # Example environment variables for local sync/dev
 ├── .firebaserc                 # Firebase project alias (photo-gc)
-├── firebase.json               # Firebase Hosting & Firestore configuration
+├── firebase.json               # Firebase Hosting, Firestore, Storage & Functions config
 ├── firestore.indexes.json      # Firestore composite indexes
-├── firestore.rules             # Security rules (public stats/library only, private catalog)
+├── firestore.rules             # Firestore security rules (public stats/library only)
+├── storage.rules               # Cloud Storage security rules (private allowlisted thumbs)
 └── README.md
 ```
 

@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f172a" />
-  <meta name="description" content="Public statistics and private Google Drive photo catalog inspector powered by Firebase." />
-  <title>photo-gc — Photo Archive Inspector</title>
+  <meta name="description" content="Public statistics and private Google Drive photo library powered by Firebase." />
+  <title>photo-gc — Photo Library</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=0.6.0" />
+  <link rel="stylesheet" href="/css/styles.css?v=0.7.0" />
 </head>
 <body>
   <header class="site-header">
@@ -19,10 +19,9 @@
       <div class="brand-wrap">
         <img src="/icon.svg" alt="" class="brand-icon" />
         <div class="brand">photo-<span>gc</span></div>
-        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v0.6.0</span>
+        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v0.7.0</span>
       </div>
       <div class="auth-bar">
-        <span id="readsPill" class="quota-pill" title="Firestore document reads used in this browser session">0 reads</span>
         <span id="userEmail" class="user-email"></span>
         <button id="authBtn" type="button">Sign in</button>
       </div>
@@ -30,91 +29,92 @@
   </header>
 
   <main>
-    <div class="hero">
-      <div>
-        <h1>Photo Library Overview</h1>
-        <p class="subtitle">Aggregate statistics for the Google Drive photo archive.</p>
+    <!-- Public landing page (shown only when signed out or unauthorized) -->
+    <div id="publicDashboard">
+      <div class="hero">
+        <div>
+          <h1>Photo Library Overview</h1>
+          <p class="subtitle">Aggregate statistics for the Google Drive photo archive.</p>
+        </div>
+        <div id="lastSyncText" class="muted" style="font-size:0.82rem;">Loading…</div>
       </div>
-      <div id="lastSyncText" class="muted" style="font-size:0.82rem;">Loading…</div>
+
+      <section class="kpi-grid" aria-label="Library summary metrics">
+        <div class="card">
+          <div class="card-label">Total Photos</div>
+          <div id="kpiPhotos" class="card-value">—</div>
+          <div id="kpiFiles" class="card-sub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Storage Size</div>
+          <div id="kpiSize" class="card-value">—</div>
+          <div class="card-sub">Google Drive</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Folders</div>
+          <div id="kpiFolders" class="card-value">—</div>
+          <div class="card-sub">Indexed tree</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Duplicates</div>
+          <div id="kpiDuplicates" class="card-value">—</div>
+          <div id="kpiDupBytes" class="card-sub">Exact SHA-256</div>
+        </div>
+        <div class="card">
+          <div class="card-label">With GPS</div>
+          <div id="kpiGps" class="card-value">—</div>
+          <div id="kpiGpsPct" class="card-sub">Geotagged</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Findings</div>
+          <div id="kpiFindings" class="card-value">—</div>
+          <div class="card-sub">Unclassified</div>
+        </div>
+      </section>
+
+      <section class="charts-grid" aria-label="Aggregate distributions">
+        <div class="card">
+          <div class="section-heading">By Year</div>
+          <div id="chartYear"><p class="muted" style="font-size:0.84rem;">—</p></div>
+        </div>
+        <div class="card">
+          <div class="section-heading">By Extension</div>
+          <div id="chartExt"><p class="muted" style="font-size:0.84rem;">—</p></div>
+        </div>
+        <div class="card">
+          <div class="section-heading">By Camera</div>
+          <div id="chartCamera"><p class="muted" style="font-size:0.84rem;">—</p></div>
+        </div>
+        <div class="card">
+          <div class="section-heading">By MIME Type</div>
+          <div id="chartMime"><p class="muted" style="font-size:0.84rem;">—</p></div>
+        </div>
+      </section>
+
+      <div id="statsBanner" class="banner muted">Loading library statistics…</div>
     </div>
-
-    <div id="statsBanner" class="banner">Loading library statistics from Firestore…</div>
-
-    <section class="kpi-grid" aria-label="Library summary metrics">
-      <div class="card">
-        <div class="card-label">Total Photos</div>
-        <div id="kpiPhotos" class="card-value">—</div>
-        <div id="kpiFiles" class="card-sub">—</div>
-      </div>
-      <div class="card">
-        <div class="card-label">Storage Size</div>
-        <div id="kpiSize" class="card-value">—</div>
-        <div class="card-sub">Google Drive</div>
-      </div>
-      <div class="card">
-        <div class="card-label">Folders</div>
-        <div id="kpiFolders" class="card-value">—</div>
-        <div class="card-sub">Indexed tree</div>
-      </div>
-      <div class="card">
-        <div class="card-label">Duplicates</div>
-        <div id="kpiDuplicates" class="card-value">—</div>
-        <div id="kpiDupBytes" class="card-sub">Exact SHA-256</div>
-      </div>
-      <div class="card">
-        <div class="card-label">With GPS</div>
-        <div id="kpiGps" class="card-value">—</div>
-        <div id="kpiGpsPct" class="card-sub">Private coords</div>
-      </div>
-      <div class="card">
-        <div class="card-label">Findings</div>
-        <div id="kpiFindings" class="card-value">—</div>
-        <div class="card-sub">Unclassified</div>
-      </div>
-    </section>
-
-    <section class="charts-grid" aria-label="Aggregate distributions">
-      <div class="card">
-        <div class="section-heading">By Year</div>
-        <div id="chartYear"><p class="muted" style="font-size:0.84rem;">—</p></div>
-      </div>
-      <div class="card">
-        <div class="section-heading">By Extension</div>
-        <div id="chartExt"><p class="muted" style="font-size:0.84rem;">—</p></div>
-      </div>
-      <div class="card">
-        <div class="section-heading">By Camera</div>
-        <div id="chartCamera"><p class="muted" style="font-size:0.84rem;">—</p></div>
-      </div>
-      <div class="card">
-        <div class="section-heading">By MIME Type</div>
-        <div id="chartMime"><p class="muted" style="font-size:0.84rem;">—</p></div>
-      </div>
-    </section>
 
     <div id="authNotice" class="banner hidden"></div>
 
-    <section id="workspace" class="hidden" aria-label="Authenticated Data Inspector">
-      <div class="section-heading" style="margin-top:0.5rem;flex-wrap:wrap;">
-        <div class="chip-row" style="align-items:center;">
-          <span>Data Inspector</span>
-          <span class="badge ok">Authorized</span>
+    <!-- Authenticated photo management workspace (replaces public stats stack when signed in) -->
+    <section id="workspace" class="hidden" aria-label="Photo Library Workspace">
+      <div class="workspace-bar">
+        <nav class="tabs" role="tablist" aria-label="Library sections">
+          <button class="tab-btn active" type="button" data-tab="library">Library</button>
+          <button class="tab-btn" type="button" data-tab="folders">Folders</button>
+          <button class="tab-btn" type="button" data-tab="review">Review <span id="reviewBadge" class="tab-badge hidden">0</span></button>
+          <button class="tab-btn" type="button" data-tab="places">Places</button>
+          <button class="tab-btn" type="button" data-tab="stats">Stats</button>
+          <button class="tab-btn" type="button" data-tab="system">System</button>
+        </nav>
+        <div class="workspace-actions">
+          <button id="btnQuickRefresh" class="secondary icon-btn" type="button" title="Refresh data from Firestore">Refresh</button>
+          <button id="btnQuickCounts" class="secondary icon-btn" type="button" title="Queue a fast file &amp; folder count scan">Update Counts</button>
+          <button id="btnQuickFull" class="icon-btn" type="button" title="Queue a full metadata scan (years taken, cameras, GPS, duplicates)">Scan Metadata</button>
         </div>
-        <span class="muted" style="font-size:0.76rem;">No Google Drive OAuth permissions requested</span>
       </div>
 
-      <nav class="tabs" role="tablist" aria-label="Inspector sections">
-        <button class="tab-btn active" type="button" data-tab="overview">Overview</button>
-        <button class="tab-btn" type="button" data-tab="folders">Folders</button>
-        <button class="tab-btn" type="button" data-tab="files">Files</button>
-        <button class="tab-btn" type="button" data-tab="locations">Locations</button>
-        <button class="tab-btn" type="button" data-tab="duplicates">Duplicates</button>
-        <button class="tab-btn" type="button" data-tab="operations">Operations</button>
-        <button class="tab-btn" type="button" data-tab="findings">Findings</button>
-        <button class="tab-btn" type="button" data-tab="runs">Scan Runs</button>
-        <button class="tab-btn" type="button" data-tab="events">Events</button>
-      </nav>
-
+      <div id="scanNotice" class="scan-inline hidden"></div>
       <div id="viewContent"></div>
     </section>
   </main>
@@ -130,13 +130,15 @@
   </div>
 
   <footer>
-    <span id="footerVersion">photo-gc v0.6.0</span> &middot; Hosted on Firebase Blaze &middot;
-    <a href="https://github.com/kreier/photo-gc" target="_blank" rel="noopener">kreier/photo-gc</a>
+    <span id="footerVersion">photo-gc v0.7.0</span> &middot; Firebase Blaze &middot;
+    <a href="https://github.com/kreier/photo-gc" target="_blank" rel="noopener">GitHub</a>
+    &middot;
+    <a href="https://github.com/kreier/photo-gc/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
     &middot;
     <a href="https://kreier.github.io/photo-gc/" target="_blank" rel="noopener">Docs</a>
   </footer>
 
-  <!-- Leaflet + MarkerCluster for interactive Locations world map -->
+  <!-- Leaflet + MarkerCluster for interactive Places world map -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js" crossorigin=""></script>
 
@@ -148,7 +150,7 @@
   <script src="/__/firebase/11.0.2/firebase-functions-compat.js"></script>
   <script src="/__/firebase/init.js"></script>
 
-  <script src="/js/catalog.js?v=0.6.0"></script>
-  <script src="/js/app.js?v=0.6.0"></script>
+  <script src="/js/catalog.js?v=0.7.0"></script>
+  <script src="/js/app.js?v=0.7.0"></script>
 </body>
 </html>

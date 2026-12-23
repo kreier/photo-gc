@@ -1,0 +1,101 @@
+# Changelog
+
+All notable changes to `photo-gc` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.7.0] - 2026-12-23
+
+### Added
+- **Two-stage Google Drive scanning**:
+  - Lightweight `--mode counts` scan (`GoogleDriveClient.list_counts_tree`, `plan_counts_scan`) fetching only `id,name,parents,mimeType,size,trashed` to update file/folder counts and total bytes without writing per-file docs or wiping existing metadata distributions (`byYear`, `byCamera`, `byExtension`, `byMimeType`, `hasGpsCount`, duplicates).
+  - Aggregate scan metadata fields in `PUBLIC_STATS_ALLOWED_KEYS`: `lastScanMode`, `lastCountsScanAt`, and `lastFullScanAt`.
+  - Authenticated `scanRequests/` Firestore queue (`firestore.rules` + composite index in `firestore.indexes.json`).
+  - `python -m photo_gc process-scans` CLI worker and manual GitHub Actions workflow (`.github/workflows/scan.yml`) supporting `counts`, `full`, `incremental`, and `queue` modes.
+  - Web UI scan actions (**Refresh**, **Update Counts**, **Scan Metadata & Years**) with live queued/running status and cancellation controls.
+- **Consolidated 6-tab signed-in workspace** (`Library`, `Folders`, `Review`, `Places`, `Stats`, `System`):
+  - **Library** (new default signed-in tab): compact year/folder/state filters, photo thumbnails, and paginated browsing immediately upon sign-in.
+  - **Folders**: indexed folder tree with direct/recursive file counts and sizes.
+  - **Review**: unified inbox with segmented sub-views for **Duplicates**, **Findings**, and **Operations** (showing active badge counts).
+  - **Places**: interactive Leaflet + MarkerCluster world map and ~1 km GPS clusters.
+  - **Stats**: KPI summary cards and Year / Extension / Camera / MIME bar charts.
+  - **System**: scan queue, scan runs, reproducibility root config, audit events, and session Firestore reads/writes diagnostics.
+- Unit tests for `counts` scanning and CLI subcommands (`tests/test_counts_scan.py`).
+- `CHANGELOG.md` and historical GitHub releases documenting `v0.1.0` through `v0.7.0`.
+
+### Changed
+- Signing in now hides the public stats hero, banner, and chart stack so the workspace opens directly to managing the photo library.
+- Moved verbose technical text and session Firestore reads/writes diagnostics out of the primary header/landing view into **System**.
+- Updated remaining stale `Spark` references to reflect the **Firebase Blaze** plan across `docs/_config.yml`, `docs/index.md`, `AGENTS.md`, `README.md`, `public/manifest.webmanifest`, `public/index.html`, `public/js/catalog.js`, `src/photo_gc/cli.py`, `src/photo_gc/firestore_store.py`, and `.github/workflows/scan.yml` (preserving historical context in ADR-0001 and ADR-0004).
+- Bumped frontend version and PWA shell cache to `v0.7.0` (`photo-gc-shell-v9`).
+
+## [0.6.0] - 2026-12-22
+
+### Added
+- Bulk thumbnail backfill script (`functions/backfill_thumbs.js`) for pre-generating private WebP thumbnails in Cloud Storage.
+- Interactive world map in the **Locations** tab using Leaflet + MarkerCluster with cached WebP thumbnail pins and popups (0 Cloud Function calls during map browsing).
+
+## [0.5.0] - 2026-12-22
+
+### Added
+- Upgraded project architecture to the **Firebase Blaze plan** ([ADR-0007](docs/adr/0007-firebase-blaze-plan-and-thumbnail-pipeline.md)), superseding [ADR-0001](docs/adr/0001-firebase-spark-plan-architecture.md).
+- Private Cloud Storage security rules (`storage.rules`) for allowlisted `thumbs/{sha256}.webp` thumbnails.
+- 2nd-gen Cloud Function (`functions/index.js`, Node.js 24, `us-west1`, `sharp`) for on-demand WebP thumbnail generation with pinned Drive service account access.
+- HEIC/HEIF thumbnail support via Google Drive `thumbnailLink` and improved error diagnostics.
+- Inline private WebP thumbnails in the web UI file list and detail drawer, with Google Drive embed fallback.
+
+### Changed
+- Updated `AGENTS.md`, `README.md`, `docs/index.md`, and ADRs for the Blaze plan and hybrid thumbnail pipeline.
+
+## [0.4.0] - 2026-12-22
+
+### Changed
+- Switched browser previews to zero-OAuth Google Drive `/file/d/{id}/preview` iframe embeds (no broad `drive.readonly` OAuth scope requested from end users; updated [ADR-0006](docs/adr/0006-drive-metadata-and-preview-access.md)).
+- Simplified `public/js/app.js` and `public/js/catalog.js` by removing client-side Drive OAuth token handling.
+
+## [0.3.2] - 2026-12-22
+
+### Changed
+- Made Google Drive preview authorization accessible inline inside the File Detail Drawer.
+
+## [0.3.1] - 2026-12-22
+
+### Added
+- Visible frontend version badge (`v0.3.1`) in the header and footer.
+
+### Fixed
+- Google Drive preview loading reliability in the File Detail Drawer.
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- In-drawer Google Drive previews and links.
+- Manual metadata overrides (title, tags, categories, captured date override, notes) keeping extracted EXIF immutable.
+- Private GPS location clustering view (`Locations` tab) with Google Maps and OpenStreetMap links.
+- Safe, reversible Drive operations worker (`photo-gc auth-oauth`, `photo-gc apply-ops`) using `kreier.sync@gmail.com` OAuth2 with pre-/post-flight SHA-256 verification, `_quarantine/` moves, and explicit refusal of permanent deletion.
+- `tests/test_ops_worker.py`.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- Public aggregate statistics dashboard and authenticated 9-tab Data Inspector PWA (`public/index.html`, `public/js/app.js`, `public/js/catalog.js`, `public/css/styles.css`, `public/sw.js`, `public/manifest.webmanifest`, `public/icon.svg`).
+
+## [0.1.0] - 2026-12-21
+
+### Added
+- Initial repository setup, `AGENTS.md`, `README.md`, GitHub Pages docs, and status API (`/api/v1/status.json`).
+- Architecture Decision Records (`ADR-0000` through `ADR-0006`), adopting the lazy `Photo → File → FileVersion` Firestore model.
+- Deterministic Python Google Drive indexer (`src/photo_gc/`): `config.py`, `models.py`, `classifier.py`, `drive_client.py`, `planner.py`, `firestore_store.py`, and `cli.py`.
+- Synthetic unit test suite (`tests/`): classifier, config, Firestore guardrails, and planner scenarios.
+- Firebase configuration (`firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json`).
+
+[0.7.0]: https://github.com/kreier/photo-gc/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/kreier/photo-gc/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/kreier/photo-gc/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/kreier/photo-gc/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/kreier/photo-gc/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/kreier/photo-gc/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/kreier/photo-gc/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/kreier/photo-gc/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/kreier/photo-gc/releases/tag/v0.1.0

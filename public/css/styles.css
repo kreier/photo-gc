@@ -290,6 +290,117 @@ main {
 .badge.info { background: var(--accent-dim); color: var(--accent); }
 .badge.muted { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
 
+/* Workspace navigation bar & scan actions (v0.7.0) */
+.workspace-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.55rem;
+  margin-bottom: 1rem;
+}
+
+.workspace-bar .tabs {
+  border-bottom: none;
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
+
+.workspace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.icon-btn {
+  padding: 0.38rem 0.7rem;
+  font-size: 0.78rem;
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 0.25rem;
+  padding: 0 0.38rem;
+  min-width: 18px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: var(--warn-dim);
+  color: var(--warn);
+}
+
+.scan-inline {
+  font-size: 0.8rem;
+  padding: 0.55rem 0.8rem;
+  margin-bottom: 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+.scan-inline.ok { background: var(--ok-dim); border-color: rgba(52, 211, 153, 0.35); color: #a7f3d0; }
+.scan-inline.warn { background: var(--warn-dim); border-color: rgba(251, 191, 36, 0.35); color: #fde68a; }
+.scan-inline.err { background: var(--err-dim); border-color: rgba(248, 113, 113, 0.35); color: #fecaca; }
+
+/* Sub-tabs inside Review / System */
+.subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.9rem;
+}
+
+.subtab-btn {
+  background: var(--bg-elev);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.78rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.subtab-btn:hover { background: var(--surface); color: var(--text); }
+.subtab-btn.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.stats-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.9rem;
+  font-size: 0.82rem;
+}
+
+.prompt-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: var(--accent-dim);
+  font-size: 0.82rem;
+  margin-bottom: 0.85rem;
+}
+
 /* Workspace tabs */
 .tabs {
   display: flex;

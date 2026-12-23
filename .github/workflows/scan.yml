@@ -1,0 +1,99 @@
+name: Drive Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Scan mode to run (queue processes pending scanRequests from photo-gc.web.app)"
+        required: true
+        type: choice
+        default: counts
+        options:
+          - counts
+          - full
+          - incremental
+          - queue
+      dry_run:
+        description: "Dry run only (no Firestore writes)"
+        required: false
+        type: boolean
+        default: false
+      no_initial_discovery_events:
+        description: "Skip per-file file_discovered events on full scans (cuts writes ~50%)"
+        required: false
+        type: boolean
+        default: true
+      max_writes:
+        description: "Safety cap on Firestore writes per run (Blaze free-tier allowance: 20,000/day)"
+        required: false
+        type: string
+        default: "18000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photo-gc-drive-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write service account key from secret
+        env:
+          SA_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$SA_JSON" ]; then
+            echo "::error::Missing repository secret GOOGLE_SERVICE_ACCOUNT_JSON"
+            exit 1
+          fi
+          printf '%s' "$SA_JSON" > "$RUNNER_TEMP/service-account.json"
+          chmod 600 "$RUNNER_TEMP/service-account.json"
+
+      - name: Run scan
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/service-account.json
+          GOOGLE_DRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_FOLDER_ID }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID || 'photo-gc' }}
+          PYTHONPATH: src
+          SCAN_MODE: ${{ inputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          NO_DISCOVERY_EVENTS: ${{ inputs.no_initial_discovery_events }}
+          MAX_WRITES: ${{ inputs.max_writes }}
+        run: |
+          if [ -z "$GOOGLE_DRIVE_ROOT_FOLDER_ID" ]; then
+            echo "::error::Missing repository secret GOOGLE_DRIVE_ROOT_FOLDER_ID"
+            exit 1
+          fi
+          if [ "$SCAN_MODE" = "queue" ]; then
+            EXTRA=""
+            if [ "$NO_DISCOVERY_EVENTS" = "true" ]; then
+              EXTRA="--no-initial-discovery-events"
+            fi
+            python -m photo_gc process-scans --max-writes "$MAX_WRITES" $EXTRA
+          else
+            ARGS="--mode $SCAN_MODE --max-writes $MAX_WRITES"
+            if [ "$DRY_RUN" != "true" ]; then
+              ARGS="$ARGS --write-firestore"
+            fi
+            if [ "$NO_DISCOVERY_EVENTS" = "true" ]; then
+              ARGS="$ARGS --no-initial-discovery-events"
+            fi
+            python -m photo_gc scan $ARGS
+          fi
+
+      - name: Clean up credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/service-account.json"

@@ -30,10 +30,12 @@ Instructions and architectural guardrails for AI coding agents working in `photo
 
 - `docs/adr/` — Architecture Decision Records (MADR-lite format). Read these before making structural changes, and add a new ADR when introducing significant architectural decisions.
 - `docs/` — Project documentation published to GitHub Pages via `.github/workflows/pages.yml`.
-- `src/photo_gc/` — Deterministic Python Google Drive indexer & quota-aware Firestore writer.
+- `CHANGELOG.md` — Keep a Changelog version history aligned with GitHub releases.
+- `src/photo_gc/` — Deterministic Python Google Drive indexer (`counts`, `full`, `incremental`), `process-scans`, and safe `apply-ops` worker.
+- `functions/` — Node.js 24 Cloud Functions (2nd gen, `us-west1`) with `sharp` thumbnail pipeline and `backfill_thumbs.js`.
 - `tests/` — Synthetic unit tests (zero Drive/Firebase credentials required).
-- `.github/workflows/` — CI/CD workflows (GitHub Pages deployment, future lint/test/sync workflows).
-- `firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json` — Firebase configuration (Hosting, Firestore; future `storage.rules` and `functions/`).
+- `.github/workflows/` — CI/CD workflows (GitHub Pages deployment, manual Drive scan workflow `scan.yml`).
+- `firebase.json`, `.firebaserc`, `firestore.rules`, `firestore.indexes.json`, `storage.rules` — Firebase Blaze configuration (Hosting, Firestore, Storage, Functions).
 - `public/` — Static frontend deployed to `photo-gc.web.app`.
 
 ## Working Conventions

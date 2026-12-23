@@ -1,7 +1,7 @@
 {
   "name": "photo-gc — Photo Archive Inspector",
   "short_name": "photo-gc",
-  "description": "Public statistics and private Google Drive photo catalog inspector on Firebase Spark.",
+  "description": "Public statistics and private Google Drive photo catalog powered by Firebase.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0b1220",
