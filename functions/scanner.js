@@ -8,6 +8,8 @@
  * with `node --test`.
  */
 
+const crypto = require("crypto");
+
 const GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder";
 const GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
 const GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps.";
@@ -226,6 +228,7 @@ function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
     parentId: "",
     relPath: "",
     directFileCount: 0,
+    directBytes: 0,
     totalFileCount: 0,
     totalBytes: 0,
     lastSyncedAt: now,
@@ -238,6 +241,7 @@ function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
       parentId: item.parentId || "",
       relPath: item.relPath || item.name || "",
       directFileCount: 0,
+      directBytes: 0,
       totalFileCount: 0,
       totalBytes: 0,
       lastSyncedAt: now,
@@ -250,6 +254,7 @@ function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
     const size = Math.max(0, Number(f.sizeBytes != null ? f.sizeBytes : f.size) || 0);
     if (folderMap[pid]) {
       folderMap[pid].directFileCount += 1;
+      folderMap[pid].directBytes += size;
     }
     const seen = new Set();
     let cursor = pid;
@@ -459,6 +464,162 @@ function computeFullPublicStats({
   return doc;
 }
 
+function computeFolderFingerprint(directNonFolderItems) {
+  const lines = (directNonFolderItems || [])
+    .filter((item) => !item.trashed)
+    .slice()
+    .sort((a, b) => String(a.id || "").localeCompare(String(b.id || "")))
+    .map((item) =>
+      [
+        item.id || "",
+        item.name || "",
+        item.size != null ? String(item.size) : "",
+        item.modifiedTime || "",
+        item.headRevisionId || "",
+        item.sha256Checksum || "",
+      ].join("|")
+    );
+  return crypto.createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
+}
+
+function buildFolderDirectSummary(fileRecords, findingsCount = 0) {
+  const byYear = {};
+  const byMime = {};
+  const byExt = {};
+  const byCamera = {};
+  let files = 0;
+  let bytes = 0;
+  let hasGpsCount = 0;
+
+  for (const rec of fileRecords || []) {
+    if (rec.state && rec.state !== "present") continue;
+    files += 1;
+    bytes += Number(rec.sizeBytes || 0);
+    if (rec.hasGps) hasGpsCount += 1;
+
+    const yearKey = rec.year ? String(rec.year) : "unknown";
+    byYear[yearKey] = (byYear[yearKey] || 0) + 1;
+
+    const mimeKey = String(rec.mimeType || "unknown");
+    byMime[mimeKey] = (byMime[mimeKey] || 0) + 1;
+
+    const extKey = String(rec.ext || "none");
+    byExt[extKey] = (byExt[extKey] || 0) + 1;
+
+    if (rec.cameraModel) {
+      const make = rec.cameraMake ? String(rec.cameraMake).trim() : "";
+      const model = String(rec.cameraModel).trim();
+      const label =
+        make && !model.toLowerCase().startsWith(make.toLowerCase())
+          ? `${make} ${model}`
+          : model;
+      byCamera[label] = (byCamera[label] || 0) + 1;
+    }
+  }
+
+  return {
+    files,
+    bytes,
+    hasGpsCount,
+    findingsCount: Number(findingsCount || 0),
+    byYear: sortKeys(byYear),
+    byMimeType: sortKeys(byMime),
+    byExtension: sortKeys(byExt),
+    byCamera: sortKeys(byCamera),
+  };
+}
+
+function mergeCountMaps(target, source) {
+  for (const [k, v] of Object.entries(source || {})) {
+    target[k] = (target[k] || 0) + Number(v || 0);
+  }
+}
+
+function aggregateStatsFromFolders({
+  folderMap,
+  existingStats = {},
+  now,
+  scanMode = "full",
+  scannerVersion = "0.9.0-fn",
+}) {
+  const byYear = {};
+  const byMime = {};
+  const byExt = {};
+  const byCamera = {};
+  let totalFiles = 0;
+  let totalBytes = 0;
+  let hasGpsCount = 0;
+  let findingsCount = 0;
+  let hasAnyDirectSummary = false;
+
+  const folders = Object.values(folderMap || {});
+  for (const f of folders) {
+    const ds = f.directSummary;
+    if (ds && typeof ds === "object") {
+      hasAnyDirectSummary = true;
+      totalFiles += Number(ds.files || 0);
+      totalBytes += Number(ds.bytes || 0);
+      hasGpsCount += Number(ds.hasGpsCount || 0);
+      findingsCount += Number(ds.findingsCount || 0);
+      mergeCountMaps(byYear, ds.byYear);
+      mergeCountMaps(byMime, ds.byMimeType);
+      mergeCountMaps(byExt, ds.byExtension);
+      mergeCountMaps(byCamera, ds.byCamera);
+    } else if (f.directFileCount) {
+      totalFiles += Number(f.directFileCount || 0);
+      totalBytes += Number(f.directBytes || 0);
+    }
+  }
+
+  const prev = existingStats || {};
+  const doc = {
+    totalPhotos: totalFiles,
+    totalFiles,
+    missingFiles: Number(prev.missingFiles || 0),
+    totalBytes,
+    totalFolders: folders.length,
+    duplicateGroupCount: Number(prev.duplicateGroupCount || 0),
+    duplicateExtraBytes: Number(prev.duplicateExtraBytes || 0),
+    findingsCount: hasAnyDirectSummary ? findingsCount : Number(prev.findingsCount || 0),
+    hasGpsCount: hasAnyDirectSummary ? hasGpsCount : Number(prev.hasGpsCount || 0),
+    byYear: hasAnyDirectSummary ? sortKeys(byYear) : Object.assign({}, prev.byYear || {}),
+    byMimeType: hasAnyDirectSummary ? sortKeys(byMime) : Object.assign({}, prev.byMimeType || {}),
+    byExtension: hasAnyDirectSummary ? sortKeys(byExt) : Object.assign({}, prev.byExtension || {}),
+    byCamera: hasAnyDirectSummary ? sortKeys(byCamera) : Object.assign({}, prev.byCamera || {}),
+    byCategory: Object.assign({}, prev.byCategory || {}),
+    lastSyncedAt: now,
+    lastScanMode: scanMode,
+    lastCountsScanAt: prev.lastCountsScanAt || null,
+    lastFullScanAt: scanMode === "full" ? now : prev.lastFullScanAt || null,
+    scannerVersion,
+  };
+  assertPublicStatsSafe(doc);
+  return doc;
+}
+
+function recomputeRecursiveFolderCounts(folderMap) {
+  for (const node of Object.values(folderMap)) {
+    node.totalFileCount = 0;
+    node.totalBytes = 0;
+  }
+  for (const node of Object.values(folderMap)) {
+    const directCount = Number(node.directFileCount || 0);
+    const directBytes = Number(node.directBytes || 0);
+    if (!directCount && !directBytes) continue;
+    const seen = new Set();
+    let cursor = node.folderId;
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const ancestor = folderMap[cursor];
+      if (!ancestor) break;
+      ancestor.totalFileCount += directCount;
+      ancestor.totalBytes += directBytes;
+      cursor = String(ancestor.parentId || "");
+    }
+  }
+  return folderMap;
+}
+
 module.exports = {
   GOOGLE_FOLDER_MIME,
   GOOGLE_SHORTCUT_MIME,
@@ -481,4 +642,8 @@ module.exports = {
   computeCountsResult,
   computeDuplicateGroups,
   computeFullPublicStats,
+  computeFolderFingerprint,
+  buildFolderDirectSummary,
+  aggregateStatsFromFolders,
+  recomputeRecursiveFolderCounts,
 };

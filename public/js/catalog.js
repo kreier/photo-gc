@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.8.0";
+  const APP_VERSION = "0.9.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -110,12 +110,12 @@
       return res && res.data ? res.data : {};
     }
 
-    async runMetadataScan({ rootId = "primary", maxWrites = 18000 } = {}) {
+    async runMetadataScan({ rootId = "primary", maxFilesPerRun = 4000, maxSeconds = 240, forceRescan = false, resetQueue = false } = {}) {
       if (!this.functions) {
         throw new Error("Firebase Functions SDK is not loaded.");
       }
       const fn = this.functions.httpsCallable("runMetadataScan", { timeout: 540000 });
-      const res = await fn({ rootId, maxWrites });
+      const res = await fn({ rootId, maxFilesPerRun, maxSeconds, forceRescan, resetQueue });
       return res && res.data ? res.data : {};
     }
 

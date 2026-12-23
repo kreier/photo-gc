@@ -15,8 +15,10 @@ const {
   extractTechnicalMetadata,
   computeFolderMap,
   computeCountsResult,
-  computeDuplicateGroups,
-  computeFullPublicStats,
+  computeFolderFingerprint,
+  buildFolderDirectSummary,
+  aggregateStatsFromFolders,
+  recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
 admin.initializeApp();
@@ -284,7 +286,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "0.8.0-fn";
+const FUNCTION_SCANNER_VERSION = "0.9.0-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 
 function makeRunId(prefix) {
@@ -505,7 +507,7 @@ exports.refreshFolderCounts = onCall(
 
     const ops = [];
     for (const [folderId, folderDoc] of Object.entries(folderMap)) {
-      ops.push({ path: `folders/${folderId}`, data: folderDoc });
+      ops.push({ path: `folders/${folderId}`, data: folderDoc, merge: true });
     }
     ops.push({ path: "stats/library", data: statsLibrary });
     ops.push({
@@ -550,167 +552,277 @@ exports.refreshFolderCounts = onCall(
 );
 
 /**
- * Native metadata scan with real-time Firestore progress updates on `scanRuns/{runId}`.
- * Indexes years taken, camera make/model, MIME/extension breakdowns, exact private GPS,
- * SHA-256 duplicates, and unclassified findings while preserving manual overrides and
- * cached WebP thumbnail pointers.
+ * Resumable, per-folder incremental metadata scan with SHA-256 folder fingerprints
+ * and immediate Firestore checkpoint commits after EVERY folder.
  *
- * Uses `maxWrites` safety cap (default 18,000) and a 9-minute 2nd-gen timeout.
- * For 100k+ initial bulk imports, continue using `src/photo_gc/` CLI.
+ * Design aligned with `kreier/bilder`:
+ * - `driveFileId` is independent of path/filename; `sha256` is exact-byte evidence only.
+ * - Unchanged folders (matching `dirFingerprint`) are skipped with 0 `files/` reads & writes.
+ * - Reads ONLY `files where parentId == currentFolderId` (never scans the whole collection).
+ * - Commits each folder's changes + updated `folders/{id}` + `stats/library` immediately,
+ *   so pausing, cancelling, or hitting a cap NEVER loses already-scanned folders.
+ * - Missing-file detection only runs inside a completely listed folder without errors.
+ * - Preserves `manual`, `tags`, `categories`, `thumbPath`, `thumbStatus`, `versions`, and `photoId`.
  */
 exports.runMetadataScan = onCall(
   {
     region: "us-west1",
     serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
-    memory: "1GiB",
+    memory: "512MiB",
     timeoutSeconds: 540,
     maxInstances: 1,
   },
   async (request) => {
     assertAuthorized(request);
     const startedMs = Date.now();
-    const maxWrites = Math.min(
-      Math.max(500, Number(request.data && request.data.maxWrites) || 18000),
-      50000
-    );
+    const reqData = request.data || {};
+    const maxFilesPerRun = Math.min(Math.max(100, Number(reqData.maxFilesPerRun) || 4000), 18000);
+    const maxSeconds = Math.min(Math.max(30, Number(reqData.maxSeconds) || 240), 480);
+    const forceRescan = Boolean(reqData.forceRescan);
+    const resetQueue = Boolean(reqData.resetQueue);
 
-    const root = await resolveScanRoot(request.data && request.data.rootId);
+    const root = await resolveScanRoot(reqData.rootId);
     const runId = makeRunId("run");
     const startedAt = new Date().toISOString();
     const runRef = db.collection("scanRuns").doc(runId);
+    const syncRef = db.collection("syncState").doc(root.rootId);
 
-    const updateProgress = async (progress, extra = {}) => {
+    const updateRun = async (fields) => {
       await runRef.set(
         Object.assign(
           {
             runId,
             rootId: root.rootId,
             mode: "full",
-            status: "running",
             scannerVersion: FUNCTION_SCANNER_VERSION,
             configHash: root.configHash,
             startedAt,
             updatedAt: new Date().toISOString(),
-            progress: Object.assign({ updatedAt: new Date().toISOString() }, progress),
           },
-          extra
+          fields
         ),
         { merge: true }
       );
     };
 
-    await updateProgress({
-      phase: "listing",
-      foldersScanned: 0,
-      filesFound: 0,
-      filesProcessed: 0,
-      filesTotal: 0,
-      percent: 5,
-      message: "Walking Google Drive folders…",
-    });
-
     try {
-      const drive = await getDriveClient();
-      let lastProgressAt = 0;
-
-      const { items, errors, foldersScanned } = await walkDriveTree(
-        drive,
-        root.driveFolderId,
-        FULL_FILE_FIELDS,
-        {
-          onFolderScanned: async ({ foldersScanned: fs, pendingFolders, itemsFound }) => {
-            const nowMs = Date.now();
-            if (nowMs - lastProgressAt < 800 && pendingFolders > 0) return;
-            lastProgressAt = nowMs;
-            const totalEst = Math.max(fs + pendingFolders, 1);
-            const pct = Math.min(35, 5 + Math.round((fs / totalEst) * 30));
-            await updateProgress({
-              phase: "listing",
-              foldersScanned: fs,
-              filesFound: itemsFound,
-              filesProcessed: 0,
-              filesTotal: itemsFound,
-              percent: pct,
-              message: `Listing folders (${fs}/${totalEst}) · ${itemsFound.toLocaleString()} items found`,
-            });
-          },
-        }
-      );
-
-      if (errors.length && !items.length) {
-        throw new Error(`Drive listing failed: ${errors[0].error || "unknown error"}`);
-      }
-
-      await updateProgress({
-        phase: "loading",
-        foldersScanned,
-        filesFound: items.length,
-        percent: 40,
-        message: "Loading existing catalog state…",
+      await updateRun({
+        status: "running",
+        progress: {
+          phase: "loading",
+          foldersScanned: 0,
+          foldersSkipped: 0,
+          foldersRemaining: 0,
+          filesWritten: 0,
+          percent: 2,
+          message: "Loading folder checkpoints & resume queue…",
+          updatedAt: new Date().toISOString(),
+        },
       });
 
-      const [existingFilesSnap, existingFindingsSnap, statsSnap] = await Promise.all([
-        db.collection("files").where("scanRootId", "==", root.rootId).get(),
-        db.collection("findings").where("scanRootId", "==", root.rootId).get(),
+      const [drive, foldersSnap, syncSnap, statsSnap] = await Promise.all([
+        getDriveClient(),
+        db.collection("folders").get(),
+        syncRef.get(),
         db.collection("stats").doc("library").get(),
       ]);
 
-      const existingFiles = {};
-      for (const d of existingFilesSnap.docs) existingFiles[d.id] = d.data() || {};
-      const existingFindings = {};
-      for (const d of existingFindingsSnap.docs) existingFindings[d.id] = d.data() || {};
-      const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
-
-      const now = new Date().toISOString();
-      const observedFolders = [];
-      const seenFileIds = new Set();
-      const seenFindingIds = new Set();
-      const mergedFiles = {};
-      for (const [id, doc] of Object.entries(existingFiles)) {
-        mergedFiles[id] = Object.assign({}, doc);
+      const folderMap = {};
+      for (const doc of foldersSnap.docs) {
+        const d = doc.data() || {};
+        folderMap[doc.id] = Object.assign({ folderId: doc.id }, d);
+      }
+      if (!folderMap[root.driveFolderId]) {
+        folderMap[root.driveFolderId] = {
+          folderId: root.driveFolderId,
+          name: "root",
+          parentId: "",
+          relPath: "",
+          directFileCount: 0,
+          directBytes: 0,
+          totalFileCount: 0,
+          totalBytes: 0,
+        };
       }
 
-      const fileWriteOps = [];
-      const findingWriteOps = [];
+      const syncData = syncSnap.exists ? syncSnap.data() || {} : {};
+      let existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
+
+      // Resume from persisted queue when present (unless resetQueue requested).
+      let queue = [];
+      let visited = new Set();
+      let resumed = false;
+      if (!resetQueue && Array.isArray(syncData.scanQueue) && syncData.scanQueue.length > 0) {
+        queue = syncData.scanQueue.slice();
+        visited = new Set(Array.isArray(syncData.scanVisited) ? syncData.scanVisited : []);
+        for (const q of queue) visited.add(q.id);
+        resumed = true;
+      } else {
+        queue = [{ id: root.driveFolderId, relPath: "", parentId: "", name: "root" }];
+        visited.add(root.driveFolderId);
+      }
+
+      // Capture Drive changes watermark at the start of a fresh pass.
+      let pendingStartPageToken = syncData.pendingStartPageToken || null;
+      if (!resumed || !pendingStartPageToken) {
+        try {
+          const tokResp = await drive.changes.getStartPageToken({ supportsAllDrives: true });
+          pendingStartPageToken = String(tokResp.data.startPageToken || "");
+        } catch (_err) {
+          // Non-fatal; incremental token stays as previous.
+        }
+      }
+
+      let foldersScanned = 0;
+      let foldersSkipped = 0;
+      let foldersCompletedTotal = resumed ? Number(syncData.scanFoldersDone || 0) : 0;
       let discovered = 0;
       let modified = 0;
       let unchanged = 0;
+      let missing = 0;
       let excluded = 0;
       let findingsNew = 0;
-      let activeFindingsCount = 0;
-      let processed = 0;
-      let truncatedByWriteCap = false;
+      let totalWrites = 0;
+      let totalFileReads = 0;
+      let paused = false;
+      const errors = [];
 
-      const totalItems = Math.max(items.length, 1);
-      const writeCapForItems = Math.max(100, maxWrites - 500); // Reserve headroom for folders/dups/stats.
+      while (queue.length > 0) {
+        const elapsedSec = (Date.now() - startedMs) / 1000;
+        if (elapsedSec >= maxSeconds || totalWrites >= maxFilesPerRun) {
+          paused = true;
+          break;
+        }
 
-      for (const item of items) {
-        processed += 1;
-        if (item.trashed) continue;
+        const current = queue.shift();
+        const folderNow = new Date().toISOString();
 
-        const cls = classifyDriveItem(item, root.config);
-        if (cls.kind === "excluded") {
-          excluded += 1;
+        // 1. List direct children of this single folder only.
+        let children;
+        try {
+          children = await listFolderChildren(drive, current.id, FULL_FILE_FIELDS);
+        } catch (err) {
+          errors.push({
+            folderId: current.id,
+            relPath: current.relPath || "",
+            error: err && err.message ? err.message : String(err),
+          });
+          foldersCompletedTotal += 1;
           continue;
         }
-        if (cls.kind === "folder") {
-          observedFolders.push(item);
+
+        // Deterministic ordering (matches kreier/bilder).
+        children.sort((a, b) => {
+          const na = String(a.name || "").toLowerCase();
+          const nb = String(b.name || "").toLowerCase();
+          if (na !== nb) return na < nb ? -1 : 1;
+          return String(a.id || "").localeCompare(String(b.id || ""));
+        });
+
+        const directNonFolders = [];
+        for (const raw of children) {
+          if (raw.trashed) continue;
+          const name = String(raw.name || "");
+          const relPath = current.relPath ? `${current.relPath}/${name}` : name;
+          const item = Object.assign({}, raw, { name, relPath, parentId: current.id });
+
+          if (item.mimeType === GOOGLE_FOLDER_MIME) {
+            const cls = classifyDriveItem(item, root.config);
+            if (cls.kind === "excluded") {
+              excluded += 1;
+              continue;
+            }
+            if (!folderMap[item.id]) {
+              folderMap[item.id] = {
+                folderId: item.id,
+                name,
+                parentId: current.id,
+                relPath,
+                directFileCount: 0,
+                directBytes: 0,
+                totalFileCount: 0,
+                totalBytes: 0,
+              };
+            } else {
+              folderMap[item.id].name = name;
+              folderMap[item.id].parentId = current.id;
+              folderMap[item.id].relPath = relPath;
+            }
+            if (!visited.has(item.id)) {
+              visited.add(item.id);
+              queue.push({ id: item.id, relPath, parentId: current.id, name });
+            }
+          } else {
+            directNonFolders.push(item);
+          }
+        }
+
+        // 2. Folder fingerprint check: skip Firestore files/ reads & writes if unchanged!
+        const dirFingerprint = computeFolderFingerprint(directNonFolders);
+        const existingFolder = folderMap[current.id] || {};
+        if (
+          !forceRescan &&
+          existingFolder.dirFingerprint === dirFingerprint &&
+          existingFolder.metaScannedAt &&
+          existingFolder.directSummary
+        ) {
+          foldersSkipped += 1;
+          foldersCompletedTotal += 1;
+
+          // Update progress without burning files/ reads or writes.
+          const totalEst = Math.max(foldersCompletedTotal + queue.length, 1);
+          const pct = Math.min(96, Math.round((foldersCompletedTotal / totalEst) * 95));
+          await updateRun({
+            status: "running",
+            progress: {
+              phase: "scanning",
+              foldersScanned,
+              foldersSkipped,
+              foldersRemaining: queue.length,
+              filesWritten: totalWrites,
+              percent: pct,
+              message: `Skipped unchanged "${current.relPath || "(root)"}" (${foldersCompletedTotal}/${totalEst} folders · ${existingStats.totalFiles ?? 0} files indexed)`,
+              updatedAt: new Date().toISOString(),
+            },
+          });
           continue;
         }
-        if (cls.kind === "finding") {
-          const findingId = stableFindingId(root.rootId, item.id);
-          seenFindingIds.add(findingId);
-          activeFindingsCount += 1;
-          const prevF = existingFindings[findingId];
-          if (!prevF || prevF.state !== "current" || prevF.relPath !== item.relPath) {
-            if (findingWriteOps.length + fileWriteOps.length < writeCapForItems) {
-              findingWriteOps.push({
+
+        // 3. Query ONLY this folder's existing files & findings (no full collection scan!).
+        const [existingFilesSnap, existingFindingsSnap] = await Promise.all([
+          db.collection("files").where("parentId", "==", current.id).get(),
+          db.collection("findings").where("parentId", "==", current.id).get(),
+        ]);
+        totalFileReads += existingFilesSnap.size + existingFindingsSnap.size;
+
+        const existingFiles = {};
+        for (const d of existingFilesSnap.docs) existingFiles[d.id] = d.data() || {};
+        const existingFindings = {};
+        for (const d of existingFindingsSnap.docs) existingFindings[d.id] = d.data() || {};
+
+        const seenFileIds = new Set();
+        const folderFileRecords = [];
+        const writeOps = [];
+        let folderFindingsCount = 0;
+
+        for (const item of directNonFolders) {
+          const cls = classifyDriveItem(item, root.config);
+          if (cls.kind === "excluded") {
+            excluded += 1;
+            continue;
+          }
+          if (cls.kind === "finding") {
+            folderFindingsCount += 1;
+            const findingId = stableFindingId(root.rootId, item.id);
+            const prevF = existingFindings[findingId];
+            if (!prevF || prevF.state !== "current" || prevF.relPath !== item.relPath) {
+              writeOps.push({
                 path: `findings/${findingId}`,
                 data: {
                   findingId,
                   scanRootId: root.rootId,
                   driveFileId: item.id,
-                  parentId: item.parentId,
+                  parentId: current.id,
                   relPath: item.relPath,
                   name: item.name,
                   mimeType: item.mimeType,
@@ -719,250 +831,289 @@ exports.runMetadataScan = onCall(
                   classification: cls.reason,
                   state: "current",
                   classifiedFileId: prevF ? prevF.classifiedFileId || null : null,
-                  discoveredAt: prevF ? prevF.discoveredAt || now : now,
-                  updatedAt: now,
+                  discoveredAt: prevF ? prevF.discoveredAt || folderNow : folderNow,
+                  updatedAt: folderNow,
                   lastScanRunId: runId,
                 },
               });
               findingsNew += 1;
             }
+            continue;
           }
-          continue;
-        }
 
-        // Supported media file.
-        seenFileIds.add(item.id);
-        const meta = extractTechnicalMetadata(item, cls.ext);
-        const sizeBytes = Number(item.size) || 0;
-        const prev = existingFiles[item.id];
+          seenFileIds.add(item.id);
+          const meta = extractTechnicalMetadata(item, cls.ext);
+          const sizeBytes = Number(item.size) || 0;
+          const prev = existingFiles[item.id];
 
-        if (!prev) {
-          const newDoc = Object.assign(
-            {
-              driveFileId: item.id,
-              photoId: item.id,
-              scanRootId: root.rootId,
-              parentId: item.parentId,
-              relPath: item.relPath,
-              name: item.name,
-              mimeType: item.mimeType,
-              ext: cls.ext,
-              sizeBytes,
-              state: "present",
-              sha256: item.sha256Checksum || null,
-              md5: item.md5Checksum || null,
-              headRevisionId: item.headRevisionId || null,
-              createdTime: item.createdTime || null,
-              modifiedTime: item.modifiedTime || null,
-              currentVersion: 1,
-              versionCount: 1,
-              versions: [],
-              categories: [],
-              tags: [],
-              manual: {},
-              firstSeenAt: now,
-              lastSeenAt: now,
-              lastScanRunId: runId,
-            },
-            meta
-          );
-          mergedFiles[item.id] = newDoc;
-          if (fileWriteOps.length + findingWriteOps.length < writeCapForItems) {
-            fileWriteOps.push({ path: `files/${item.id}`, data: newDoc });
+          if (!prev) {
+            const newDoc = Object.assign(
+              {
+                driveFileId: item.id,
+                photoId: item.id, // Lazy 1:1 logical Photo ID; never derived from SHA-256
+                scanRootId: root.rootId,
+                parentId: current.id,
+                relPath: item.relPath,
+                name: item.name,
+                mimeType: item.mimeType,
+                ext: cls.ext,
+                sizeBytes,
+                state: "present",
+                sha256: item.sha256Checksum || null,
+                md5: item.md5Checksum || null,
+                headRevisionId: item.headRevisionId || null,
+                createdTime: item.createdTime || null,
+                modifiedTime: item.modifiedTime || null,
+                currentVersion: 1,
+                versionCount: 1,
+                versions: [],
+                categories: [],
+                tags: [],
+                manual: {},
+                firstSeenAt: folderNow,
+                lastSeenAt: folderNow,
+                lastScanRunId: runId,
+              },
+              meta
+            );
+            writeOps.push({ path: `files/${item.id}`, data: newDoc });
+            folderFileRecords.push(newDoc);
             discovered += 1;
           } else {
-            truncatedByWriteCap = true;
-          }
-        } else {
-          const needsUpdate =
-            prev.state !== "present" ||
-            prev.relPath !== item.relPath ||
-            prev.name !== item.name ||
-            prev.parentId !== item.parentId ||
-            prev.sha256 !== (item.sha256Checksum || null) ||
-            prev.headRevisionId !== (item.headRevisionId || null) ||
-            prev.modifiedTime !== (item.modifiedTime || null) ||
-            prev.year === undefined ||
-            (prev.hasGps && !prev.gps);
+            const needsUpdate =
+              prev.state !== "present" ||
+              prev.relPath !== item.relPath ||
+              prev.name !== item.name ||
+              prev.parentId !== current.id ||
+              prev.sha256 !== (item.sha256Checksum || null) ||
+              prev.headRevisionId !== (item.headRevisionId || null) ||
+              prev.modifiedTime !== (item.modifiedTime || null) ||
+              prev.year === undefined ||
+              (meta.hasGps && !prev.gps);
 
-          const updatedDoc = Object.assign(
-            {},
-            prev,
-            {
-              parentId: item.parentId,
-              relPath: item.relPath,
-              name: item.name,
-              mimeType: item.mimeType,
-              ext: cls.ext,
-              sizeBytes,
-              state: "present",
-              sha256: item.sha256Checksum || prev.sha256 || null,
-              md5: item.md5Checksum || prev.md5 || null,
-              headRevisionId: item.headRevisionId || null,
-              modifiedTime: item.modifiedTime || null,
-              lastSeenAt: now,
-              lastScanRunId: runId,
-            },
-            meta
-          );
-          mergedFiles[item.id] = updatedDoc;
+            const updatedDoc = Object.assign(
+              {},
+              prev,
+              {
+                parentId: current.id,
+                relPath: item.relPath,
+                name: item.name,
+                mimeType: item.mimeType,
+                ext: cls.ext,
+                sizeBytes,
+                state: "present",
+                sha256: item.sha256Checksum || prev.sha256 || null,
+                md5: item.md5Checksum || prev.md5 || null,
+                headRevisionId: item.headRevisionId || null,
+                modifiedTime: item.modifiedTime || null,
+                lastSeenAt: folderNow,
+                lastScanRunId: runId,
+              },
+              meta
+            );
+            folderFileRecords.push(updatedDoc);
 
-          if (needsUpdate) {
-            if (fileWriteOps.length + findingWriteOps.length < writeCapForItems) {
-              fileWriteOps.push({ path: `files/${item.id}`, data: updatedDoc, merge: true });
+            if (needsUpdate) {
+              writeOps.push({ path: `files/${item.id}`, data: updatedDoc, merge: true });
               modified += 1;
             } else {
-              truncatedByWriteCap = true;
+              unchanged += 1;
             }
-          } else {
-            unchanged += 1;
           }
         }
 
-        if (processed % 500 === 0) {
-          const pct = Math.min(70, 40 + Math.round((processed / totalItems) * 30));
-          await updateProgress({
-            phase: "indexing",
-            foldersScanned,
-            filesFound: items.length,
-            filesProcessed: processed,
-            filesTotal: items.length,
-            percent: pct,
-            message: `Analyzing metadata (${processed.toLocaleString()}/${items.length.toLocaleString()}) · ${discovered} new, ${modified} updated`,
-          });
-        }
-      }
-
-      // Mark missing files only on complete, error-free, uncapped scans.
-      let missing = 0;
-      const allowMissing = errors.length === 0 && !truncatedByWriteCap;
-      if (allowMissing) {
+        // Per-folder missing detection (safe: only runs because this folder listed completely without error).
         for (const [fid, rec] of Object.entries(existingFiles)) {
           if (rec.state === "present" && !seenFileIds.has(fid)) {
-            const missingDoc = Object.assign({}, rec, {
-              state: "missing",
-              missingSince: now,
-              lastScanRunId: runId,
+            writeOps.push({
+              path: `files/${fid}`,
+              data: { state: "missing", missingSince: folderNow, lastScanRunId: runId },
+              merge: true,
             });
-            mergedFiles[fid] = missingDoc;
-            if (fileWriteOps.length + findingWriteOps.length < writeCapForItems) {
-              fileWriteOps.push({ path: `files/${fid}`, data: missingDoc, merge: true });
-              missing += 1;
-            }
+            missing += 1;
           }
         }
+
+        const directSummary = buildFolderDirectSummary(folderFileRecords, folderFindingsCount);
+        const folderDoc = Object.assign({}, existingFolder, {
+          folderId: current.id,
+          name: current.name || existingFolder.name || "",
+          parentId: current.parentId || existingFolder.parentId || "",
+          relPath: current.relPath || existingFolder.relPath || "",
+          directFileCount: directSummary.files,
+          directBytes: directSummary.bytes,
+          directSummary,
+          dirFingerprint,
+          metaScannedAt: folderNow,
+          lastSyncedAt: folderNow,
+          lastScanRunId: runId,
+        });
+        folderMap[current.id] = folderDoc;
+        recomputeRecursiveFolderCounts(folderMap);
+
+        existingStats = aggregateStatsFromFolders({
+          folderMap,
+          existingStats,
+          now: folderNow,
+          scanMode: "full",
+          scannerVersion: FUNCTION_SCANNER_VERSION,
+        });
+
+        writeOps.push({ path: `folders/${current.id}`, data: folderDoc, merge: true });
+        writeOps.push({ path: "stats/library", data: existingStats });
+
+        // Commit THIS folder IMMEDIATELY + save resume checkpoint!
+        const written = await commitBatchedWrites(writeOps);
+        totalWrites += written;
+        foldersScanned += 1;
+        foldersCompletedTotal += 1;
+
+        await syncRef.set(
+          {
+            rootId: root.rootId,
+            scanQueue: queue,
+            scanVisited: Array.from(visited),
+            scanFoldersDone: foldersCompletedTotal,
+            pendingStartPageToken,
+            lastRunId: runId,
+            updatedAt: folderNow,
+          },
+          { merge: true }
+        );
+
+        const totalEst = Math.max(foldersCompletedTotal + queue.length, 1);
+        const pct = Math.min(98, Math.round((foldersCompletedTotal / totalEst) * 98));
+        await updateRun({
+          status: "running",
+          progress: {
+            phase: "indexing",
+            foldersScanned,
+            foldersSkipped,
+            foldersRemaining: queue.length,
+            filesWritten: totalWrites,
+            percent: pct,
+            message: `Saved "${current.relPath || "(root)"}" (${foldersCompletedTotal}/${totalEst} folders · ${existingStats.totalFiles.toLocaleString()} files total · ${Object.keys(existingStats.byYear || {}).filter((y) => y !== "unknown").length} years)`,
+            updatedAt: new Date().toISOString(),
+          },
+        });
       }
 
-      await updateProgress({
-        phase: "writing",
-        foldersScanned,
-        filesProcessed: items.length,
-        filesTotal: items.length,
-        percent: 78,
-        message: `Writing ${(fileWriteOps.length + findingWriteOps.length).toLocaleString()} catalog updates…`,
-      });
+      const finalNow = new Date().toISOString();
+      recomputeRecursiveFolderCounts(folderMap);
 
-      const folderMap = computeFolderMap({
-        rootFolderId: root.driveFolderId,
-        observedFolders,
-        fileEntries: Object.values(mergedFiles),
-        now,
-      });
-
-      const duplicateGroups = computeDuplicateGroups(mergedFiles, now);
-      const statsLibrary = computeFullPublicStats({
-        fileRecords: mergedFiles,
-        folderMap,
-        activeFindingsCount,
-        duplicateGroups,
-        existingStats,
-        now,
-        scannerVersion: FUNCTION_SCANNER_VERSION,
-      });
-
-      const allOps = [];
-      allOps.push(...fileWriteOps);
-      allOps.push(...findingWriteOps);
-      for (const [folderId, folderDoc] of Object.entries(folderMap)) {
-        allOps.push({ path: `folders/${folderId}`, data: folderDoc });
+      // Update recursive totals on folders and persist final checkpoint.
+      const finalOps = [];
+      for (const fDoc of Object.values(folderMap)) {
+        finalOps.push({
+          path: `folders/${fDoc.folderId}`,
+          data: {
+            totalFileCount: fDoc.totalFileCount,
+            totalBytes: fDoc.totalBytes,
+            directFileCount: fDoc.directFileCount || 0,
+            directBytes: fDoc.directBytes || 0,
+          },
+          merge: true,
+        });
       }
-      for (const [sha, dupDoc] of Object.entries(duplicateGroups)) {
-        allOps.push({ path: `duplicateGroups/${sha}`, data: dupDoc });
+      if (finalOps.length) await commitBatchedWrites(finalOps);
+
+      const finalStatus = paused
+        ? "paused"
+        : errors.length === 0
+        ? "completed"
+        : "partial";
+
+      if (finalStatus === "completed") {
+        await syncRef.set(
+          {
+            rootId: root.rootId,
+            scanQueue: [],
+            scanVisited: [],
+            scanFoldersDone: 0,
+            startPageToken: pendingStartPageToken || syncData.startPageToken || null,
+            pendingStartPageToken: null,
+            lastCompletedScanRunId: runId,
+            lastFullScanAt: finalNow,
+            updatedAt: finalNow,
+          },
+          { merge: true }
+        );
+        await supersedeStaleRequests(["full", "counts"], runId, finalNow);
+      } else {
+        await syncRef.set(
+          {
+            rootId: root.rootId,
+            scanQueue: queue,
+            scanVisited: Array.from(visited),
+            scanFoldersDone: foldersCompletedTotal,
+            pendingStartPageToken,
+            lastRunId: runId,
+            updatedAt: finalNow,
+          },
+          { merge: true }
+        );
       }
-      allOps.push({ path: "stats/library", data: statsLibrary });
 
-      const written = await commitBatchedWrites(allOps);
-
-      const finalStatus = errors.length === 0 && !truncatedByWriteCap ? "completed" : "partial";
+      const yearsCount = Object.keys(existingStats.byYear || {}).filter((y) => y !== "unknown").length;
+      const totalEst = Math.max(foldersCompletedTotal + queue.length, 1);
       const summary = {
+        resumed,
+        foldersScanned,
+        foldersSkipped,
+        foldersRemaining: queue.length,
         discovered,
         modified,
         unchanged,
         missing,
         excluded,
         findings: findingsNew,
-        totalFiles: statsLibrary.totalFiles,
-        totalFolders: statsLibrary.totalFolders,
-        totalBytes: statsLibrary.totalBytes,
-        years: Object.keys(statsLibrary.byYear || {}).filter((y) => y !== "unknown").length,
+        totalFiles: existingStats.totalFiles || 0,
+        totalFolders: Object.keys(folderMap).length,
+        totalBytes: existingStats.totalBytes || 0,
+        years: yearsCount,
+        writes: totalWrites,
+        fileReads: totalFileReads,
         errors: errors.length,
-        writes: written,
-        truncatedByWriteCap,
+        paused,
       };
 
-      await runRef.set(
-        {
-          runId,
-          rootId: root.rootId,
-          mode: "full",
-          status: finalStatus,
-          scannerVersion: FUNCTION_SCANNER_VERSION,
-          configHash: root.configHash,
-          startedAt,
-          completedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          progress: {
-            phase: "completed",
-            foldersScanned,
-            filesProcessed: items.length,
-            filesTotal: items.length,
-            percent: 100,
-            message: truncatedByWriteCap
-              ? `Partial (${maxWrites.toLocaleString()} write cap reached) — re-run to finish remaining files`
-              : `Done · ${statsLibrary.totalFiles.toLocaleString()} files · ${summary.years} years indexed`,
-          },
-          summary,
-          errors,
+      await updateRun({
+        status: finalStatus,
+        completedAt: finalStatus === "completed" ? finalNow : null,
+        progress: {
+          phase: finalStatus,
+          foldersScanned,
+          foldersSkipped,
+          foldersRemaining: queue.length,
+          filesWritten: totalWrites,
+          percent: finalStatus === "completed" ? 100 : Math.min(98, Math.round((foldersCompletedTotal / totalEst) * 98)),
+          message:
+            finalStatus === "paused"
+              ? `Paused & saved · ${foldersScanned} scanned, ${foldersSkipped} unchanged, ${queue.length} folders left · ${summary.totalFiles.toLocaleString()} files saved`
+              : `Done · ${foldersScanned} scanned, ${foldersSkipped} unchanged · ${summary.totalFiles.toLocaleString()} files · ${yearsCount} years`,
+          updatedAt: finalNow,
         },
-        { merge: true }
-      );
-
-      await supersedeStaleRequests(["full", "counts"], runId, new Date().toISOString());
+        summary,
+        errors,
+      });
 
       return {
         runId,
         status: finalStatus,
+        canResume: queue.length > 0,
         summary,
-        stats: statsLibrary,
+        stats: existingStats,
         elapsedMs: Date.now() - startedMs,
       };
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
       logger.error("runMetadataScan failed", { runId, error: msg });
-      await runRef.set(
-        {
-          status: "failed",
-          updatedAt: new Date().toISOString(),
-          completedAt: new Date().toISOString(),
-          progress: {
-            phase: "failed",
-            percent: 0,
-            message: msg.slice(0, 300),
-          },
-          errors: [{ error: msg.slice(0, 500) }],
-        },
-        { merge: true }
-      ).catch(() => {});
+      await updateRun({
+        status: "failed",
+        completedAt: new Date().toISOString(),
+        progress: { phase: "failed", percent: 0, message: msg.slice(0, 300), updatedAt: new Date().toISOString() },
+        errors: [{ error: msg.slice(0, 500) }],
+      }).catch(() => {});
       throw new HttpsError("internal", `Metadata scan failed: ${msg.slice(0, 240)}`);
     }
   }

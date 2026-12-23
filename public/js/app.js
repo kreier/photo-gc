@@ -16,7 +16,7 @@
     const s = String(state || "unknown").toLowerCase();
     let cls = "muted";
     if (s === "present" || s === "completed" || s === "active" || s === "classified" || s === "approved") cls = "ok";
-    else if (s === "partial" || s === "current" || s === "quarantined" || s === "pending" || s === "running") cls = "warn";
+    else if (s === "partial" || s === "paused" || s === "current" || s === "quarantined" || s === "pending" || s === "running") cls = "warn";
     else if (s === "missing" || s === "failed" || s === "trashed" || s === "cancelled") cls = "err";
     return `<span class="badge ${cls}">${esc(s)}</span>`;
   }
@@ -319,11 +319,11 @@
         return;
       }
 
-      // Full metadata scan (years taken, cameras, GPS, duplicates) with live Firestore progress.
+      // Resumable, per-folder metadata scan (dirFingerprint skip + immediate checkpoint commits).
       hideScanNotice();
       renderProgressCard({
         mode: "full",
-        progress: { percent: 4, message: "Starting metadata scan Cloud Function…" },
+        progress: { percent: 4, message: "Starting resumable per-folder metadata scan…" },
       });
       try {
         const res = await catalog.runMetadataScan({ rootId });
@@ -332,15 +332,27 @@
         updateReviewBadge();
         const s = res.summary || {};
         const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
-        const partialNote = s.truncatedByWriteCap ? " (partial — re-run to continue)" : "";
-        showScanNotice(
-          `<span><strong>Metadata scan ${esc(res.status || "done")}${esc(partialNote)}</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years · ${Number(s.discovered || 0)} new, ${Number(s.modified || 0)} updated</span>`,
-          res.status === "completed" ? "ok" : "warn"
-        );
+        if (res.status === "paused" || res.canResume) {
+          showScanNotice(
+            `<span><strong>Paused &amp; saved</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged, ${Number(s.foldersRemaining || 0)} left · ${Number(s.totalFiles || 0).toLocaleString()} files saved (${Number(s.years || 0)} yrs)</span>` +
+              `<button type="button" id="btnResumeScan" class="icon-btn">Resume Scan</button>`,
+            "warn"
+          );
+          const resumeBtn = document.getElementById("btnResumeScan");
+          if (resumeBtn) resumeBtn.addEventListener("click", () => triggerScanRequest("full"));
+        } else {
+          showScanNotice(
+            `<span><strong>Metadata scan ${esc(res.status || "done")}</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years</span>`,
+            res.status === "completed" ? "ok" : "warn"
+          );
+        }
         await loadPublicDashboard();
         await switchTab(state.activeTab);
       } catch (err) {
-        showScanNotice(`<span>Metadata scan failed: ${esc(err.message)}</span>`, "err");
+        showScanNotice(`<span>Metadata scan stopped: ${esc(err.message)} — any already-scanned folders were saved.</span><button type="button" id="btnResumeScan" class="secondary icon-btn">Resume Scan</button>`, "err");
+        const resumeBtn = document.getElementById("btnResumeScan");
+        if (resumeBtn) resumeBtn.addEventListener("click", () => triggerScanRequest("full"));
+        await loadPublicDashboard().catch(() => {});
       } finally {
         state.scanInFlight = false;
         renderProgressCard(null);

@@ -5,6 +5,21 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-23
+
+### Changed
+- **Resumable, hash-checked per-folder `runMetadataScan`** (`functions/scanner.js`, `functions/index.js`):
+  - Computes a deterministic SHA-256 `dirFingerprint` per folder from direct children (`id|name|size|modifiedTime|headRevisionId|sha256Checksum`); unchanged folders are skipped with **0 `files/` reads & 0 `files/` writes**.
+  - Replaces the full-collection `files` read with per-folder `where("parentId", "==", currentFolderId)` queries.
+  - Commits each folder's changes (`files/`, `findings/`, `folders/{id}`, and aggregated `stats/library`) **immediately after each folder** so cancelling, timing out, or hitting a batch cap never loses already-scanned folders.
+  - Pauses gracefully at `maxFilesPerRun` (default `4,000`) or `maxSeconds` (default `240s`), persisting the remaining `scanQueue` in `syncState/{rootId}` and recording `status: "paused"`.
+  - Captures Drive `startPageToken` when completing a clean full pass for future incremental `changes.list` syncs.
+  - `refreshFolderCounts` now merges `folders/{id}` so count updates never wipe cached `dirFingerprint` / `directSummary` / `metaScannedAt`.
+- **Web UI (`v0.9.0`)**: adds amber `paused` badge and one-click **Resume Scan** button in the status notice (including after partial errors); bumps shell cache to `photo-gc-shell-v11`.
+
+### Added
+- Unit tests in `functions/scanner.test.js` for `computeFolderFingerprint`, `buildFolderDirectSummary`, `aggregateStatsFromFolders`, and `recomputeRecursiveFolderCounts`.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

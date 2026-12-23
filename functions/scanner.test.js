@@ -10,6 +10,10 @@ const {
   computeCountsResult,
   computeDuplicateGroups,
   computeFullPublicStats,
+  computeFolderFingerprint,
+  buildFolderDirectSummary,
+  aggregateStatsFromFolders,
+  recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
 test("computeCountsResult rolls up folders and preserves existing metadata", () => {
@@ -130,4 +134,54 @@ test("computeDuplicateGroups and computeFullPublicStats stay allowlisted", () =>
   assert.equal(stats.byCamera["samsung SM-S928B"], 2);
   assert.equal(stats.byYear["2024"], 2);
   assert.equal(stats.lastScanMode, "full");
+});
+
+test("computeFolderFingerprint is order-independent and detects metadata changes", () => {
+  const a = { id: "1", name: "a.jpg", size: "100", modifiedTime: "2025-01-01T00:00:00Z", sha256Checksum: "aaa" };
+  const b = { id: "2", name: "b.jpg", size: "200", modifiedTime: "2025-01-02T00:00:00Z", sha256Checksum: "bbb" };
+  const fp1 = computeFolderFingerprint([a, b]);
+  const fp2 = computeFolderFingerprint([b, a]);
+  assert.equal(fp1, fp2);
+
+  const bChanged = Object.assign({}, b, { sha256Checksum: "ccc" });
+  const fp3 = computeFolderFingerprint([a, bChanged]);
+  assert.notEqual(fp1, fp3);
+});
+
+test("buildFolderDirectSummary and aggregateStatsFromFolders roll up incrementally", () => {
+  const s1 = buildFolderDirectSummary([
+    { state: "present", sizeBytes: 100, year: 2024, mimeType: "image/jpeg", ext: "jpg", hasGps: true, cameraMake: "Sony", cameraModel: "A7IV" },
+    { state: "present", sizeBytes: 200, year: 2023, mimeType: "image/jpeg", ext: "jpg", hasGps: false },
+  ], 1);
+  const s2 = buildFolderDirectSummary([
+    { state: "present", sizeBytes: 400, year: 2024, mimeType: "image/heic", ext: "heic", hasGps: true },
+  ], 0);
+
+  const folderMap = {
+    root: { folderId: "root", parentId: "", directFileCount: 0, directBytes: 0, directSummary: null },
+    f1: { folderId: "f1", parentId: "root", directFileCount: 2, directBytes: 300, directSummary: s1 },
+    f2: { folderId: "f2", parentId: "f1", directFileCount: 1, directBytes: 400, directSummary: s2 },
+    unscanned: { folderId: "unscanned", parentId: "root", directFileCount: 5, directBytes: 1000 },
+  };
+  recomputeRecursiveFolderCounts(folderMap);
+  assert.equal(folderMap.f1.totalFileCount, 3);
+  assert.equal(folderMap.f1.totalBytes, 700);
+  assert.equal(folderMap.root.totalFileCount, 8);
+  assert.equal(folderMap.root.totalBytes, 1700);
+
+  const stats = aggregateStatsFromFolders({
+    folderMap,
+    existingStats: {},
+    now: "2026-12-23T14:00:00.000Z",
+    scanMode: "full",
+  });
+  assertPublicStatsSafe(stats);
+  assert.equal(stats.totalFiles, 8);
+  assert.equal(stats.totalBytes, 1700);
+  assert.equal(stats.hasGpsCount, 2);
+  assert.equal(stats.findingsCount, 1);
+  assert.equal(stats.byYear["2024"], 2);
+  assert.equal(stats.byYear["2023"], 1);
+  assert.equal(stats.byExtension.heic, 1);
+  assert.equal(stats.byCamera["Sony A7IV"], 1);
 });
