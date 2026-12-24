@@ -37,6 +37,8 @@
     s = s.replace(/^OLYMPUS\s+(?:IMAGING\s+CORP\.?|OPTICAL\s+CO\.?,?\s*L(?:T(?:D\.?)?)?|CORPORATION)\s*/i, "OLYMPUS ");
     s = s.replace(/^EASTMAN\s+KODAK\s+COMPANY\s*/i, "KODAK ");
     s = s.replace(/^NIKON\s+CORPORATION\s*/i, "NIKON ");
+    s = s.replace(/^SANYO\s+Electric\s+Co\.?,?\s*Ltd\.?\s*/i, "SANYO ");
+    s = s.replace(/^samsung\b/i, "Samsung");
     s = s.replace(/\s+/g, " ").trim();
 
     // Collapse duplicated leading brand token (e.g., "PENTAX PENTAX Optio S" -> "PENTAX Optio S").
@@ -47,16 +49,25 @@
 
   function normalizeCameraMap(obj) {
     const totals = {};
+    const displayNames = {};
     const titles = {};
     for (const [rawKey, rawVal] of Object.entries(obj || {})) {
       const shortKey = shortenCameraName(rawKey) || rawKey;
+      const canonKey = shortKey.toLowerCase();
       const val = Number(rawVal) || 0;
-      totals[shortKey] = (totals[shortKey] || 0) + val;
-      if (!titles[shortKey]) titles[shortKey] = [];
-      if (!titles[shortKey].includes(rawKey)) titles[shortKey].push(rawKey);
+      if (!displayNames[canonKey]) displayNames[canonKey] = shortKey;
+      totals[canonKey] = (totals[canonKey] || 0) + val;
+      if (!titles[canonKey]) titles[canonKey] = [];
+      if (!titles[canonKey].includes(rawKey)) titles[canonKey].push(rawKey);
     }
-    const sorted = sortMapDesc(totals);
-    return { map: sorted, titles };
+    const mergedMap = {};
+    const mergedTitles = {};
+    for (const [canonKey, val] of Object.entries(totals)) {
+      const label = displayNames[canonKey];
+      mergedMap[label] = val;
+      mergedTitles[label] = titles[canonKey];
+    }
+    return { map: sortMapDesc(mergedMap), titles: mergedTitles };
   }
 
   function renderBarChartHtml(mapObj, emptyText = "No data yet", { cols = 1, labelClass = "", titles = null } = {}) {
@@ -89,14 +100,25 @@
     }
     const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
     return `<div class="col-chart">${entries
-      .map(([k, v]) => {
+      .map(([k, v], idx) => {
         const count = Number(v) || 0;
         const pct = Math.max(2, Math.round((count / maxVal) * 100));
+        const yearNum = /^\d{4}$/.test(k) ? Number(k) : null;
+        const nextKey = idx < entries.length - 1 ? entries[idx + 1][0] : null;
+        const nextYearNum = nextKey && /^\d{4}$/.test(nextKey) ? Number(nextKey) : null;
+
+        // Show labels on all pre-1958 years, "unknown", and even years from 1958 onward.
+        const showLabel = yearNum === null || yearNum < 1958 || yearNum % 2 === 0;
+        // Add extra spacing after early sparse years when there is a multi-year gap before the next column.
+        const hasGap = yearNum !== null && nextYearNum !== null && nextYearNum - yearNum > 1;
+        const cls = hasGap ? "col-item has-gap" : "col-item";
+
         return `
-          <div class="col-item" title="${esc(k)}: ${count.toLocaleString()}">
-            <div class="col-count">${count.toLocaleString()}</div>
+          <div class="${cls}" title="${esc(k)}: ${count.toLocaleString()}">
+            <div class="col-tooltip">${esc(k)}: ${count.toLocaleString()}</div>
+            <div class="col-count">${showLabel ? count.toLocaleString() : ""}</div>
             <div class="col-track"><div class="col-fill" style="height:${pct}%"></div></div>
-            <div class="col-label">${esc(k)}</div>
+            <div class="col-label">${showLabel ? esc(k) : ""}</div>
           </div>`;
       })
       .join("")}</div>`;

@@ -227,34 +227,42 @@ main {
 .col-chart {
   display: flex;
   align-items: flex-end;
-  gap: 0.45rem;
+  gap: 0.25rem;
   overflow-x: auto;
-  padding: 0.5rem 0.25rem 0.25rem;
-  min-height: 220px;
+  padding: 1.5rem 0.25rem 0.25rem;
+  min-height: 225px;
   scrollbar-width: thin;
 }
 
 .col-item {
-  flex: 1 0 38px;
-  min-width: 34px;
+  position: relative;
+  flex: 1 1 0;
+  min-width: 14px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.28rem;
+  cursor: default;
+}
+
+.col-item.has-gap {
+  margin-right: 0.75rem;
 }
 
 .col-count {
-  font-size: 0.68rem;
+  font-size: 0.64rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  min-height: 0.95rem;
+  line-height: 0.95rem;
 }
 
 .col-track {
   width: 100%;
-  max-width: 48px;
-  height: 160px;
-  border-radius: 6px 6px 3px 3px;
+  max-width: 30px;
+  height: 155px;
+  border-radius: 5px 5px 2px 2px;
   background: var(--bg);
   border: 1px solid rgba(255, 255, 255, 0.04);
   display: flex;
@@ -267,13 +275,44 @@ main {
   border-radius: 4px 4px 0 0;
   background: linear-gradient(180deg, #38bdf8, #0ea5e9);
   min-height: 3px;
+  transition: filter 0.15s ease, background 0.15s ease;
+}
+
+.col-item:hover .col-fill {
+  background: linear-gradient(180deg, #7dd3fc, #38bdf8);
 }
 
 .col-label {
-  font-size: 0.72rem;
+  font-size: 0.66rem;
   color: var(--text);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  min-height: 0.95rem;
+  line-height: 0.95rem;
+}
+
+.col-tooltip {
+  position: absolute;
+  top: -1.35rem;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.14rem 0.42rem;
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 10;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.col-item:hover .col-tooltip {
+  opacity: 1;
 }
 
 .bar-list {

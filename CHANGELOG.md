@@ -5,6 +5,19 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.17] - 2026-12-24
+
+### Changed
+- **Compact By Year column chart** (`public/css/styles.css`, `public/js/app.js`):
+  - Narrowed columns (`flex: 1 1 0; min-width: 14px; max-width: 30px`) so all 36 years fit side-by-side without horizontal scrolling on desktop.
+  - Show year and count labels only for **even years** from 1958 onward (keeping individual labels for pre-1958 years and `unknown`).
+  - Added visual spacing (`margin-right: 0.75rem`) after sparse years where there is a multi-year gap before the next column.
+  - Added instant hover tooltip (`.col-tooltip`) and highlight so exact `year: count` readings are visible on hover for every column (including unlabeled odd years).
+- **Camera name normalization** (`public/js/app.js`):
+  - Capitalized leading `samsung` → `Samsung` (e.g., `Samsung SM-S928B`) and merged case-insensitive duplicates in `normalizeCameraMap()`.
+  - Shortened `SANYO Electric Co. ltd.` → `SANYO`.
+- Bumped frontend version and PWA shell cache to `v1.0.17` (`photo-gc-shell-v17`).
+
 ## [1.0.16] - 2026-12-24
 
 ### Fixed

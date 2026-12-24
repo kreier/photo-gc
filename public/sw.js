@@ -1,12 +1,12 @@
 // Minimal PWA app-shell service worker.
 // Strictly caches static shell assets only — never caches Auth or Firestore responses.
-const CACHE_NAME = "photo-gc-shell-v16";
+const CACHE_NAME = "photo-gc-shell-v17";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=1.0.16",
-  "/js/catalog.js?v=1.0.16",
-  "/js/app.js?v=1.0.16",
+  "/css/styles.css?v=1.0.17",
+  "/js/catalog.js?v=1.0.17",
+  "/js/app.js?v=1.0.17",
   "/manifest.webmanifest",
   "/icon.svg"
 ];
