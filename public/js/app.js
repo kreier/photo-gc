@@ -21,22 +21,85 @@
     return `<span class="badge ${cls}">${esc(s)}</span>`;
   }
 
-  function renderBarChartHtml(mapObj, emptyText = "No data yet") {
+  function shortenCameraName(name) {
+    let s = String(name || "").replace(/\s+/g, " ").trim();
+    s = s.replace(/^CASIO\s+COMPUTER(?:\s+CO\.?,?\s*LTD\.?)?\s*/i, "CASIO ");
+    s = s.replace(/^PENTAX\s+Corporation\s*/i, "PENTAX ");
+    s = s.replace(/^OLYMPUS\s+(?:IMAGING\s+CORP\.?|CORPORATION)\s*/i, "OLYMPUS ");
+    s = s.replace(/^NIKON\s+CORPORATION\s*/i, "NIKON ");
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  function normalizeCameraMap(obj) {
+    const totals = {};
+    const titles = {};
+    for (const [rawKey, rawVal] of Object.entries(obj || {})) {
+      const shortKey = shortenCameraName(rawKey) || rawKey;
+      const val = Number(rawVal) || 0;
+      totals[shortKey] = (totals[shortKey] || 0) + val;
+      if (!titles[shortKey]) titles[shortKey] = [];
+      if (!titles[shortKey].includes(rawKey)) titles[shortKey].push(rawKey);
+    }
+    const sorted = sortMapDesc(totals);
+    return { map: sorted, titles };
+  }
+
+  function renderBarChartHtml(mapObj, emptyText = "No data yet", { cols = 1, labelClass = "", titles = null } = {}) {
     const entries = Object.entries(mapObj || {});
     if (!entries.length) {
       return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
     }
     const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
-    return `<div class="bar-list">${entries
+    const listCls = cols === 3 ? "bar-list cols-3" : cols === 2 ? "bar-list cols-2" : "bar-list";
+    const rowCls = labelClass ? `bar-row ${labelClass}` : "bar-row";
+    return `<div class="${listCls}">${entries
       .map(([k, v]) => {
         const count = Number(v) || 0;
         const pct = Math.max(1, Math.round((count / maxVal) * 100));
+        const tip = titles && titles[k] ? titles[k].join(" / ") : k;
         return `
-          <div class="bar-row">
-            <div class="bar-label" title="${esc(k)}">${esc(k)}</div>
+          <div class="${rowCls}">
+            <div class="bar-label" title="${esc(tip)}">${esc(k)}</div>
             <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
             <div class="bar-count">${count.toLocaleString()}</div>
           </div>`;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderColumnChartHtml(mapObj, emptyText = "No data yet") {
+    const entries = Object.entries(mapObj || {});
+    if (!entries.length) {
+      return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
+    }
+    const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
+    return `<div class="col-chart">${entries
+      .map(([k, v]) => {
+        const count = Number(v) || 0;
+        const pct = Math.max(2, Math.round((count / maxVal) * 100));
+        return `
+          <div class="col-item" title="${esc(k)}: ${count.toLocaleString()}">
+            <div class="col-count">${count.toLocaleString()}</div>
+            <div class="col-track"><div class="col-fill" style="height:${pct}%"></div></div>
+            <div class="col-label">${esc(k)}</div>
+          </div>`;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderSummaryChipsHtml(summary) {
+    if (!summary || typeof summary !== "object") return "";
+    const entries = Object.entries(summary);
+    if (!entries.length) return "";
+    return `<div class="summary-chips">${entries
+      .map(([k, v]) => {
+        const valText =
+          typeof v === "number"
+            ? v.toLocaleString()
+            : typeof v === "boolean"
+            ? String(v)
+            : String(v ?? "—");
+        return `<span class="summary-chip">${esc(k)}: <strong>${esc(valText)}</strong></span>`;
       })
       .join("")}</div>`;
   }
@@ -69,9 +132,9 @@
     }
   }
 
-  function renderBarChart(containerId, mapObj, emptyText = "No data yet") {
+  function renderBarChart(containerId, mapObj, emptyText = "No data yet", options = {}) {
     const el = document.getElementById(containerId);
-    if (el) el.innerHTML = renderBarChartHtml(mapObj, emptyText);
+    if (el) el.innerHTML = renderBarChartHtml(mapObj, emptyText, options);
   }
 
   function sortMapDesc(obj) {
@@ -80,9 +143,13 @@
     );
   }
 
-  function sortYearDesc(obj) {
+  function sortYearAsc(obj) {
     return Object.fromEntries(
-      Object.entries(obj || {}).sort((a, b) => b[0].localeCompare(a[0]))
+      Object.entries(obj || {}).sort((a, b) => {
+        if (a[0] === "unknown") return 1;
+        if (b[0] === "unknown") return -1;
+        return a[0].localeCompare(b[0]);
+      })
     );
   }
 
@@ -260,13 +327,15 @@
           : `Last sync: ${formatTimestamp(data.lastSyncedAt)}`;
         document.getElementById("lastSyncText").textContent = syncLabel;
 
-        renderBarChart("chartYear", sortYearDesc(data.byYear));
+        const yearEl = document.getElementById("chartYear");
+        if (yearEl) yearEl.innerHTML = renderColumnChartHtml(sortYearAsc(data.byYear));
         setChartCountBadge("chartYearCount", data.byYear);
-        renderBarChart("chartExt", sortMapDesc(data.byExtension));
+        renderBarChart("chartExt", sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" });
         setChartCountBadge("chartExtCount", data.byExtension);
-        renderBarChart("chartCamera", sortMapDesc(data.byCamera), "No camera EXIF reported");
-        setChartCountBadge("chartCameraCount", data.byCamera);
-        renderBarChart("chartMime", sortMapDesc(data.byMimeType));
+        const cam = normalizeCameraMap(data.byCamera);
+        renderBarChart("chartCamera", cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles });
+        setChartCountBadge("chartCameraCount", cam.map);
+        renderBarChart("chartMime", sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" });
         setChartCountBadge("chartMimeCount", data.byMimeType);
 
         statsBanner.className = "banner muted";
@@ -1508,6 +1577,8 @@
         syncParts.push(`· Full metadata: ${formatTimestamp(data.lastFullScanAt)}`);
       }
 
+      const cam = normalizeCameraMap(data.byCamera);
+
       viewContent.innerHTML = `
         <div class="stats-meta">
           <span class="muted">${esc(syncParts.join(" "))}</span>
@@ -1548,11 +1619,13 @@
             <div class="card-sub">Unclassified</div>
           </div>
         </section>
-        <section class="charts-grid">
-          <div class="card">${renderChartHeadingHtml("By Year", data.byYear)}${renderBarChartHtml(sortYearDesc(data.byYear), "Run Scan Metadata & Years")}</div>
-          <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension))}</div>
-          <div class="card">${renderChartHeadingHtml("By Camera", data.byCamera)}${renderBarChartHtml(sortMapDesc(data.byCamera), "No camera EXIF reported")}</div>
-          <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType))}</div>
+        <section class="charts-stack">
+          <div class="card">${renderChartHeadingHtml("By Year", data.byYear)}${renderColumnChartHtml(sortYearAsc(data.byYear), "Run Scan Metadata & Years")}</div>
+          <div class="charts-grid-2">
+            <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
+            <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
+          </div>
+          <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
         </section>`;
 
       viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
@@ -1701,7 +1774,7 @@
             </div>
             <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)}</div>
             ${prog}
-            ${r.summary ? `<div class="mono muted" style="font-size:0.76rem;">${esc(JSON.stringify(r.summary))}</div>` : ""}
+            ${r.summary ? renderSummaryChipsHtml(r.summary) : ""}
           </div>`;
         })
         .join("");

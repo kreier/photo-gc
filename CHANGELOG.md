@@ -5,6 +5,17 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.15] - 2026-12-24
+
+### Changed
+- **Wider desktop layout**: increased `.header-inner` and `main` `max-width` from `1120px` to `1440px` in `public/css/styles.css`.
+- **Redesigned Stats & public charts layout** (`public/index.html`, `public/js/app.js`, `public/css/styles.css`):
+  - **By Year** is now a full-width vertical column bar graph below the 6 KPI cards (sorted chronologically ascending).
+  - **By Extension** and **By MIME Type** sit side-by-side in 2-column horizontal bar grids with compact label widths so bars are wider.
+  - **By Camera** is a full-width 3-column horizontal bar grid with shortened manufacturer names (`CASIO COMPUTER…` → `CASIO`, `PENTAX Corporation` → `PENTAX`, `OLYMPUS IMAGING CORP./CORPORATION` → `OLYMPUS`, `NIKON CORPORATION` → `NIKON`), merging counts when shortened names match and keeping original names in hover tooltips.
+- **Fixed overflowing Scan Run History cards on System**: rendered `summary` objects as wrapped key-value chips (`.summary-chips`) and added `min-width: 0; overflow: hidden;` / `overflow-wrap: anywhere;` on `.item-card`.
+- **First stable `1.0.x` release**, aligned with PWA shell cache `photo-gc-shell-v15` (`v1.0.15`).
+
 ## [0.11.0] - 2026-12-24
 
 ### Added

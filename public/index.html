@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=0.11.0" />
+  <link rel="stylesheet" href="/css/styles.css?v=1.0.15" />
 </head>
 <body>
   <header class="site-header">
@@ -19,7 +19,7 @@
       <div class="brand-wrap">
         <img src="/icon.svg" alt="" class="brand-icon" />
         <div class="brand">photo-<span>gc</span></div>
-        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v0.11.0</span>
+        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v1.0.15</span>
       </div>
       <div class="auth-bar">
         <span id="userEmail" class="user-email"></span>
@@ -72,22 +72,24 @@
         </div>
       </section>
 
-      <section class="charts-grid" aria-label="Aggregate distributions">
+      <section class="charts-stack" aria-label="Aggregate distributions">
         <div class="card">
           <div class="section-heading"><span>By Year</span><span id="chartYearCount" class="badge muted hidden">0</span></div>
           <div id="chartYear"><p class="muted" style="font-size:0.84rem;">—</p></div>
         </div>
-        <div class="card">
-          <div class="section-heading"><span>By Extension</span><span id="chartExtCount" class="badge muted hidden">0</span></div>
-          <div id="chartExt"><p class="muted" style="font-size:0.84rem;">—</p></div>
+        <div class="charts-grid-2">
+          <div class="card">
+            <div class="section-heading"><span>By Extension</span><span id="chartExtCount" class="badge muted hidden">0</span></div>
+            <div id="chartExt"><p class="muted" style="font-size:0.84rem;">—</p></div>
+          </div>
+          <div class="card">
+            <div class="section-heading"><span>By MIME Type</span><span id="chartMimeCount" class="badge muted hidden">0</span></div>
+            <div id="chartMime"><p class="muted" style="font-size:0.84rem;">—</p></div>
+          </div>
         </div>
         <div class="card">
           <div class="section-heading"><span>By Camera</span><span id="chartCameraCount" class="badge muted hidden">0</span></div>
           <div id="chartCamera"><p class="muted" style="font-size:0.84rem;">—</p></div>
-        </div>
-        <div class="card">
-          <div class="section-heading"><span>By MIME Type</span><span id="chartMimeCount" class="badge muted hidden">0</span></div>
-          <div id="chartMime"><p class="muted" style="font-size:0.84rem;">—</p></div>
         </div>
       </section>
 
@@ -138,7 +140,7 @@
   </div>
 
   <footer>
-    <span id="footerVersion">photo-gc v0.11.0</span> &middot; Firebase Blaze &middot;
+    <span id="footerVersion">photo-gc v1.0.15</span> &middot; Firebase Blaze &middot;
     <a href="https://github.com/kreier/photo-gc" target="_blank" rel="noopener">GitHub</a>
     &middot;
     <a href="https://github.com/kreier/photo-gc/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
@@ -158,7 +160,7 @@
   <script src="/__/firebase/11.0.2/firebase-functions-compat.js"></script>
   <script src="/__/firebase/init.js"></script>
 
-  <script src="/js/catalog.js?v=0.11.0"></script>
-  <script src="/js/app.js?v=0.11.0"></script>
+  <script src="/js/catalog.js?v=1.0.15"></script>
+  <script src="/js/app.js?v=1.0.15"></script>
 </body>
 </html>
