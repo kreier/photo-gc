@@ -1,5 +1,8 @@
 # photo-gc
 
+![GitHub License](https://img.shields.io/github/license/kreier/photo-gc)
+![GitHub Release](https://img.shields.io/github/v/release/kreier/photo-gc)
+
 Manage a 100k+ photo collection in Google Drive with [photo-gc.web.app](https://photo-gc.web.app) on **Firebase (Blaze plan)** and **Google Cloud**.
 
 ## Overview
