@@ -286,7 +286,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "0.10.0-fn";
+const FUNCTION_SCANNER_VERSION = "0.11.0-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 
 function makeRunId(prefix) {
@@ -1432,5 +1432,164 @@ exports.backfillThumbnails = onCall(
       }).catch(() => {});
       throw new HttpsError("internal", `Thumbnail batch failed: ${msg.slice(0, 240)}`);
     }
+  }
+);
+
+async function safeCount(query) {
+  try {
+    const snap = await query.count().get();
+    return Number(snap.data().count) || 0;
+  } catch (err) {
+    logger.warn("count() query failed", { error: err && err.message ? err.message : String(err) });
+    return null;
+  }
+}
+
+async function measureStoragePrefix(bucket, prefix) {
+  let objectCount = 0;
+  let totalBytes = 0;
+  let pageToken;
+  do {
+    const [files, nextQuery] = await bucket.getFiles({
+      prefix,
+      autoPaginate: false,
+      maxResults: 1000,
+      pageToken,
+      fields: "items(size),nextPageToken",
+    });
+    for (const file of files || []) {
+      objectCount += 1;
+      const sz = Number(file.metadata && file.metadata.size) || 0;
+      totalBytes += sz;
+    }
+    pageToken = nextQuery && nextQuery.pageToken ? nextQuery.pageToken : undefined;
+  } while (pageToken);
+  return {
+    prefix,
+    objectCount,
+    totalBytes,
+    avgBytes: objectCount > 0 ? Math.round(totalBytes / objectCount) : 0,
+  };
+}
+
+/**
+ * Measures Firebase database & Cloud Storage footprint on demand and caches the
+ * snapshot in `stats/database` so the System page loads in 1 Firestore read.
+ *
+ * Uses Firestore `.count()` aggregations (~1 read per 1,000 index entries) and
+ * paginated Cloud Storage listings of `thumbs/`.
+ */
+exports.getDatabaseStats = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 180,
+    maxInstances: 1,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const startedMs = Date.now();
+    const measuredAt = new Date().toISOString();
+
+    const collections = [
+      "files",
+      "folders",
+      "photos",
+      "findings",
+      "duplicateGroups",
+      "operations",
+      "scanRuns",
+      "scanEvents",
+      "scanRoots",
+      "syncState",
+      "scanRequests",
+    ];
+
+    const filesCol = db.collection("files");
+    const bucket = storage.bucket();
+
+    const [
+      collectionEntries,
+      filesPresent,
+      filesMissing,
+      filesWithGps,
+      thumbsReady,
+      thumbsError,
+      thumbsStorage,
+      thumbsSyncSnap,
+      libraryStatsSnap,
+    ] = await Promise.all([
+      Promise.all(
+        collections.map(async (name) => [name, await safeCount(db.collection(name))])
+      ),
+      safeCount(filesCol.where("state", "==", "present")),
+      safeCount(filesCol.where("state", "==", "missing")),
+      safeCount(filesCol.where("hasGps", "==", true)),
+      safeCount(filesCol.where("thumbStatus", "==", "ready")),
+      safeCount(filesCol.where("thumbStatus", "==", "error")),
+      measureStoragePrefix(bucket, "thumbs/"),
+      db.collection("syncState").doc("thumbs").get(),
+      db.collection("stats").doc("library").get(),
+    ]);
+
+    const counts = Object.fromEntries(collectionEntries);
+    const totalDocs = Object.values(counts).reduce(
+      (sum, v) => sum + (typeof v === "number" ? v : 0),
+      0
+    );
+
+    // Rough estimate of Firestore document payload size (Firestore does not expose
+    // exact billed on-disk bytes via the Admin SDK).
+    const avgDocBytes = {
+      files: 1100,
+      folders: 550,
+      photos: 600,
+      findings: 650,
+      duplicateGroups: 450,
+      operations: 700,
+      scanRuns: 900,
+      scanEvents: 500,
+      scanRoots: 800,
+      syncState: 1200,
+      scanRequests: 350,
+    };
+    const estimatedFirestoreBytes = Object.entries(counts).reduce((sum, [k, v]) => {
+      return sum + (typeof v === "number" ? v * (avgDocBytes[k] || 600) : 0);
+    }, 0);
+
+    const libStats = libraryStatsSnap.exists ? libraryStatsSnap.data() || {} : {};
+    const thumbsSync = thumbsSyncSnap.exists ? thumbsSyncSnap.data() || {} : {};
+
+    const payload = {
+      measuredAt,
+      elapsedMs: Date.now() - startedMs,
+      scannerVersion: FUNCTION_SCANNER_VERSION,
+      firestore: {
+        totalDocs,
+        estimatedBytes: estimatedFirestoreBytes,
+        collections: counts,
+        filesBreakdown: {
+          present: filesPresent,
+          missing: filesMissing,
+          hasGps: filesWithGps,
+          thumbsReady,
+          thumbsError,
+        },
+        libraryStatsBytes: libStats ? Buffer.byteLength(JSON.stringify(libStats), "utf8") : 0,
+      },
+      storage: {
+        bucket: bucket.name,
+        thumbs: thumbsStorage,
+      },
+      backfill: {
+        cursorId: thumbsSync.cursorId || null,
+        lastRunId: thumbsSync.lastRunId || null,
+        updatedAt: thumbsSync.updatedAt || null,
+      },
+    };
+
+    await db.collection("stats").doc("database").set(payload);
+    return payload;
   }
 );

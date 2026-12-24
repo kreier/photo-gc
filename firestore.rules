@@ -23,6 +23,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private cached Firebase database & Cloud Storage metrics (count() aggregations + thumbs/ size).
+    match /stats/database {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private sync watermarks and Drive changes.list tokens.
     match /syncState/{rootId} {
       allow read, write: if isAuthorizedUser();

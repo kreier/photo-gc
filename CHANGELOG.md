@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-24
+
+### Added
+- **Auto-run thumbnail batching** (`public/js/app.js`, `public/js/catalog.js`):
+  - **Generate All Remaining (Auto)** button in **System → Scans & Queue** (and inline **Auto-run All** action after any paused batch) automatically chains `backfillThumbnails` batches (`limit: 500`, `concurrency: 8`, `maxSeconds: 300`) until finished, with cumulative counts and a **Stop after batch** control.
+- **Firebase Database & Storage status panel** (`functions/index.js`, `firestore.rules`, `public/js/app.js`):
+  - New `getDatabaseStats` Cloud Function (2nd gen, Node.js 24, `us-west1`, `512MiB`, `timeoutSeconds: 180`) measures exact Firestore document counts via `.count()` aggregations, file/thumbnail breakdowns (`present`, `missing`, `hasGps`, `thumbsReady`, `thumbsError`, remaining), exact Cloud Storage `thumbs/` object count/bytes/average size, and backfill cursor status, caching the result in private `stats/database` (allowlisted accounts only; 1 read per System visit).
+  - **Measure DB & Storage** / **Refresh DB Stats** button and KPI cards in **System → Scans & Queue** with collapsible per-collection counts.
+- **Entry counts behind Stats chart headings** (`public/index.html`, `public/js/app.js`):
+  - Added muted count badges behind **By Year**, **By Extension**, **By Camera**, and **By MIME Type** on both the public dashboard and the signed-in **Stats** tab (with tooltip showing total summed files).
+- Bumped frontend version and PWA shell cache to `v0.11.0` (`photo-gc-shell-v14`).
+
 ## [0.10.0] - 2026-12-24
 
 ### Added

@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.10.0";
+  const APP_VERSION = "0.11.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -69,6 +69,21 @@
       return snap.exists ? snap.data() : null;
     }
 
+    async fetchDatabaseStats() {
+      const snap = await this.db.collection("stats").doc("database").get();
+      this._recordReads(1);
+      return snap.exists ? snap.data() : null;
+    }
+
+    async refreshDatabaseStats() {
+      if (!this.functions) {
+        throw new Error("Firebase Functions SDK is not loaded.");
+      }
+      const fn = this.functions.httpsCallable("getDatabaseStats", { timeout: 180000 });
+      const res = await fn({});
+      return res && res.data ? res.data : {};
+    }
+
     async checkAuthorized() {
       const snap = await this.db.collection("scanRoots").limit(1).get();
       this._recordReads(Math.max(1, snap.size));
@@ -119,7 +134,7 @@
       return res && res.data ? res.data : {};
     }
 
-    async backfillThumbnails({ limit = 500, concurrency = 6, maxSeconds = 240, retryErrors = false, resetCursor = false } = {}) {
+    async backfillThumbnails({ limit = 500, concurrency = 8, maxSeconds = 300, retryErrors = false, resetCursor = false } = {}) {
       if (!this.functions) {
         throw new Error("Firebase Functions SDK is not loaded.");
       }

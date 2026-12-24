@@ -41,6 +41,34 @@
       .join("")}</div>`;
   }
 
+  function chartCountMeta(mapObj) {
+    const entries = Object.entries(mapObj || {});
+    const count = entries.length;
+    const total = entries.reduce((sum, [, v]) => sum + (Number(v) || 0), 0);
+    return { count, total };
+  }
+
+  function renderChartHeadingHtml(label, mapObj) {
+    const { count, total } = chartCountMeta(mapObj);
+    const badge = count > 0
+      ? `<span class="badge muted" title="${count.toLocaleString()} entries · ${total.toLocaleString()} files total">${count.toLocaleString()}</span>`
+      : "";
+    return `<div class="section-heading"><span>${esc(label)}</span>${badge}</div>`;
+  }
+
+  function setChartCountBadge(id, mapObj) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const { count, total } = chartCountMeta(mapObj);
+    if (count > 0) {
+      el.textContent = count.toLocaleString();
+      el.title = `${count.toLocaleString()} entries · ${total.toLocaleString()} files total`;
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+    }
+  }
+
   function renderBarChart(containerId, mapObj, emptyText = "No data yet") {
     const el = document.getElementById(containerId);
     if (el) el.innerHTML = renderBarChartHtml(mapObj, emptyText);
@@ -130,6 +158,9 @@
       reviewSubTab: "duplicates",
       systemSubTab: "scans",
       stats: null,
+      dbStats: null,
+      thumbAutoRunning: false,
+      thumbStopRequested: false,
       folders: [],
       roots: [],
       runs: [],
@@ -230,9 +261,13 @@
         document.getElementById("lastSyncText").textContent = syncLabel;
 
         renderBarChart("chartYear", sortYearDesc(data.byYear));
+        setChartCountBadge("chartYearCount", data.byYear);
         renderBarChart("chartExt", sortMapDesc(data.byExtension));
+        setChartCountBadge("chartExtCount", data.byExtension);
         renderBarChart("chartCamera", sortMapDesc(data.byCamera), "No camera EXIF reported");
+        setChartCountBadge("chartCameraCount", data.byCamera);
         renderBarChart("chartMime", sortMapDesc(data.byMimeType));
+        setChartCountBadge("chartMimeCount", data.byMimeType);
 
         statsBanner.className = "banner muted";
         statsBanner.textContent =
@@ -324,6 +359,90 @@
         return;
       }
 
+      if (mode === "thumbnails-auto") {
+        hideScanNotice();
+        state.thumbAutoRunning = true;
+        state.thumbStopRequested = false;
+        let batchNum = 0;
+        let totalCreated = 0;
+        let totalCached = 0;
+        let totalErrors = 0;
+        let totalProcessed = 0;
+        let lastRes = null;
+        const autoStartMs = Date.now();
+
+        try {
+          while (!state.thumbStopRequested) {
+            batchNum += 1;
+            renderProgressCard({
+              mode: "thumbnails",
+              progress: {
+                percent: Math.min(95, 5 + (batchNum % 10) * 9),
+                message: `Auto batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors so far`,
+              },
+            });
+            showScanNotice(
+              `<span><strong>Auto-generating thumbnails</strong> · Batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
+                `<button type="button" id="btnStopAutoThumbs" class="secondary icon-btn">Stop after batch</button>`,
+              "warn"
+            );
+            const stopBtn = document.getElementById("btnStopAutoThumbs");
+            if (stopBtn) {
+              stopBtn.addEventListener("click", () => {
+                state.thumbStopRequested = true;
+                stopBtn.disabled = true;
+                stopBtn.textContent = "Stopping…";
+              });
+            }
+
+            const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 8, maxSeconds: 300 });
+            lastRes = res;
+            const s = res.summary || {};
+            totalCreated += Number(s.created || 0);
+            totalCached += Number(s.cached || 0);
+            totalErrors += Number(s.errors || 0);
+            totalProcessed += Number(s.processed || 0);
+
+            if (!res.canResume || res.status === "completed") {
+              break;
+            }
+          }
+
+          const totalSecs = ((Date.now() - autoStartMs) / 1000).toFixed(1);
+          if (state.thumbStopRequested) {
+            showScanNotice(
+              `<span><strong>Stopped after batch #${batchNum}</strong> (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
+                `<button type="button" id="btnResumeAutoThumbs" class="icon-btn">Resume Auto</button>`,
+              "warn"
+            );
+            const btn = document.getElementById("btnResumeAutoThumbs");
+            if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
+          } else {
+            showScanNotice(
+              `<span><strong>All thumbnails complete</strong> in ${batchNum} batch${batchNum === 1 ? "" : "es"} (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors (${totalProcessed.toLocaleString()} processed)</span>`,
+              "ok"
+            );
+          }
+          // Invalidate cached dbStats so the next System view refresh shows updated counts if measured.
+          await switchTab(state.activeTab);
+        } catch (err) {
+          showScanNotice(
+            `<span>Auto thumbnail loop stopped at batch #${batchNum}: ${esc(err.message)} · ${totalCreated.toLocaleString()} created so far</span>` +
+              `<button type="button" id="btnResumeAutoThumbs" class="secondary icon-btn">Resume Auto</button>`,
+            "err"
+          );
+          const btn = document.getElementById("btnResumeAutoThumbs");
+          if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
+        } finally {
+          state.thumbAutoRunning = false;
+          state.thumbStopRequested = false;
+          state.scanInFlight = false;
+          renderProgressCard(null);
+          setScanButtonsDisabled(false);
+        }
+        return;
+      }
+
       if (mode === "thumbnails") {
         hideScanNotice();
         renderProgressCard({
@@ -331,17 +450,20 @@
           progress: { percent: 3, message: "Starting batch WebP thumbnail generator…" },
         });
         try {
-          const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 6 });
+          const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 8, maxSeconds: 300 });
           const s = res.summary || {};
           const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
           if (res.canResume || res.status === "paused") {
             showScanNotice(
               `<span><strong>Thumbnails batch saved</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>` +
-                `<button type="button" id="btnResumeThumbs" class="icon-btn">Next 500</button>`,
+                `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Next 500</button>` +
+                `<button type="button" id="btnRunAllThumbs" class="icon-btn">Auto-run All</button>`,
               "warn"
             );
             const btn = document.getElementById("btnResumeThumbs");
             if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails"));
+            const autoBtn = document.getElementById("btnRunAllThumbs");
+            if (autoBtn) autoBtn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
           } else {
             showScanNotice(
               `<span><strong>Thumbnails complete</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>`,
@@ -1427,10 +1549,10 @@
           </div>
         </section>
         <section class="charts-grid">
-          <div class="card"><div class="section-heading">By Year</div>${renderBarChartHtml(sortYearDesc(data.byYear), "Run Scan Metadata & Years")}</div>
-          <div class="card"><div class="section-heading">By Extension</div>${renderBarChartHtml(sortMapDesc(data.byExtension))}</div>
-          <div class="card"><div class="section-heading">By Camera</div>${renderBarChartHtml(sortMapDesc(data.byCamera), "No camera EXIF reported")}</div>
-          <div class="card"><div class="section-heading">By MIME Type</div>${renderBarChartHtml(sortMapDesc(data.byMimeType))}</div>
+          <div class="card">${renderChartHeadingHtml("By Year", data.byYear)}${renderBarChartHtml(sortYearDesc(data.byYear), "Run Scan Metadata & Years")}</div>
+          <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension))}</div>
+          <div class="card">${renderChartHeadingHtml("By Camera", data.byCamera)}${renderBarChartHtml(sortMapDesc(data.byCamera), "No camera EXIF reported")}</div>
+          <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType))}</div>
         </section>`;
 
       viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
@@ -1459,15 +1581,102 @@
       });
     }
 
+    function renderDbStatsPanelHtml(dbStats) {
+      if (!dbStats) {
+        return `
+        <div class="panel">
+          <div class="section-heading">
+            <span>Firebase Database &amp; Storage</span>
+            <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Measure DB &amp; Storage</button>
+          </div>
+          <p class="muted" style="font-size:0.82rem;">
+            No database size snapshot yet. Click <strong>Measure DB &amp; Storage</strong> to run lightweight Firestore <code>count()</code> aggregations and measure Cloud Storage <code>thumbs/</code> usage (cached in <code>stats/database</code> for 1 read per visit).
+          </p>
+        </div>`;
+      }
+
+      const fs = dbStats.firestore || {};
+      const cols = fs.collections || {};
+      const fb = fs.filesBreakdown || {};
+      const th = (dbStats.storage && dbStats.storage.thumbs) || {};
+      const bf = dbStats.backfill || {};
+      const presentCount = typeof fb.present === "number" ? fb.present : null;
+      const readyCount = typeof fb.thumbsReady === "number" ? fb.thumbsReady : null;
+      const errCount = typeof fb.thumbsError === "number" ? fb.thumbsError : null;
+      const remainingEst =
+        presentCount !== null && readyCount !== null && errCount !== null
+          ? Math.max(0, presentCount - readyCount - errCount)
+          : null;
+
+      const colRows = Object.entries(cols)
+        .filter(([, v]) => typeof v === "number")
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td style="text-align:right;" class="mono">${v.toLocaleString()}</td></tr>`)
+        .join("");
+
+      const measuredLabel = `${formatTimestamp(dbStats.measuredAt)}${dbStats.elapsedMs ? ` (${(dbStats.elapsedMs / 1000).toFixed(1)}s)` : ""}`;
+      const avgThumbLabel = th.avgBytes ? formatBytes(th.avgBytes) : "—";
+      const cursorStatus = bf.cursorId ? `In progress (cursor ${String(bf.cursorId).slice(0, 12)}…)` : "Idle / complete";
+
+      return `
+        <div class="panel">
+          <div class="section-heading">
+            <span>Firebase Database &amp; Storage</span>
+            <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Refresh DB Stats</button>
+          </div>
+          <div class="muted" style="font-size:0.76rem;margin-bottom:0.7rem;">Measured ${esc(measuredLabel)} · cached in <code>stats/database</code></div>
+          <div class="kpi-grid" style="margin-bottom:0.85rem;">
+            <div class="card" style="padding:0.75rem;">
+              <div class="card-label">Firestore Docs</div>
+              <div class="card-value" style="font-size:1.25rem;">${Number(fs.totalDocs || 0).toLocaleString()}</div>
+              <div class="card-sub">~${esc(formatBytes(fs.estimatedBytes || 0))} est. payload</div>
+            </div>
+            <div class="card" style="padding:0.75rem;">
+              <div class="card-label">Thumbs Storage</div>
+              <div class="card-value" style="font-size:1.25rem;">${esc(formatBytes(th.totalBytes || 0))}</div>
+              <div class="card-sub">${Number(th.objectCount || 0).toLocaleString()} files · avg ${esc(avgThumbLabel)}</div>
+            </div>
+            <div class="card" style="padding:0.75rem;">
+              <div class="card-label">Thumbs Ready</div>
+              <div class="card-value" style="font-size:1.25rem;">${readyCount !== null ? readyCount.toLocaleString() : "—"}</div>
+              <div class="card-sub">${errCount !== null ? `${errCount.toLocaleString()} errors` : "—"}</div>
+            </div>
+            <div class="card" style="padding:0.75rem;">
+              <div class="card-label">Not Yet Thumbed</div>
+              <div class="card-value" style="font-size:1.25rem;">${remainingEst !== null ? remainingEst.toLocaleString() : "—"}</div>
+              <div class="card-sub">${esc(presentCount !== null ? `of ${presentCount.toLocaleString()} present` : "")}</div>
+            </div>
+          </div>
+          <div class="kv-grid" style="margin-bottom:0.7rem;">
+            <div class="kv-key">Storage Bucket</div><div class="kv-val mono">${esc((dbStats.storage && dbStats.storage.bucket) || "—")}</div>
+            <div class="kv-key">Backfill Cursor</div><div class="kv-val mono">${esc(cursorStatus)}</div>
+            <div class="kv-key">Files w/ GPS</div><div class="kv-val mono">${typeof fb.hasGps === "number" ? fb.hasGps.toLocaleString() : "—"}</div>
+            <div class="kv-key">Missing Files</div><div class="kv-val mono">${typeof fb.missing === "number" ? fb.missing.toLocaleString() : "—"}</div>
+            <div class="kv-key">stats/library Size</div><div class="kv-val mono">${esc(formatBytes(fs.libraryStatsBytes || 0))}</div>
+          </div>
+          <details>
+            <summary class="muted" style="font-size:0.78rem;cursor:pointer;">Firestore document counts by collection</summary>
+            <div class="table-wrap" style="margin-top:0.5rem;">
+              <table>
+                <thead><tr><th>Collection</th><th style="text-align:right;">Documents</th></tr></thead>
+                <tbody>${colRows}</tbody>
+              </table>
+            </div>
+          </details>
+        </div>`;
+    }
+
     async function renderSystemScansInto(container) {
       container.innerHTML = `<p class="muted">Loading scan history…</p>`;
-      const [roots, runs, reqs] = await Promise.all([
+      const [roots, runs, reqs, dbStats] = await Promise.all([
         state.roots.length ? state.roots : catalog.fetchScanRoots(),
         catalog.fetchScanRuns(20),
         catalog.fetchScanRequests(10).catch(() => []),
+        state.dbStats ? Promise.resolve(state.dbStats) : catalog.fetchDatabaseStats().catch(() => null),
       ]);
       state.roots = roots;
       state.runs = runs;
+      if (dbStats) state.dbStats = dbStats;
       const stalePending = reqs.filter((q) => q.status === "pending");
 
       const staleHtml = stalePending.length
@@ -1508,15 +1717,18 @@
           </div>
         </div>
 
+        ${renderDbStatsPanelHtml(state.dbStats)}
+
         <div class="panel">
           <div class="section-heading">Native Drive Scanner (Cloud Functions)</div>
           <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
-            <strong>Update Counts</strong> refreshes files, folders, and sizes in ~1–3 seconds. <strong>Scan Metadata</strong> extracts years taken, cameras, GPS, SHA-256 duplicates, and findings with live progress above.
+            <strong>Update Counts</strong> refreshes files, folders, and sizes in ~1–3 seconds. <strong>Scan Metadata</strong> extracts years taken, cameras, GPS, SHA-256 duplicates, and findings with live progress above. <strong>Generate All Remaining (Auto)</strong> chains 500-photo thumbnail batches automatically until complete or stopped.
           </p>
           <div class="chip-row" style="margin-bottom:0.65rem;">
             <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
             <button type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
             <button class="secondary" type="button" data-trigger-scan="thumbnails">Generate Thumbnails (500)</button>
+            <button type="button" data-trigger-scan="thumbnails-auto">Generate All Remaining (Auto)</button>
           </div>
           <details>
             <summary class="muted" style="font-size:0.78rem;cursor:pointer;">CLI commands for 100k+ bulk offline imports</summary>
@@ -1533,6 +1745,26 @@ GOOGLE_APPLICATION_CREDENTIALS=./service-account.json node functions/backfill_th
       container.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
         btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
       });
+      const measureBtn = document.getElementById("btnMeasureDbStats");
+      if (measureBtn) {
+        measureBtn.addEventListener("click", async () => {
+          measureBtn.disabled = true;
+          measureBtn.textContent = "Measuring…";
+          try {
+            const fresh = await catalog.refreshDatabaseStats();
+            state.dbStats = fresh;
+            showScanNotice(
+              `<span><strong>DB stats updated</strong> · ${Number(fresh.firestore?.totalDocs || 0).toLocaleString()} Firestore docs · ${esc(formatBytes(fresh.storage?.thumbs?.totalBytes || 0))} thumbnails (${Number(fresh.storage?.thumbs?.objectCount || 0).toLocaleString()} files)</span>`,
+              "ok"
+            );
+            await renderSystemScansInto(container);
+          } catch (err) {
+            showScanNotice(`<span>Could not measure DB stats: ${esc(err.message)}</span>`, "err");
+            measureBtn.disabled = false;
+            measureBtn.textContent = "Measure DB & Storage";
+          }
+        });
+      }
       const clearBtn = document.getElementById("btnClearStaleReqs");
       if (clearBtn) {
         clearBtn.addEventListener("click", async () => {
