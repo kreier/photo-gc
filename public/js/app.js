@@ -251,7 +251,12 @@
       }
       const p = run.progress || {};
       const pct = Math.max(2, Math.min(100, Number(p.percent) || 0));
-      const modeLabel = run.mode === "counts" ? "Updating folder counts" : "Scanning metadata & years";
+      const modeLabel =
+        run.mode === "counts"
+          ? "Updating folder counts"
+          : run.mode === "thumbnails"
+          ? "Generating WebP thumbnails"
+          : "Scanning metadata & years";
       if (scanProgressTitle) scanProgressTitle.textContent = modeLabel;
       if (scanProgressPct) scanProgressPct.textContent = `${pct}%`;
       if (scanProgressBar) scanProgressBar.style.width = `${pct}%`;
@@ -311,6 +316,47 @@
           await switchTab(state.activeTab);
         } catch (err) {
           showScanNotice(`<span>Count scan failed: ${esc(err.message)}</span>`, "err");
+        } finally {
+          state.scanInFlight = false;
+          renderProgressCard(null);
+          setScanButtonsDisabled(false);
+        }
+        return;
+      }
+
+      if (mode === "thumbnails") {
+        hideScanNotice();
+        renderProgressCard({
+          mode: "thumbnails",
+          progress: { percent: 3, message: "Starting batch WebP thumbnail generator…" },
+        });
+        try {
+          const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 6 });
+          const s = res.summary || {};
+          const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+          if (res.canResume || res.status === "paused") {
+            showScanNotice(
+              `<span><strong>Thumbnails batch saved</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>` +
+                `<button type="button" id="btnResumeThumbs" class="icon-btn">Next 500</button>`,
+              "warn"
+            );
+            const btn = document.getElementById("btnResumeThumbs");
+            if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails"));
+          } else {
+            showScanNotice(
+              `<span><strong>Thumbnails complete</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>`,
+              "ok"
+            );
+          }
+          await switchTab(state.activeTab);
+        } catch (err) {
+          showScanNotice(
+            `<span>Thumbnail batch stopped: ${esc(err.message)}</span>` +
+              `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Resume</button>`,
+            "err"
+          );
+          const btn = document.getElementById("btnResumeThumbs");
+          if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails"));
         } finally {
           state.scanInFlight = false;
           renderProgressCard(null);
@@ -1470,11 +1516,13 @@
           <div class="chip-row" style="margin-bottom:0.65rem;">
             <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
             <button type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
+            <button class="secondary" type="button" data-trigger-scan="thumbnails">Generate Thumbnails (500)</button>
           </div>
           <details>
             <summary class="muted" style="font-size:0.78rem;cursor:pointer;">CLI commands for 100k+ bulk offline imports</summary>
             <pre class="json-box" style="margin-top:0.45rem;">PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode counts --root-folder-id &lt;FOLDER_ID&gt; --write-firestore
-PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &lt;FOLDER_ID&gt; --write-firestore --no-initial-discovery-events</pre>
+PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &lt;FOLDER_ID&gt; --write-firestore --no-initial-discovery-events
+GOOGLE_APPLICATION_CREDENTIALS=./service-account.json node functions/backfill_thumbs.js --concurrency 8</pre>
           </details>
         </div>
 

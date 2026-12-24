@@ -5,6 +5,14 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-24
+
+### Added
+- **Resumable `backfillThumbnails` Cloud Function** (`functions/index.js`, 2nd gen, Node.js 24, `us-west1`, `1GiB`, `timeoutSeconds: 540`):
+  - Paginates `files/` by document ID (zero composite index required), persists cursor in `syncState/thumbs`, generates private `thumbs/{sha256}.webp` thumbnails via Drive `thumbnailLink` (=s800) + `sharp` (skipping already-ready thumbs), and streams live progress to `scanRuns/{runId}`.
+- **Generate Thumbnails (500)** button in **System → Scans & Queue** wired to the live progress bar with one-click **Next 500** resume.
+- Bumped frontend version and PWA shell cache to `v0.10.0` (`photo-gc-shell-v13`).
+
 ## [0.9.1] - 2026-12-24
 
 ### Fixed

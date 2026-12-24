@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.9.1";
+  const APP_VERSION = "0.10.0";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -116,6 +116,15 @@
       }
       const fn = this.functions.httpsCallable("runMetadataScan", { timeout: 540000 });
       const res = await fn({ rootId, maxFilesPerRun, maxSeconds, forceRescan, resetQueue });
+      return res && res.data ? res.data : {};
+    }
+
+    async backfillThumbnails({ limit = 500, concurrency = 6, maxSeconds = 240, retryErrors = false, resetCursor = false } = {}) {
+      if (!this.functions) {
+        throw new Error("Firebase Functions SDK is not loaded.");
+      }
+      const fn = this.functions.httpsCallable("backfillThumbnails", { timeout: 540000 });
+      const res = await fn({ limit, concurrency, maxSeconds, retryErrors, resetCursor });
       return res && res.data ? res.data : {};
     }
 

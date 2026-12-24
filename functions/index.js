@@ -286,7 +286,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "0.9.1-fn";
+const FUNCTION_SCANNER_VERSION = "0.10.0-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 
 function makeRunId(prefix) {
@@ -1141,6 +1141,296 @@ exports.runMetadataScan = onCall(
         errors: [{ error: msg.slice(0, 500) }],
       }).catch(() => {});
       throw new HttpsError("internal", `Metadata scan failed: ${msg.slice(0, 240)}`);
+    }
+  }
+);
+
+/**
+ * Resumable batch thumbnail backfill Cloud Function (2nd gen, us-west1).
+ * Paginates `files/` by document ID (zero composite index needed), persists the
+ * resume cursor in `syncState/thumbs`, reuses Drive `thumbnailLink` (=s800) + `sharp`
+ * WebP encoding, and streams live progress to `scanRuns/{runId}` for the web UI.
+ */
+exports.backfillThumbnails = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "1GiB",
+    timeoutSeconds: 540,
+    maxInstances: 1,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const startedMs = Date.now();
+    const reqData = request.data || {};
+    const limit = Math.min(Math.max(10, Number(reqData.limit) || 500), 2000);
+    const concurrency = Math.min(Math.max(1, Number(reqData.concurrency) || 6), 10);
+    const maxSeconds = Math.min(Math.max(30, Number(reqData.maxSeconds) || 240), 480);
+    const retryErrors = Boolean(reqData.retryErrors);
+    const resetCursor = Boolean(reqData.resetCursor);
+
+    const runId = makeRunId("thm");
+    const startedAt = new Date().toISOString();
+    const runRef = db.collection("scanRuns").doc(runId);
+    const syncRef = db.collection("syncState").doc("thumbs");
+
+    const updateRun = async (fields) => {
+      await runRef.set(
+        Object.assign(
+          {
+            runId,
+            rootId: "primary",
+            mode: "thumbnails",
+            scannerVersion: FUNCTION_SCANNER_VERSION,
+            startedAt,
+            updatedAt: new Date().toISOString(),
+          },
+          fields
+        ),
+        { merge: true }
+      );
+    };
+
+    try {
+      await updateRun({
+        status: "running",
+        progress: {
+          phase: "scanning",
+          processed: 0,
+          created: 0,
+          cached: 0,
+          errors: 0,
+          percent: 2,
+          message: "Finding images missing WebP thumbnails…",
+          updatedAt: new Date().toISOString(),
+        },
+      });
+
+      const [drive, syncSnap] = await Promise.all([getDriveClient(), syncRef.get()]);
+      const bucket = storage.bucket();
+      const syncData = syncSnap.exists ? syncSnap.data() || {} : {};
+      let cursorId = !resetCursor && syncData.cursorId ? String(syncData.cursorId) : null;
+
+      let scannedDocs = 0;
+      let processed = 0;
+      let created = 0;
+      let cached = 0;
+      let errors = 0;
+      let reachedEnd = false;
+      let paused = false;
+      let lastProgressAt = 0;
+
+      const processOne = async (docSnap) => {
+        const doc = docSnap.data() || {};
+        const driveFileId = doc.driveFileId || docSnap.id;
+        const mimeType = String(doc.mimeType || "");
+        const thumbPath = resolveThumbPath(driveFileId, doc.sha256);
+        const thumbFile = bucket.file(thumbPath);
+
+        try {
+          const [exists] = await thumbFile.exists();
+          if (exists) {
+            await docSnap.ref.set(
+              {
+                thumbPath,
+                thumbStatus: "ready",
+                thumbUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+            cached += 1;
+            return;
+          }
+
+          const { buffer: inputBuffer, source: thumbSource } = await downloadSourceImage(
+            drive,
+            driveFileId,
+            mimeType
+          );
+          const { data: webpBuffer, info } = await sharp(inputBuffer)
+            .rotate()
+            .resize({
+              width: THUMB_MAX_EDGE,
+              height: THUMB_MAX_EDGE,
+              fit: "inside",
+              withoutEnlargement: true,
+            })
+            .webp({ quality: THUMB_WEBP_QUALITY })
+            .toBuffer({ resolveWithObject: true });
+
+          await thumbFile.save(webpBuffer, {
+            contentType: "image/webp",
+            resumable: false,
+            metadata: { cacheControl: "private, max-age=31536000, immutable" },
+          });
+
+          await docSnap.ref.set(
+            {
+              thumbPath,
+              thumbStatus: "ready",
+              thumbSource,
+              thumbWidth: info.width,
+              thumbHeight: info.height,
+              thumbUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          created += 1;
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          await docSnap.ref
+            .set(
+              {
+                thumbStatus: "error",
+                thumbError: msg.slice(0, 300),
+                thumbUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+            .catch(() => {});
+          errors += 1;
+        }
+      };
+
+      const PAGE_SIZE = 500;
+      while (processed < limit) {
+        const elapsedSec = (Date.now() - startedMs) / 1000;
+        if (elapsedSec >= maxSeconds) {
+          paused = true;
+          break;
+        }
+
+        let query = db
+          .collection("files")
+          .orderBy(admin.firestore.FieldPath.documentId())
+          .limit(PAGE_SIZE);
+        if (cursorId) query = query.startAfter(cursorId);
+
+        const pageSnap = await query.get();
+        if (pageSnap.empty) {
+          reachedEnd = true;
+          cursorId = null;
+          break;
+        }
+
+        const pending = [];
+        for (const docSnap of pageSnap.docs) {
+          cursorId = docSnap.id;
+          scannedDocs += 1;
+          const d = docSnap.data() || {};
+          if (d.state !== "present") continue;
+          if (!String(d.mimeType || "").startsWith("image/")) continue;
+          if (d.thumbStatus === "ready" && d.thumbPath) continue;
+          if (d.thumbStatus === "error" && !retryErrors) continue;
+          pending.push(docSnap);
+          if (processed + pending.length >= limit) break;
+        }
+
+        if (pending.length > 0) {
+          let idx = 0;
+          const workers = Array.from({ length: Math.min(concurrency, pending.length) }, async () => {
+            while (idx < pending.length) {
+              if ((Date.now() - startedMs) / 1000 >= maxSeconds) {
+                paused = true;
+                return;
+              }
+              const currentIdx = idx++;
+              await processOne(pending[currentIdx]);
+              processed += 1;
+
+              const nowMs = Date.now();
+              if (nowMs - lastProgressAt >= 1200 || processed === limit) {
+                lastProgressAt = nowMs;
+                const pct = Math.min(98, Math.max(4, Math.round((processed / limit) * 98)));
+                await updateRun({
+                  status: "running",
+                  progress: {
+                    phase: "generating",
+                    processed,
+                    limit,
+                    created,
+                    cached,
+                    errors,
+                    percent: pct,
+                    message: `Thumbnails ${processed}/${limit} · ${created} created, ${cached} cached, ${errors} errors`,
+                    updatedAt: new Date().toISOString(),
+                  },
+                });
+              }
+            }
+          });
+          await Promise.all(workers);
+        }
+
+        // Save cursor after each page so progress survives interruptions.
+        await syncRef.set(
+          {
+            cursorId: reachedEnd ? null : cursorId,
+            lastRunId: runId,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+
+        if (paused || processed >= limit) break;
+        if (pageSnap.docs.length < PAGE_SIZE) {
+          reachedEnd = true;
+          cursorId = null;
+          await syncRef.set({ cursorId: null, updatedAt: new Date().toISOString() }, { merge: true });
+          break;
+        }
+      }
+
+      const finalNow = new Date().toISOString();
+      const canResume = !reachedEnd;
+      const finalStatus = canResume && (paused || processed >= limit) ? "paused" : "completed";
+      const summary = {
+        scannedDocs,
+        processed,
+        created,
+        cached,
+        errors,
+        reachedEnd,
+        canResume,
+        limit,
+      };
+
+      await updateRun({
+        status: finalStatus,
+        completedAt: finalStatus === "completed" ? finalNow : null,
+        progress: {
+          phase: finalStatus,
+          processed,
+          created,
+          cached,
+          errors,
+          percent: finalStatus === "completed" ? 100 : Math.min(98, Math.round((processed / limit) * 98)),
+          message:
+            finalStatus === "paused"
+              ? `Batch done · ${created} created, ${cached} cached, ${errors} errors — click Resume for next batch`
+              : `Done · ${created} created, ${cached} cached, ${errors} errors`,
+          updatedAt: finalNow,
+        },
+        summary,
+      });
+
+      return {
+        runId,
+        status: finalStatus,
+        canResume,
+        summary,
+        elapsedMs: Date.now() - startedMs,
+      };
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      logger.error("backfillThumbnails failed", { runId, error: msg });
+      await updateRun({
+        status: "failed",
+        completedAt: new Date().toISOString(),
+        progress: { phase: "failed", percent: 0, message: msg.slice(0, 300), updatedAt: new Date().toISOString() },
+        errors: [{ error: msg.slice(0, 500) }],
+      }).catch(() => {});
+      throw new HttpsError("internal", `Thumbnail batch failed: ${msg.slice(0, 240)}`);
     }
   }
 );
