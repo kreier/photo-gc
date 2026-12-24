@@ -5,6 +5,15 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.16] - 2026-12-24
+
+### Fixed
+- **Camera name cleanup in Stats & public charts** (`public/js/app.js`):
+  - Collapsed duplicated leading brand names (e.g., `PENTAX PENTAX Optio S` → `PENTAX Optio S`, `KODAK KODAK …` → `KODAK …`).
+  - Shortened `OLYMPUS OPTICAL CO.,LT` (and truncated `CO.,L`/`CO.,LT`/`CO.,LTD.`) → `OLYMPUS` and `EASTMAN KODAK COMPANY` → `KODAK`.
+  - Stripped Unicode replacement / non-printable control characters and trailing EXIF garbage (e.g., `XIAOYIU %s:%d:d Y ...` → `XIAOYI`).
+- Bumped frontend version and PWA shell cache to `v1.0.16` (`photo-gc-shell-v16`).
+
 ## [1.0.15] - 2026-12-24
 
 ### Changed

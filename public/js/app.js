@@ -22,12 +22,27 @@
   }
 
   function shortenCameraName(name) {
-    let s = String(name || "").replace(/\s+/g, " ").trim();
-    s = s.replace(/^CASIO\s+COMPUTER(?:\s+CO\.?,?\s*LTD\.?)?\s*/i, "CASIO ");
+    let s = String(name || "");
+    // Strip Unicode replacement / non-printable control characters and trailing EXIF garbage.
+    const badIdx = s.search(/[\uFFFD\x00-\x1F\x7F]/);
+    if (badIdx >= 0) {
+      s = s.slice(0, badIdx);
+    }
+    s = s.replace(/\s+/g, " ").trim();
+    if (!s) return "unknown";
+
+    // Shorten verbose manufacturer prefixes (including truncated EXIF strings).
+    s = s.replace(/^CASIO\s+COMPUTER(?:\s+CO\.?,?\s*L(?:T(?:D\.?)?)?)?\s*/i, "CASIO ");
     s = s.replace(/^PENTAX\s+Corporation\s*/i, "PENTAX ");
-    s = s.replace(/^OLYMPUS\s+(?:IMAGING\s+CORP\.?|CORPORATION)\s*/i, "OLYMPUS ");
+    s = s.replace(/^OLYMPUS\s+(?:IMAGING\s+CORP\.?|OPTICAL\s+CO\.?,?\s*L(?:T(?:D\.?)?)?|CORPORATION)\s*/i, "OLYMPUS ");
+    s = s.replace(/^EASTMAN\s+KODAK\s+COMPANY\s*/i, "KODAK ");
     s = s.replace(/^NIKON\s+CORPORATION\s*/i, "NIKON ");
-    return s.replace(/\s+/g, " ").trim();
+    s = s.replace(/\s+/g, " ").trim();
+
+    // Collapse duplicated leading brand token (e.g., "PENTAX PENTAX Optio S" -> "PENTAX Optio S").
+    s = s.replace(/^([A-Za-z0-9-]+)\s+\1\b\s*/i, "$1 ");
+
+    return s.replace(/\s+/g, " ").trim() || "unknown";
   }
 
   function normalizeCameraMap(obj) {
