@@ -597,6 +597,94 @@ function aggregateStatsFromFolders({
   return doc;
 }
 
+function computeCountsFromBulkListing({
+  rootFolderId,
+  allFolders,
+  allFiles,
+  excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
+  existingStats = {},
+  now,
+  scannerVersion = "0.9.1-fn",
+}) {
+  // Index children folders by parentId so we can strictly BFS from rootFolderId.
+  const childFoldersByParent = new Map();
+  for (const f of allFolders || []) {
+    if (!f || f.trashed) continue;
+    const parents = Array.isArray(f.parents) ? f.parents : f.parentId ? [f.parentId] : [];
+    const pid = parents[0];
+    if (!pid) continue;
+    if (!childFoldersByParent.has(pid)) childFoldersByParent.set(pid, []);
+    childFoldersByParent.get(pid).push(f);
+  }
+
+  const observedItems = [];
+  const relPathByFolder = new Map([[rootFolderId, ""]]);
+  const descendantIds = new Set([rootFolderId]);
+  const queue = [rootFolderId];
+  let excluded = 0;
+
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    const prefix = relPathByFolder.get(pid) || "";
+    const subs = (childFoldersByParent.get(pid) || []).slice().sort((a, b) => {
+      const na = String(a.name || "").toLowerCase();
+      const nb = String(b.name || "").toLowerCase();
+      if (na !== nb) return na < nb ? -1 : 1;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    for (const sub of subs) {
+      if (descendantIds.has(sub.id)) continue;
+      const name = String(sub.name || "");
+      const relPath = prefix ? `${prefix}/${name}` : name;
+      if (isExcluded(relPath, name, excludePatterns)) {
+        excluded += 1;
+        continue;
+      }
+      descendantIds.add(sub.id);
+      relPathByFolder.set(sub.id, relPath);
+      observedItems.push({
+        id: sub.id,
+        name,
+        parentId: pid,
+        relPath,
+        mimeType: GOOGLE_FOLDER_MIME,
+        trashed: false,
+      });
+      queue.push(sub.id);
+    }
+  }
+
+  for (const file of allFiles || []) {
+    if (!file || file.trashed) continue;
+    const parents = Array.isArray(file.parents) ? file.parents : file.parentId ? [file.parentId] : [];
+    const pid = parents[0];
+    if (!pid || !descendantIds.has(pid)) continue;
+    const name = String(file.name || "");
+    const prefix = relPathByFolder.get(pid) || "";
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    observedItems.push({
+      id: file.id,
+      name,
+      parentId: pid,
+      relPath,
+      mimeType: file.mimeType || "application/octet-stream",
+      size: file.size,
+      trashed: false,
+    });
+  }
+
+  const res = computeCountsResult({
+    rootFolderId,
+    observedItems,
+    excludePatterns,
+    existingStats,
+    now,
+    scannerVersion,
+  });
+  res.summary.excluded += excluded;
+  return res;
+}
+
 function recomputeRecursiveFolderCounts(folderMap) {
   for (const node of Object.values(folderMap)) {
     node.totalFileCount = 0;
@@ -640,6 +728,7 @@ module.exports = {
   assertPublicStatsSafe,
   computeFolderMap,
   computeCountsResult,
+  computeCountsFromBulkListing,
   computeDuplicateGroups,
   computeFullPublicStats,
   computeFolderFingerprint,

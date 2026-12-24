@@ -8,6 +8,7 @@ const {
   extractTechnicalMetadata,
   assertPublicStatsSafe,
   computeCountsResult,
+  computeCountsFromBulkListing,
   computeDuplicateGroups,
   computeFullPublicStats,
   computeFolderFingerprint,
@@ -184,4 +185,36 @@ test("buildFolderDirectSummary and aggregateStatsFromFolders roll up incremental
   assert.equal(stats.byYear["2023"], 1);
   assert.equal(stats.byExtension.heic, 1);
   assert.equal(stats.byCamera["Sony A7IV"], 1);
+});
+
+test("computeCountsFromBulkListing scopes strictly to rootFolderId and excludes patterns", () => {
+  const allFolders = [
+    { id: "raw", name: "raw", parents: ["root"] },
+    { id: "s24", name: "S24", parents: ["raw"] },
+    { id: "q", name: "_quarantine", parents: ["root"] },
+    { id: "other_root", name: "Unrelated", parents: ["somewhere_else"] },
+  ];
+  const allFiles = [
+    { id: "f1", name: "a.jpg", parents: ["s24"], size: "1000" },
+    { id: "f2", name: "b.jpg", parents: ["raw"], size: "2000" },
+    { id: "f3", name: "q.jpg", parents: ["q"], size: "9999" },
+    { id: "f4", name: "ext.jpg", parents: ["other_root"], size: "8888" },
+  ];
+
+  const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
+    rootFolderId: "root",
+    allFolders,
+    allFiles,
+    existingStats: { byYear: { "2025": 42 } },
+    now: "2026-12-24T03:00:00.000Z",
+  });
+
+  assert.equal(summary.totalFiles, 2);
+  assert.equal(summary.totalFolders, 3); // root + raw + s24 (excludes _quarantine & other_root)
+  assert.equal(summary.totalBytes, 3000);
+  assert.equal(folderMap.s24.directFileCount, 1);
+  assert.equal(folderMap.raw.totalFileCount, 2);
+  assert.equal(folderMap.root.totalBytes, 3000);
+  assert.equal(statsLibrary.byYear["2025"], 42);
+  assertPublicStatsSafe(statsLibrary);
 });

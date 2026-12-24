@@ -14,7 +14,7 @@ const {
   classifyDriveItem,
   extractTechnicalMetadata,
   computeFolderMap,
-  computeCountsResult,
+  computeCountsFromBulkListing,
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
@@ -286,7 +286,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "0.9.0-fn";
+const FUNCTION_SCANNER_VERSION = "0.9.1-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 
 function makeRunId(prefix) {
@@ -457,17 +457,36 @@ async function supersedeStaleRequests(modes, runId, now) {
   }
 }
 
+async function listAllByQuery(drive, query, fields) {
+  const results = [];
+  let pageToken = null;
+  do {
+    const resp = await drive.files.list({
+      q: query,
+      pageSize: 1000,
+      fields: `nextPageToken,files(${fields})`,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      pageToken: pageToken || undefined,
+    });
+    const batch = (resp && resp.data && resp.data.files) || [];
+    results.push(...batch);
+    pageToken = (resp && resp.data && resp.data.nextPageToken) || null;
+  } while (pageToken);
+  return results;
+}
+
 /**
- * Fast native folder & file count scan (typically 1-3 seconds).
- * Fetches minimal Drive metadata (no checksums, no EXIF, zero per-file writes),
- * updates `folders/`, `stats/library`, and writes a `scanRuns/{runId}` record.
+ * Fast native folder & file count scan using bulk paged Drive queries:
+ * ~ceil(folders/1000) + ceil(files/1000) API calls (~72 calls for 1,458 folders / 67k files)
+ * instead of 1,458+ sequential per-folder calls, while still strictly scoped to `rootFolderId`.
  */
 exports.refreshFolderCounts = onCall(
   {
     region: "us-west1",
     serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
     memory: "512MiB",
-    timeoutSeconds: 120,
+    timeoutSeconds: 300,
     maxInstances: 2,
   },
   async (request) => {
@@ -481,29 +500,36 @@ exports.refreshFolderCounts = onCall(
     const statsSnap = await db.collection("stats").doc("library").get();
     const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
 
-    const { items, errors } = await walkDriveTree(drive, root.driveFolderId, COUNTS_FILE_FIELDS);
-    if (errors.length && !items.length) {
-      throw new HttpsError(
-        "failed-precondition",
-        `Drive listing failed: ${errors[0].error || "unknown error"}`
-      );
-    }
+    // Bulk-list folders (~2 calls) and non-folders (~70 calls) in parallel.
+    const [allFolders, allFiles] = await Promise.all([
+      listAllByQuery(
+        drive,
+        `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+        "id,name,parents,trashed"
+      ),
+      listAllByQuery(
+        drive,
+        `mimeType != '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+        "id,name,parents,size,trashed"
+      ),
+    ]);
 
     const excludePatterns = Array.isArray(root.config.excludePatterns) && root.config.excludePatterns.length
       ? root.config.excludePatterns
       : DEFAULT_EXCLUDE_PATTERNS;
 
-    const { folderMap, statsLibrary, summary } = computeCountsResult({
+    const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
       rootFolderId: root.driveFolderId,
-      observedItems: items,
+      allFolders,
+      allFiles,
       excludePatterns,
       existingStats,
       now,
       scannerVersion: FUNCTION_SCANNER_VERSION,
     });
 
-    const scanStatus = errors.length === 0 ? "completed" : "partial";
-    const fullSummary = Object.assign({}, summary, { errors: errors.length });
+    const scanStatus = "completed";
+    const fullSummary = Object.assign({}, summary, { errors: 0 });
 
     const ops = [];
     for (const [folderId, folderDoc] of Object.entries(folderMap)) {
@@ -528,7 +554,7 @@ exports.refreshFolderCounts = onCall(
           message: `${summary.totalFiles.toLocaleString()} files across ${summary.totalFolders.toLocaleString()} folders`,
         },
         summary: fullSummary,
-        errors,
+        errors: [],
       },
     });
 

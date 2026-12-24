@@ -5,6 +5,16 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-24
+
+### Fixed
+- **Fixed `deadline-exceeded` in `refreshFolderCounts`** (`functions/scanner.js`, `functions/index.js`):
+  - Replaced `1,458+` sequential per-folder Drive `files.list` calls with 2 parallel bulk paged queries (`mimeType = folder` + `mimeType != folder`, `pageSize=1000` — ~72 API calls total for 67k files, ~20× faster) while strictly scoping results to `rootFolderId`'s BFS tree and respecting `excludePatterns`.
+  - Increased `refreshFolderCounts` timeout from `120s` to `300s` (both Cloud Function and browser callable).
+- Raised `CatalogClient.fetchFolders()` default limit from `200` to `2,000` so the **Folders** tab displays all `1,458` folders.
+- Added unit test for `computeCountsFromBulkListing` in `functions/scanner.test.js`.
+- Bumped frontend version and PWA shell cache to `v0.9.1` (`photo-gc-shell-v12`).
+
 ## [0.9.0] - 2026-12-23
 
 ### Changed

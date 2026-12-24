@@ -7,7 +7,7 @@
 (function (global) {
   "use strict";
 
-  const APP_VERSION = "0.9.0";
+  const APP_VERSION = "0.9.1";
   const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
 
   function formatBytes(bytes) {
@@ -105,7 +105,7 @@
       if (!this.functions) {
         throw new Error("Firebase Functions SDK is not loaded.");
       }
-      const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 120000 });
+      const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 300000 });
       const res = await fn({ rootId });
       return res && res.data ? res.data : {};
     }
@@ -160,7 +160,7 @@
       return snap.size;
     }
 
-    async fetchFolders(limitCount = 200) {
+    async fetchFolders(limitCount = 2000) {
       const snap = await this.db.collection("folders").limit(limitCount).get();
       this._recordReads(snap.size);
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
