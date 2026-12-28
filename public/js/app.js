@@ -1,13 +1,14 @@
 /**
- * photo-gc v1.1.3 Main Zero-Build ES Module Application
+ * photo-gc v1.1.4 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.3";
+import { CatalogClient } from "./catalog.js?v=1.1.4";
 import {
   APP_VERSION,
+  SHELL_CACHE_NAME,
   DEFAULT_EXPORT_TAGS,
   DELETE_REASONS,
   buildFolderTree,
@@ -21,8 +22,8 @@ import {
   parseTagList,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.3";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.3";
+} from "./curation.js?v=1.1.4";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.4";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -225,7 +226,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const appVersionEl = document.getElementById("appVersion");
   const footerVersionEl = document.getElementById("footerVersion");
   if (appVersionEl) appVersionEl.textContent = `v${APP_VERSION}`;
-  if (footerVersionEl) footerVersionEl.textContent = `photo-gc v${APP_VERSION}`;
+  if (footerVersionEl) footerVersionEl.textContent = `photo-gc v${APP_VERSION} (${SHELL_CACHE_NAME})`;
 
   const authBtn = document.getElementById("authBtn");
   const userEmailEl = document.getElementById("userEmail");

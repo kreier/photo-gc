@@ -14,6 +14,7 @@ const {
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,
@@ -396,4 +397,38 @@ test("v1.1.3: buildFolderTree groups LIBRARY/RAW, sums subfolders recursively, a
     twoLayers.map((r) => `${r.depth}:${r.node.name}`),
     ["0:LIBRARY", "0:RAW", "1:ds216", "2:2019", "1:S24"]
   );
+});
+
+test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/ into RAW", async () => {
+  const curation = await import("../public/js/curation.js");
+
+  // Backend helper
+  assert.equal(resolveEffectiveRootRole("library", "staging"), "canonical");
+  assert.equal(resolveEffectiveRootRole("library/2024/01", "staging"), "canonical");
+  assert.equal(resolveEffectiveRootRole("raw", "staging"), "staging");
+  assert.equal(resolveEffectiveRootRole("raw/ds216", "staging"), "staging");
+  assert.equal(resolveEffectiveRootRole("_quarantine/2026-12-28", "staging"), "quarantine");
+  assert.equal(resolveEffectiveRootRole("2024/01", "canonical"), "canonical");
+
+  // Frontend tree with stale Firestore docs (everything currently marked staging under primary)
+  const folders = [
+    { folderId: "pgc_root", name: "root", parentId: "", relPath: "", scanRootId: "primary", rootRole: "staging", directFileCount: 0, directBytes: 0 },
+    { folderId: "lib_dir", name: "library", parentId: "pgc_root", relPath: "library", scanRootId: "primary", rootRole: "staging", directFileCount: 0, directBytes: 0 },
+    { folderId: "lib_2025", name: "2025", parentId: "lib_dir", relPath: "library/2025", scanRootId: "primary", rootRole: "staging", directFileCount: 12, directBytes: 1200 },
+    { folderId: "raw_dir", name: "raw", parentId: "pgc_root", relPath: "raw", scanRootId: "primary", rootRole: "staging", directFileCount: 0, directBytes: 0 },
+    { folderId: "raw_ds216", name: "ds216", parentId: "raw_dir", relPath: "raw/ds216", scanRootId: "primary", rootRole: "staging", directFileCount: 50, directBytes: 5000 },
+  ];
+
+  const tree = curation.buildFolderTree(folders, [{ rootId: "primary", role: "staging", label: "photo-gc" }]);
+  assert.equal(tree.length, 2);
+  assert.equal(tree[0].name, "LIBRARY");
+  assert.equal(tree[0].sumFileCount, 12);
+  assert.equal(tree[0].sumBytes, 1200);
+  assert.equal(tree[0].children.map((c) => c.name).join(","), "2025");
+
+  assert.equal(tree[1].name, "RAW");
+  assert.equal(tree[1].sumFileCount, 50);
+  assert.equal(tree[1].sumBytes, 5000);
+  assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v22");
 });

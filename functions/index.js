@@ -34,6 +34,7 @@ const {
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,
@@ -923,11 +924,12 @@ exports.runMetadataScan = onCall(
               excluded += 1;
               continue;
             }
+            const subRole = resolveEffectiveRootRole(relPath, root.role);
             if (!folderMap[item.id]) {
               folderMap[item.id] = {
                 folderId: item.id,
                 scanRootId: root.rootId,
-                rootRole: root.role,
+                rootRole: subRole,
                 name,
                 parentId: current.id,
                 relPath,
@@ -938,7 +940,7 @@ exports.runMetadataScan = onCall(
               };
             } else {
               folderMap[item.id].scanRootId = root.rootId;
-              folderMap[item.id].rootRole = root.role;
+              folderMap[item.id].rootRole = subRole;
               folderMap[item.id].name = name;
               folderMap[item.id].parentId = current.id;
               folderMap[item.id].relPath = relPath;
@@ -1040,6 +1042,7 @@ exports.runMetadataScan = onCall(
           const meta = extractTechnicalMetadata(item, cls.ext);
           const sizeBytes = Number(item.size) || 0;
           const prev = existingFiles[item.id];
+          const itemRole = resolveEffectiveRootRole(item.relPath, root.role);
           const tombMatch = resolveTombstoneMatch(item.sha256Checksum, tombstonesMap);
           if (tombMatch) previouslyDeletedMatches += 1;
 
@@ -1049,7 +1052,7 @@ exports.runMetadataScan = onCall(
                 driveFileId: item.id,
                 photoId: item.id, // Lazy 1:1 logical Photo ID; never derived from SHA-256
                 scanRootId: root.rootId,
-                rootRole: root.role,
+                rootRole: itemRole,
                 parentId: current.id,
                 relPath: item.relPath,
                 name: item.name,
@@ -1088,7 +1091,7 @@ exports.runMetadataScan = onCall(
             const needsUpdate =
               prev.state !== "present" ||
               prev.scanRootId !== root.rootId ||
-              prev.rootRole !== root.role ||
+              prev.rootRole !== itemRole ||
               Boolean(prev.previouslyDeleted) !== Boolean(tombMatch) ||
               prev.relPath !== item.relPath ||
               prev.name !== item.name ||
@@ -1104,7 +1107,7 @@ exports.runMetadataScan = onCall(
               prev,
               {
                 scanRootId: root.rootId,
-                rootRole: root.role,
+                rootRole: itemRole,
                 parentId: current.id,
                 relPath: item.relPath,
                 name: item.name,
@@ -1147,10 +1150,11 @@ exports.runMetadataScan = onCall(
         }
 
         const directSummary = buildFolderDirectSummary(folderFileRecords, folderFindingsCount);
+        const currentFolderRole = resolveEffectiveRootRole(current.relPath, root.role);
         const folderDoc = Object.assign({}, existingFolder, {
           folderId: current.id,
           scanRootId: root.rootId,
-          rootRole: root.role,
+          rootRole: currentFolderRole,
           name: current.name || existingFolder.name || "",
           parentId: current.parentId || existingFolder.parentId || "",
           relPath: current.relPath || existingFolder.relPath || "",

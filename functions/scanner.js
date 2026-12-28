@@ -233,6 +233,18 @@ function sortKeys(obj) {
   );
 }
 
+function resolveEffectiveRootRole(relPath, defaultRole = "staging") {
+  const cleaned = String(relPath || "").replace(/^\/+|\/+$/g, "");
+  const lower = cleaned.toLowerCase();
+  // When scanning the shared parent `photo-gc/` Drive folder directly:
+  // `library/` is always canonical (Curated), `raw/` is always staging (RAW),
+  // and `_quarantine/` is always quarantine.
+  if (lower === "library" || lower.startsWith("library/")) return "canonical";
+  if (lower === "raw" || lower.startsWith("raw/")) return "staging";
+  if (lower === "_quarantine" || lower.startsWith("_quarantine/")) return "quarantine";
+  return VALID_ROOT_ROLES.has(defaultRole) ? defaultRole : "staging";
+}
+
 function computeFolderMap({
   rootFolderId,
   scanRootId = "",
@@ -258,13 +270,14 @@ function computeFolderMap({
   };
 
   for (const item of observedFolders) {
+    const relPath = item.relPath || item.name || "";
     folderMap[item.id] = {
       folderId: item.id,
       scanRootId,
-      rootRole: role,
+      rootRole: resolveEffectiveRootRole(relPath, role),
       name: item.name || "",
       parentId: item.parentId || "",
-      relPath: item.relPath || item.name || "",
+      relPath,
       directFileCount: 0,
       directBytes: 0,
       totalFileCount: 0,
@@ -978,6 +991,7 @@ module.exports = {
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,

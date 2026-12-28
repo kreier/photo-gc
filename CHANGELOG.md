@@ -5,6 +5,15 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] - 2026-12-28
+
+### Fixed
+- **Zone assignment for `photo-gc/library/` vs. `photo-gc/raw/`** (`functions/scanner.js`, `functions/index.js`, `public/js/curation.js`):
+  - Added `resolveEffectiveRootRole(relPath, defaultRole)` so when the shared parent `photo-gc/` Drive folder is scanned directly, `library` / `library/**` is **always** classified as `canonical` (`LIBRARY`) and `raw` / `raw/**` as `staging` (`RAW`) — never nesting `library` inside `RAW`.
+  - Updated `buildFolderTree()` to hoist top-level `library/` and `raw/` wrapper folders straight into `LIBRARY (Curated)` and `RAW (Staging)` so expanding either row immediately shows its direct contents with zero extra click (even before rescanning older Firestore docs).
+- **Footer cache label**: displayed `SHELL_CACHE_NAME` next to the app version (`photo-gc v1.1.4 (photo-gc-shell-v22)`).
+- Added unit test for the shared `photo-gc/` parent root layout in `functions/scanner.test.js`.
+
 ## [1.1.3] - 2026-12-28
 
 ### Added

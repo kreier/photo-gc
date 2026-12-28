@@ -6,9 +6,24 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.1.3";
+export const APP_VERSION = "1.1.4";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v22";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
+
+/**
+ * Determine effective zone role from folder/file `relPath`.
+ * When `photo-gc/` is scanned as a single parent root, `library/` is always
+ * `canonical` (Curated) and `raw/` is always `staging` (RAW).
+ */
+export function resolveEffectiveRootRole(relPath, defaultRole = "staging") {
+  const cleaned = String(relPath || "").replace(/^\/+|\/+$/g, "");
+  const lower = cleaned.toLowerCase();
+  if (lower === "library" || lower.startsWith("library/")) return "canonical";
+  if (lower === "raw" || lower.startsWith("raw/")) return "staging";
+  if (lower === "_quarantine" || lower.startsWith("_quarantine/")) return "quarantine";
+  return VALID_ROOT_ROLES.includes(defaultRole) ? defaultRole : "staging";
+}
 
 export const VALID_PICK_STATUSES = ["pick", "neutral", "reject"];
 
@@ -535,8 +550,8 @@ export function buildFolderTree(folders = [], roots = []) {
     const id = String(raw.folderId || raw.id || "");
     if (!id) continue;
     const rootInfo = raw.scanRootId ? rootById.get(String(raw.scanRootId)) : null;
-    const roleRaw = String(raw.rootRole || (rootInfo && rootInfo.role) || "staging").toLowerCase();
-    const role = VALID_ROOT_ROLES.includes(roleRaw) ? roleRaw : "staging";
+    const fallbackRole = String(raw.rootRole || (rootInfo && rootInfo.role) || "staging").toLowerCase();
+    const role = resolveEffectiveRootRole(raw.relPath || "", fallbackRole);
     buckets[role].push({ raw, id, role });
   }
 
@@ -648,18 +663,37 @@ export function buildFolderTree(folders = [], roots = []) {
       }
     }
 
-    // Hoist synthetic Drive `root` folders directly into the zone row so users don't have an extra click.
-    for (const top of topNodes) {
-      if (top.isDriveRoot) {
-        zoneNode.folderId = zoneNode.folderId || top.folderId;
-        zoneNode.directFileCount += top.directFileCount;
-        zoneNode.directBytes = (zoneNode.directBytes || 0) + (top.directBytes || 0);
-        for (const child of top.children) {
+    // Hoist synthetic Drive `root` folders first, then unwrap top-level zone wrapper
+    // folders (`library`, `raw`, `_quarantine`) so expanding LIBRARY or RAW opens its
+    // contents immediately without a redundant click.
+    const zoneWrapperName =
+      role === "canonical" ? "library" : role === "staging" ? "raw" : "_quarantine";
+    const hoistIntoZone = (node) => {
+      const isWrapper =
+        node.isDriveRoot ||
+        String(node.relPath || "").replace(/^\/+|\/+$/g, "").toLowerCase() === zoneWrapperName;
+      if (!isWrapper) {
+        zoneNode.children.push(node);
+        return;
+      }
+      if (!zoneNode.folderId || !node.isDriveRoot) {
+        zoneNode.folderId = node.folderId;
+      }
+      zoneNode.directFileCount += node.directFileCount;
+      zoneNode.directBytes = (zoneNode.directBytes || 0) + (node.directBytes || 0);
+      for (const child of node.children) {
+        if (
+          node.isDriveRoot &&
+          String(child.relPath || "").replace(/^\/+|\/+$/g, "").toLowerCase() === zoneWrapperName
+        ) {
+          hoistIntoZone(child);
+        } else {
           zoneNode.children.push(child);
         }
-      } else {
-        zoneNode.children.push(top);
       }
+    };
+    for (const top of topNodes) {
+      hoistIntoZone(top);
     }
 
     computeSums(zoneNode, new Set());

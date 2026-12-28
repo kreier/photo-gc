@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.3";
+} from "./curation.js?v=1.1.4";
 
 const SAFE_OP_TYPES = new Set([
   "move",
