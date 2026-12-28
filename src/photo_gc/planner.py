@@ -44,6 +44,7 @@ class CatalogState:
     findings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: dict[str, dict[str, Any]] = field(default_factory=dict)
     duplicate_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
+    tombstones: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_state: dict[str, Any] = field(default_factory=dict)
     public_stats: dict[str, Any] = field(default_factory=dict)
 
@@ -131,14 +132,23 @@ def _compute_folder_summaries(
     files: dict[str, dict[str, Any]],
     existing_folders: dict[str, dict[str, Any]],
     now: str,
+    scan_root_id: str = "",
+    root_role: str = "staging",
 ) -> dict[str, dict[str, Any]]:
     """Compute direct and recursive file counts and byte totals per folder."""
     folder_map: dict[str, dict[str, Any]] = {}
 
     # Seed from existing known folders plus newly observed folders.
     for fid, old in existing_folders.items():
+        old_root = old.get("scanRootId", "")
+        if scan_root_id and old_root and old_root != scan_root_id:
+            # Preserve folders owned by other scan roots untouched.
+            folder_map[fid] = dict(old)
+            continue
         folder_map[fid] = {
             "folderId": fid,
+            "scanRootId": old_root or scan_root_id,
+            "rootRole": old.get("rootRole") or root_role,
             "name": old.get("name", ""),
             "parentId": old.get("parentId", ""),
             "relPath": old.get("relPath", ""),
@@ -151,6 +161,8 @@ def _compute_folder_summaries(
     for fid, item in observed_folders.items():
         folder_map[fid] = {
             "folderId": fid,
+            "scanRootId": scan_root_id,
+            "rootRole": root_role,
             "name": item.name,
             "parentId": item.parent_id,
             "relPath": item.rel_path,
@@ -163,6 +175,8 @@ def _compute_folder_summaries(
     if root_folder_id not in folder_map:
         folder_map[root_folder_id] = {
             "folderId": root_folder_id,
+            "scanRootId": scan_root_id,
+            "rootRole": root_role,
             "name": "root",
             "parentId": "",
             "relPath": "",
@@ -267,28 +281,57 @@ def _compute_public_stats(
     now: str,
     scan_mode: str = "full",
     existing_stats: dict[str, Any] | None = None,
+    tombstones: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute strictly aggregate `stats/library` document."""
+    """Compute strictly aggregate `stats/library` document (ADR-0003, ADR-0008)."""
     by_year: dict[str, int] = {}
     by_mime: dict[str, int] = {}
     by_ext: dict[str, int] = {}
     by_camera: dict[str, int] = {}
     by_category: dict[str, int] = {}
 
-    photo_ids: set[str] = set()
-    total_files = 0
     missing_files = 0
-    total_bytes = 0
-    has_gps_count = 0
+    canonical_files = 0
+    staging_files = 0
+    quarantined_files = 0
+    purged_files = 0
+    present_records: list[dict[str, Any]] = []
+    canonical_present: list[dict[str, Any]] = []
 
     for rec in files.values():
         state = rec.get("state")
         if state == "missing":
             missing_files += 1
             continue
+        if state == "quarantined":
+            quarantined_files += 1
+            continue
+        if state == "purged":
+            purged_files += 1
+            continue
         if state != "present":
             continue
 
+        present_records.append(rec)
+        role = str(rec.get("rootRole") or "staging")
+        if role == "canonical":
+            canonical_files += 1
+            canonical_present.append(rec)
+        elif role == "quarantine":
+            quarantined_files += 1
+        else:
+            staging_files += 1
+
+    # ADR-0008: When canonical files exist, primary library stats reflect canonical
+    # origin-of-truth files only (preventing double-counting between RAW and Curated).
+    primary_records = canonical_present if canonical_present else present_records
+
+    photo_ids: set[str] = set()
+    total_files = 0
+    total_bytes = 0
+    has_gps_count = 0
+
+    for rec in primary_records:
         total_files += 1
         photo_ids.add(str(rec.get("photoId") or rec["driveFileId"]))
         total_bytes += int(rec.get("sizeBytes") or 0)
@@ -324,10 +367,20 @@ def _compute_public_stats(
     dup_extra_bytes = sum(int(g.get("extraBytes") or 0) for g in duplicate_groups.values())
 
     prev = existing_stats or {}
+    tombstone_count = (
+        len(tombstones)
+        if tombstones is not None
+        else int(prev.get("tombstoneCount") or 0)
+    )
     doc = {
         "totalPhotos": len(photo_ids),
         "totalFiles": total_files,
         "missingFiles": missing_files,
+        "canonicalFiles": canonical_files,
+        "stagingFiles": staging_files,
+        "quarantinedFiles": quarantined_files,
+        "purgedFiles": purged_files,
+        "tombstoneCount": tombstone_count,
         "totalBytes": total_bytes,
         "totalFolders": len(folders),
         "duplicateGroupCount": len(duplicate_groups),
@@ -382,6 +435,19 @@ def _upsert_file_item(
     meta = extract_technical_metadata(item, ext)
     existing = merged_files.get(item.id)
     size_bytes = int(item.size_bytes or 0)
+    sha_key = item.sha256.lower() if item.sha256 else ""
+    tomb = state.tombstones.get(sha_key) or (state.tombstones.get(item.sha256) if item.sha256 else None)
+    tomb_match: dict[str, Any] | None = None
+    if tomb:
+        origins = tomb.get("origins") or []
+        first_origin = origins[0] if origins and isinstance(origins[0], dict) else {}
+        tomb_match = {
+            "sha256": item.sha256,
+            "deletedAt": tomb.get("deletedAt"),
+            "reasonCode": tomb.get("reasonCode"),
+            "reasonNote": tomb.get("reasonNote"),
+            "originalRelPath": first_origin.get("relPath") or tomb.get("originalRelPath"),
+        }
 
     # Check if this item was previously an unclassified Finding -> promote it.
     finding_id = _stable_id(config.root_id, "finding", item.id)
@@ -407,6 +473,7 @@ def _upsert_file_item(
             "driveFileId": item.id,
             "photoId": item.id,  # Lazy 1:1 logical Photo ID until explicitly grouped
             "scanRootId": config.root_id,
+            "rootRole": config.role,
             "parentId": item.parent_id,
             "relPath": item.rel_path,
             "name": item.name,
@@ -424,6 +491,13 @@ def _upsert_file_item(
             "versions": [],
             "categories": [],
             "tags": [],
+            "pickStatus": "neutral",
+            "rating": 0,
+            "stackId": None,
+            "isStackPrimary": False,
+            "exportTargets": [],
+            "previouslyDeleted": bool(tomb),
+            "tombstoneMatch": tomb_match,
             "manual": {},
             "firstSeenAt": now,
             "lastSeenAt": now,
@@ -441,6 +515,19 @@ def _upsert_file_item(
                 item.rel_path,
                 {"sha256": item.sha256, "sizeBytes": size_bytes},
             )
+        if tomb:
+            summary["previouslyDeleted"] = summary.get("previouslyDeleted", 0) + 1
+            emit(
+                "previously_deleted_reappearance",
+                "file",
+                item.id,
+                item.rel_path,
+                {
+                    "sha256": item.sha256,
+                    "deletedAt": tomb.get("deletedAt"),
+                    "reasonCode": tomb.get("reasonCode"),
+                },
+            )
         return
 
     # Existing physical File (matched by stable Drive file ID).
@@ -452,6 +539,28 @@ def _upsert_file_item(
     prev_sha = rec.get("sha256")
     prev_rev = rec.get("headRevisionId")
     changed = False
+
+    if rec.get("rootRole") != config.role:
+        rec["rootRole"] = config.role
+        changed = True
+
+    if bool(rec.get("previouslyDeleted")) != bool(tomb):
+        rec["previouslyDeleted"] = bool(tomb)
+        rec["tombstoneMatch"] = tomb_match
+        changed = True
+        if tomb:
+            summary["previouslyDeleted"] = summary.get("previouslyDeleted", 0) + 1
+            emit(
+                "previously_deleted_reappearance",
+                "file",
+                item.id,
+                item.rel_path,
+                {
+                    "sha256": item.sha256,
+                    "deletedAt": tomb.get("deletedAt"),
+                    "reasonCode": tomb.get("reasonCode"),
+                },
+            )
 
     if prev_state in {"missing", "trashed"}:
         rec["state"] = "present"
@@ -744,6 +853,8 @@ def plan_full_scan(
         files=merged_files,
         existing_folders=existing_state.folders,
         now=ts,
+        scan_root_id=config.root_id,
+        root_role=config.role,
     )
     plan.folder_upserts = folders
 
@@ -780,6 +891,7 @@ def plan_full_scan(
         now=ts,
         scan_mode="full",
         existing_stats=existing_state.public_stats,
+        tombstones=existing_state.tombstones,
     )
 
     if allow_missing_detection:
@@ -919,6 +1031,8 @@ def plan_incremental_scan(
         files=merged_files,
         existing_folders=existing_state.folders,
         now=ts,
+        scan_root_id=config.root_id,
+        root_role=config.role,
     )
     plan.folder_upserts = folders
 
@@ -952,6 +1066,7 @@ def plan_incremental_scan(
         now=ts,
         scan_mode="incremental",
         existing_stats=existing_state.public_stats,
+        tombstones=existing_state.tombstones,
     )
     plan.sync_state_update = {
         "rootId": config.root_id,
@@ -986,6 +1101,8 @@ def plan_counts_scan(
     folder_map: dict[str, dict[str, Any]] = {
         config.drive_folder_id: {
             "folderId": config.drive_folder_id,
+            "scanRootId": config.root_id,
+            "rootRole": config.role,
             "name": "root",
             "parentId": "",
             "relPath": "",
@@ -1009,6 +1126,8 @@ def plan_counts_scan(
         if item.mime_type == GOOGLE_FOLDER_MIME:
             folder_map[item.id] = {
                 "folderId": item.id,
+                "scanRootId": config.root_id,
+                "rootRole": config.role,
                 "name": item.name,
                 "parentId": item.parent_id,
                 "relPath": item.rel_path,

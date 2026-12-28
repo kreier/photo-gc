@@ -8,7 +8,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import ScanRootConfig
+from .config import VALID_ROOT_ROLES, ScanRootConfig
+from .curation import evaluate_export_subset
 from .drive_client import GoogleDriveClient
 from .firestore_store import (
     FirestoreCatalogStore,
@@ -97,6 +98,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--root-folder-id",
         default=os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", ""),
         help="Google Drive root folder ID (or set GOOGLE_DRIVE_ROOT_FOLDER_ID)",
+    )
+    scan.add_argument(
+        "--role",
+        choices=VALID_ROOT_ROLES,
+        default=os.environ.get("PHOTO_GC_ROOT_ROLE", "staging"),
+        help="ScanRoot preservation role: 'canonical' (Curated/DS216+II), 'staging' (RAW), or 'quarantine'",
+    )
+    scan.add_argument(
+        "--label",
+        default="Google Drive Photo Library",
+        help="Human-readable label for this scan root",
     )
     scan.add_argument(
         "--credentials",
@@ -237,6 +249,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip per-file discovery events on full scans to conserve Firestore writes",
     )
+
+    exp_cmd = sub.add_parser(
+        "export-manifest",
+        help="Evaluate ADR-0009 curated export subset (collapsing burst stacks to picks) and write JSON manifest",
+    )
+    exp_cmd.add_argument(
+        "--profile",
+        default="icloud",
+        help="Export profile ID / target (e.g. icloud or google-photos; default: icloud)",
+    )
+    exp_cmd.add_argument(
+        "--min-rating",
+        type=int,
+        default=3,
+        help="Minimum star rating (0..5) qualifying for export (default: 3)",
+    )
+    exp_cmd.add_argument(
+        "--include-staging",
+        action="store_true",
+        help="Evaluate staging files too (useful before Curated promotion completes)",
+    )
+    exp_cmd.add_argument(
+        "--local-state",
+        type=Path,
+        default=None,
+        help="Evaluate against a local JSON catalog state instead of live Firestore",
+    )
+    exp_cmd.add_argument(
+        "--credentials",
+        default=os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "./service-account.json"),
+        help="Path to Service Account JSON key for Firestore access",
+    )
+    exp_cmd.add_argument(
+        "--project-id",
+        default=os.environ.get("FIREBASE_PROJECT_ID", "photo-gc"),
+        help="Firebase project ID (default: photo-gc)",
+    )
+    exp_cmd.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Output JSON path for the generated export manifest",
+    )
     return parser
 
 
@@ -287,22 +342,46 @@ def _cmd_apply_ops(args: argparse.Namespace) -> int:
     failed = 0
     for snap in snaps:
         op = snap.to_dict() or {}
+        file_id = str(op.get("driveFileId") or "").strip()
+        catalog_file = None
+        existing_tombstone = None
+        if file_id:
+            f_snap = db.collection("files").document(file_id).get()
+            if f_snap.exists:
+                catalog_file = f_snap.to_dict() or {}
+        sha_hint = str(
+            op.get("expectedSha256") or (catalog_file or {}).get("sha256") or ""
+        ).strip().lower()
+        if sha_hint:
+            t_snap = db.collection("tombstones").document(sha_hint).get()
+            if t_snap.exists:
+                existing_tombstone = t_snap.to_dict() or {}
+
         res = execute_operation(
             snap.id,
             op,
             drive=drive,
             root_folder_id=args.root_folder_id,
             dry_run=dry_run,
+            catalog_file=catalog_file,
+            existing_tombstone=existing_tombstone,
         )
         print(f"[{res.status.upper()}] {res.op_id} ({res.op_type}): {res.message}")
         if res.status == "failed":
             failed += 1
 
         if not dry_run:
+            # ADR-0008 invariant: commit deletion tombstone FIRST before finalizing purge state.
+            if res.tombstone_doc:
+                t_sha, t_doc = res.tombstone_doc
+                db.collection("tombstones").document(t_sha).set(t_doc, merge=True)
+            if res.quarantine_doc:
+                q_id, q_doc = res.quarantine_doc
+                db.collection("quarantineItems").document(q_id).set(q_doc, merge=True)
             if res.op_update:
                 db.collection("operations").document(snap.id).set(res.op_update, merge=True)
-            if res.file_update and op.get("driveFileId"):
-                db.collection("files").document(str(op["driveFileId"])).set(res.file_update, merge=True)
+            if res.file_update and file_id:
+                db.collection("files").document(file_id).set(res.file_update, merge=True)
             if res.event_doc:
                 db.collection("scanEvents").document(res.event_doc["eventId"]).set(res.event_doc)
 
@@ -435,6 +514,47 @@ def _cmd_process_scans(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _cmd_export_manifest(args: argparse.Namespace) -> int:
+    import json
+
+    files: dict[str, dict] = {}
+    stacks: dict[str, dict] = {}
+    if args.local_state is not None:
+        st = load_local_state(args.local_state)
+        files = st.files
+    else:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+
+        if not Path(args.credentials).exists():
+            print(f"Error: credentials file not found: {args.credentials}", file=sys.stderr)
+            return 1
+        if not firebase_admin._apps:
+            cred = credentials.Certificate(args.credentials)
+            firebase_admin.initialize_app(cred, options={"projectId": args.project_id})
+        db = firestore.client()
+        files = {d.id: (d.to_dict() or {}) for d in db.collection("files").stream()}
+        stacks = {d.id: (d.to_dict() or {}) for d in db.collection("stacks").stream()}
+
+    manifest = evaluate_export_subset(
+        files,
+        stacks,
+        profile_id=args.profile,
+        target=args.profile,
+        require_canonical=not args.include_staging,
+        min_rating=args.min_rating,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    s = manifest["summary"]
+    print(
+        f"Wrote export manifest '{args.profile}' to {args.output}: "
+        f"{s['exportedPhotos']:,} exported of {s['candidatePhotos']:,} candidate photos "
+        f"({s['suppressedBurstFrames']:,} burst frames suppressed, {_format_bytes(s['exportedBytes'])})."
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -445,6 +565,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_apply_ops(args)
     if args.command == "process-scans":
         return _cmd_process_scans(args)
+    if args.command == "export-manifest":
+        return _cmd_export_manifest(args)
     if args.command != "scan":
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -467,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
     config = ScanRootConfig(
         root_id=args.root_id,
         drive_folder_id=args.root_folder_id,
+        label=args.label,
+        role=args.role,
     )
     drive = GoogleDriveClient(args.credentials)
 

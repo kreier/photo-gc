@@ -1,432 +1,1016 @@
 /**
- * Decoupled Firestore + Cloud Storage + Cloud Functions data layer for photo-gc.
- * Keeping all queries here makes a future React/TypeScript migration straightforward.
+ * Decoupled Firestore + Cloud Storage + Cloud Functions data layer for photo-gc (v1.1.0).
+ * Native zero-build ES module; also attaches `window.PhotoGcCatalog` for console inspection.
  *
  * Tracks session Firestore reads and writes so Blaze free-tier usage stays transparent.
  */
-(function (global) {
-  "use strict";
 
-  const APP_VERSION = "1.0.17";
-  const SAFE_OP_TYPES = new Set(["move", "rename", "quarantine", "revert"]);
+import {
+  APP_VERSION,
+  VALID_PICK_STATUSES,
+  VALID_ROOT_ROLES,
+  buildCurationBackupSnapshot,
+  formatBytes,
+  formatTimestamp,
+  parseTagList,
+  swapDuplicateOperationPayload,
+} from "./curation.js";
 
-  function formatBytes(bytes) {
-    if (!bytes || bytes <= 0) return "0 B";
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    let val = Number(bytes);
-    let i = 0;
-    while (val >= 1024 && i < units.length - 1) {
-      val /= 1024;
-      i++;
-    }
-    return i >= 2 ? val.toFixed(2) + " " + units[i] : Math.round(val) + " " + units[i];
+const SAFE_OP_TYPES = new Set([
+  "move",
+  "rename",
+  "promote",
+  "quarantine",
+  "revert",
+  "purge_quarantined",
+  "mark_deleted",
+]);
+
+const VALID_DELETE_REASONS = new Set([
+  "exact_duplicate",
+  "near_duplicate",
+  "burst_reject",
+  "quality_reject",
+  "unwanted",
+  "corrupt",
+]);
+
+const FIRESTORE_BATCH_LIMIT = 450;
+
+export class CatalogClient {
+  constructor(db, onUsage, { storage = null, functions = null } = {}) {
+    this.db = db;
+    this.storage = storage;
+    this.functions = functions;
+    this.thumbUrlCache = new Map();
+    this.readCount = 0;
+    this.writeCount = 0;
+    this.onUsage = onUsage || function () {};
   }
 
-  function formatTimestamp(val) {
-    if (!val) return "—";
-    if (typeof val === "object" && typeof val.toDate === "function") {
-      return val.toDate().toLocaleString();
-    }
-    const d = new Date(val);
-    return Number.isNaN(d.getTime()) ? String(val) : d.toLocaleString();
+  _recordReads(n) {
+    this.readCount += Math.max(0, n);
+    this.onUsage(this.readCount, this.writeCount);
   }
 
-  function parseTagList(raw) {
-    return Array.from(
-      new Set(
-        String(raw || "")
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      )
-    );
+  _recordWrites(n) {
+    this.writeCount += Math.max(0, n);
+    this.onUsage(this.readCount, this.writeCount);
   }
 
-  class CatalogClient {
-    constructor(db, onUsage, { storage = null, functions = null } = {}) {
-      this.db = db;
-      this.storage = storage;
-      this.functions = functions;
-      this.thumbUrlCache = new Map();
-      this.readCount = 0;
-      this.writeCount = 0;
-      this.onUsage = onUsage || function () {};
-    }
-
-    _recordReads(n) {
-      this.readCount += Math.max(0, n);
-      this.onUsage(this.readCount, this.writeCount);
-    }
-
-    _recordWrites(n) {
-      this.writeCount += Math.max(0, n);
-      this.onUsage(this.readCount, this.writeCount);
-    }
-
-    async fetchPublicStats() {
-      const snap = await this.db.collection("stats").doc("library").get();
-      this._recordReads(1);
-      return snap.exists ? snap.data() : null;
-    }
-
-    async fetchDatabaseStats() {
-      const snap = await this.db.collection("stats").doc("database").get();
-      this._recordReads(1);
-      return snap.exists ? snap.data() : null;
-    }
-
-    async refreshDatabaseStats() {
-      if (!this.functions) {
-        throw new Error("Firebase Functions SDK is not loaded.");
-      }
-      const fn = this.functions.httpsCallable("getDatabaseStats", { timeout: 180000 });
-      const res = await fn({});
-      return res && res.data ? res.data : {};
-    }
-
-    async checkAuthorized() {
-      const snap = await this.db.collection("scanRoots").limit(1).get();
-      this._recordReads(Math.max(1, snap.size));
-      return true;
-    }
-
-    async fetchScanRoots() {
-      const snap = await this.db.collection("scanRoots").limit(20).get();
-      this._recordReads(snap.size);
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    }
-
-    async fetchScanRuns(limitCount = 20) {
-      const snap = await this.db
-        .collection("scanRuns")
-        .orderBy("startedAt", "desc")
-        .limit(limitCount)
-        .get();
-      this._recordReads(snap.size);
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    }
-
-    async fetchScanRequests(limitCount = 15) {
-      const snap = await this.db
-        .collection("scanRequests")
-        .orderBy("requestedAt", "desc")
-        .limit(limitCount)
-        .get();
-      this._recordReads(snap.size);
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    }
-
-    async refreshFolderCounts(rootId = "primary") {
-      if (!this.functions) {
-        throw new Error("Firebase Functions SDK is not loaded.");
-      }
-      const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 300000 });
-      const res = await fn({ rootId });
-      return res && res.data ? res.data : {};
-    }
-
-    async runMetadataScan({ rootId = "primary", maxFilesPerRun = 4000, maxSeconds = 240, forceRescan = false, resetQueue = false } = {}) {
-      if (!this.functions) {
-        throw new Error("Firebase Functions SDK is not loaded.");
-      }
-      const fn = this.functions.httpsCallable("runMetadataScan", { timeout: 540000 });
-      const res = await fn({ rootId, maxFilesPerRun, maxSeconds, forceRescan, resetQueue });
-      return res && res.data ? res.data : {};
-    }
-
-    async backfillThumbnails({ limit = 500, concurrency = 8, maxSeconds = 300, retryErrors = false, resetCursor = false } = {}) {
-      if (!this.functions) {
-        throw new Error("Firebase Functions SDK is not loaded.");
-      }
-      const fn = this.functions.httpsCallable("backfillThumbnails", { timeout: 540000 });
-      const res = await fn({ limit, concurrency, maxSeconds, retryErrors, resetCursor });
-      return res && res.data ? res.data : {};
-    }
-
-    subscribeActiveScanRuns(onUpdate, onError) {
-      return this.db
-        .collection("scanRuns")
-        .where("status", "==", "running")
-        .limit(5)
-        .onSnapshot(
-          (snap) => {
-            this._recordReads(Math.max(1, snap.size));
-            const runs = snap.docs
-              .map((d) => ({ id: d.id, ...d.data() }))
-              .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
-            onUpdate(runs);
-          },
-          (err) => {
-            if (onError) onError(err);
-          }
-        );
-    }
-
-    async clearStaleScanRequests() {
-      const snap = await this.db
-        .collection("scanRequests")
-        .where("status", "==", "pending")
-        .limit(50)
-        .get();
-      this._recordReads(snap.size);
-      if (snap.empty) return 0;
-      const now = new Date().toISOString();
+  async _commitBatchItems(items) {
+    let written = 0;
+    for (let i = 0; i < items.length; i += FIRESTORE_BATCH_LIMIT) {
+      const slice = items.slice(i, i + FIRESTORE_BATCH_LIMIT);
       const batch = this.db.batch();
-      for (const doc of snap.docs) {
-        batch.set(
-          doc.ref,
-          { status: "cancelled", note: "Cleared (replaced by native Cloud Functions)", updatedAt: now },
-          { merge: true }
-        );
+      for (const it of slice) {
+        if (it.delete) {
+          batch.delete(it.ref);
+        } else {
+          batch.set(it.ref, it.data, { merge: it.merge !== false });
+        }
       }
       await batch.commit();
-      this._recordWrites(snap.size);
-      return snap.size;
+      written += slice.length;
+    }
+    this._recordWrites(written);
+    return written;
+  }
+
+  async fetchPublicStats() {
+    const snap = await this.db.collection("stats").doc("library").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async fetchDatabaseStats() {
+    const snap = await this.db.collection("stats").doc("database").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async refreshDatabaseStats() {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("getDatabaseStats", { timeout: 180000 });
+    const res = await fn({});
+    return res && res.data ? res.data : {};
+  }
+
+  async analyzeLibraryCuration({ burstWindowSeconds = 3, burstMinSize = 3 } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("analyzeLibraryCuration", { timeout: 300000 });
+    const res = await fn({ burstWindowSeconds, burstMinSize });
+    return res && res.data ? res.data : {};
+  }
+
+  async checkAuthorized() {
+    const snap = await this.db.collection("scanRoots").limit(1).get();
+    this._recordReads(Math.max(1, snap.size));
+    return true;
+  }
+
+  async fetchScanRoots() {
+    const snap = await this.db.collection("scanRoots").limit(20).get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+
+  async upsertScanRoot({
+    rootId,
+    driveFolderId,
+    label = "Google Drive Photo Library",
+    role = "staging",
+    enabled = true,
+  }) {
+    const cleanedId = String(rootId || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "-");
+    const cleanedFolderId = String(driveFolderId || "").trim();
+    const cleanedRole = String(role || "staging").trim().toLowerCase();
+    if (!cleanedId) throw new Error("Root ID is required (e.g. 'curated' or 'primary').");
+    if (!cleanedFolderId) throw new Error("Google Drive Folder ID is required.");
+    if (!VALID_ROOT_ROLES.includes(cleanedRole)) {
+      throw new Error(`Invalid root role: ${cleanedRole}`);
     }
 
-    async fetchFolders(limitCount = 2000) {
-      const snap = await this.db.collection("folders").limit(limitCount).get();
-      this._recordReads(snap.size);
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (a.relPath || "").localeCompare(b.relPath || ""));
-      return list;
+    const now = new Date().toISOString();
+    const ref = this.db.collection("scanRoots").doc(cleanedId);
+    const prevSnap = await ref.get();
+    this._recordReads(1);
+    const prev = prevSnap.exists ? prevSnap.data() || {} : {};
+    const prevConfig = prev.config || {};
+
+    const doc = {
+      rootId: cleanedId,
+      driveFolderId: cleanedFolderId,
+      label: String(label || cleanedId).trim(),
+      role: cleanedRole,
+      enabled: Boolean(enabled),
+      config: {
+        driveFolderId: cleanedFolderId,
+        recursive: prevConfig.recursive !== undefined ? prevConfig.recursive : true,
+        followShortcuts: Boolean(prevConfig.followShortcuts),
+        retainFindings: prevConfig.retainFindings !== undefined ? prevConfig.retainFindings : true,
+        excludePatterns: Array.isArray(prevConfig.excludePatterns) && prevConfig.excludePatterns.length
+          ? prevConfig.excludePatterns
+          : [
+              ".DS_Store",
+              "Thumbs.db",
+              "desktop.ini",
+              "@eaDir/**",
+              "#recycle/**",
+              "SYNOPHOTO_*",
+              "_photo-gc/**",
+              "_quarantine/**",
+              "_exports/**",
+            ],
+      },
+      configVersion: Number(prev.configVersion || 1),
+      updatedAt: now,
+    };
+    await ref.set(doc, { merge: true });
+    this._recordWrites(1);
+    return doc;
+  }
+
+  async setScanRootRole(rootId, role) {
+    const cleanedRole = String(role || "").trim().toLowerCase();
+    if (!VALID_ROOT_ROLES.includes(cleanedRole)) {
+      throw new Error(`Invalid role: ${role}`);
     }
+    const now = new Date().toISOString();
+    await this.db
+      .collection("scanRoots")
+      .doc(String(rootId))
+      .set({ role: cleanedRole, updatedAt: now }, { merge: true });
+    this._recordWrites(1);
+  }
 
-    async fetchFiles({ state = "all", parentId = "", year = "", cursor = null, pageSize = 50 } = {}) {
-      let query = this.db.collection("files");
+  async fetchScanRuns(limitCount = 20) {
+    const snap = await this.db
+      .collection("scanRuns")
+      .orderBy("startedAt", "desc")
+      .limit(limitCount)
+      .get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
 
-      if (parentId) {
-        query = query.where("parentId", "==", parentId);
-      } else if (year) {
-        const y = year === "unknown" ? null : Number(year);
-        if (y !== null && !Number.isNaN(y)) {
-          query = query.where("year", "==", y);
+  async fetchScanRequests(limitCount = 15) {
+    const snap = await this.db
+      .collection("scanRequests")
+      .orderBy("requestedAt", "desc")
+      .limit(limitCount)
+      .get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+
+  async refreshFolderCounts(rootId = "primary") {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 300000 });
+    const res = await fn({ rootId });
+    return res && res.data ? res.data : {};
+  }
+
+  async runMetadataScan({
+    rootId = "primary",
+    maxFilesPerRun = 4000,
+    maxSeconds = 240,
+    forceRescan = false,
+    resetQueue = false,
+  } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("runMetadataScan", { timeout: 540000 });
+    const res = await fn({ rootId, maxFilesPerRun, maxSeconds, forceRescan, resetQueue });
+    return res && res.data ? res.data : {};
+  }
+
+  async backfillThumbnails({
+    limit = 500,
+    concurrency = 8,
+    maxSeconds = 300,
+    retryErrors = false,
+    resetCursor = false,
+  } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("backfillThumbnails", { timeout: 540000 });
+    const res = await fn({ limit, concurrency, maxSeconds, retryErrors, resetCursor });
+    return res && res.data ? res.data : {};
+  }
+
+  subscribeActiveScanRuns(onUpdate, onError) {
+    return this.db
+      .collection("scanRuns")
+      .where("status", "==", "running")
+      .limit(5)
+      .onSnapshot(
+        (snap) => {
+          this._recordReads(Math.max(1, snap.size));
+          const runs = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+          onUpdate(runs);
+        },
+        (err) => {
+          if (onError) onError(err);
         }
-      } else if (state !== "all") {
-        query = query.where("state", "==", state);
+      );
+  }
+
+  async clearStaleScanRequests() {
+    const snap = await this.db
+      .collection("scanRequests")
+      .where("status", "==", "pending")
+      .limit(50)
+      .get();
+    this._recordReads(snap.size);
+    if (snap.empty) return 0;
+    const now = new Date().toISOString();
+    const items = snap.docs.map((doc) => ({
+      ref: doc.ref,
+      data: {
+        status: "cancelled",
+        note: "Cleared (replaced by native Cloud Functions)",
+        updatedAt: now,
+      },
+      merge: true,
+    }));
+    await this._commitBatchItems(items);
+    return snap.size;
+  }
+
+  async fetchFolders(limitCount = 2500) {
+    const snap = await this.db.collection("folders").limit(limitCount).get();
+    this._recordReads(snap.size);
+    const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    list.sort((a, b) => {
+      const ra = a.rootRole === "canonical" ? 0 : 1;
+      const rb = b.rootRole === "canonical" ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return (a.relPath || "").localeCompare(b.relPath || "");
+    });
+    return list;
+  }
+
+  async fetchFiles({
+    state = "all",
+    parentId = "",
+    year = "",
+    rootRole = "",
+    scanRootId = "",
+    curationFilter = "",
+    stackId = "",
+    cursor = null,
+    pageSize = 50,
+  } = {}) {
+    let query = this.db.collection("files");
+    let orderDir = "desc";
+
+    if (stackId) {
+      query = query.where("stackId", "==", stackId);
+      orderDir = "asc";
+    } else if (parentId) {
+      query = query.where("parentId", "==", parentId);
+    } else if (curationFilter === "pick") {
+      query = query.where("pickStatus", "==", "pick");
+    } else if (curationFilter === "reject") {
+      query = query.where("pickStatus", "==", "reject");
+    } else if (curationFilter === "previously_deleted") {
+      query = query.where("previouslyDeleted", "==", true);
+    } else if (curationFilter === "rated3") {
+      // Firestore requires inequality field to be first orderBy; use rating=5..3 or client filter on page
+      query = query.where("rating", "==", 5);
+    } else if (year) {
+      const y = year === "unknown" ? null : Number(year);
+      if (y !== null && !Number.isNaN(y)) {
+        query = query.where("year", "==", y);
       }
+    } else if (rootRole) {
+      query = query.where("rootRole", "==", rootRole);
+    } else if (scanRootId) {
+      query = query.where("scanRootId", "==", scanRootId);
+    } else if (state !== "all") {
+      query = query.where("state", "==", state);
+    }
 
-      query = query.orderBy("takenAt", "desc").limit(pageSize);
-      if (cursor) {
-        query = query.startAfter(cursor);
+    query = query.orderBy("takenAt", orderDir).limit(pageSize);
+    if (cursor) {
+      query = query.startAfter(cursor);
+    }
+
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchStackMembers(stackId) {
+    if (!stackId) return [];
+    const snap = await this.db
+      .collection("files")
+      .where("stackId", "==", String(stackId))
+      .limit(50)
+      .get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    items.sort((a, b) => String(a.takenAt || a.name || "").localeCompare(String(b.takenAt || b.name || "")));
+    return items;
+  }
+
+  async fetchGeotaggedFiles({ cursor = null, pageSize = 100 } = {}) {
+    let query = this.db
+      .collection("files")
+      .where("hasGps", "==", true)
+      .orderBy("takenAt", "desc")
+      .limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchFileById(driveFileId) {
+    const snap = await this.db.collection("files").doc(driveFileId).get();
+    this._recordReads(1);
+    return snap.exists ? { id: snap.id, ...snap.data() } : null;
+  }
+
+  async fetchFilesByIds(driveFileIds = []) {
+    const unique = Array.from(new Set((driveFileIds || []).filter(Boolean)));
+    const results = await Promise.all(unique.map((id) => this.fetchFileById(id)));
+    return results.filter(Boolean);
+  }
+
+  async fetchPhotoById(photoId) {
+    const snap = await this.db.collection("photos").doc(photoId).get();
+    this._recordReads(1);
+    return snap.exists ? { id: snap.id, ...snap.data() } : null;
+  }
+
+  async updateFileManualMetadata(driveFileId, { tags, categories, manual, pickStatus, rating, exportTargets }) {
+    const now = new Date().toISOString();
+    const payload = {
+      tags: parseTagList(tags),
+      categories: parseTagList(categories),
+      manual: {
+        title: (manual?.title || "").trim() || null,
+        notes: (manual?.notes || "").trim() || null,
+        takenAt: (manual?.takenAt || "").trim() || null,
+        updatedAt: now,
+      },
+    };
+    if (pickStatus && VALID_PICK_STATUSES.includes(pickStatus)) {
+      payload.pickStatus = pickStatus;
+    }
+    if (rating !== undefined && rating !== null) {
+      payload.rating = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
+    }
+    if (exportTargets !== undefined) {
+      payload.exportTargets = parseTagList(exportTargets);
+    }
+    await this.db.collection("files").doc(driveFileId).set(payload, { merge: true });
+    this._recordWrites(1);
+    return payload;
+  }
+
+  async updateFileCuration(driveFileId, patch = {}) {
+    const now = new Date().toISOString();
+    const payload = { curationUpdatedAt: now };
+    if (patch.pickStatus !== undefined) {
+      if (!VALID_PICK_STATUSES.includes(patch.pickStatus)) {
+        throw new Error(`Invalid pickStatus: ${patch.pickStatus}`);
       }
+      payload.pickStatus = patch.pickStatus;
+    }
+    if (patch.rating !== undefined) {
+      payload.rating = Math.max(0, Math.min(5, Math.round(Number(patch.rating) || 0)));
+    }
+    if (patch.tags !== undefined) {
+      payload.tags = parseTagList(patch.tags);
+    }
+    if (patch.exportTargets !== undefined) {
+      payload.exportTargets = parseTagList(patch.exportTargets);
+    }
+    await this.db.collection("files").doc(driveFileId).set(payload, { merge: true });
+    this._recordWrites(1);
+    return payload;
+  }
 
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
+  async bulkUpdateCuration(fileItems, { pickStatus, rating, addTag, addExportTarget } = {}) {
+    const list = (fileItems || []).filter(Boolean);
+    if (!list.length) return 0;
+    const now = new Date().toISOString();
+    const batchItems = [];
+
+    for (const item of list) {
+      const fid = item.driveFileId || item.id || String(item);
+      const data = { curationUpdatedAt: now };
+      if (pickStatus && VALID_PICK_STATUSES.includes(pickStatus)) {
+        data.pickStatus = pickStatus;
+      }
+      if (rating !== undefined && rating !== null) {
+        data.rating = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
+      }
+      if (addTag && String(addTag).trim()) {
+        const curTags = Array.isArray(item.tags) ? item.tags : [];
+        data.tags = Array.from(new Set([...curTags, String(addTag).trim()]));
+      }
+      if (addExportTarget && String(addExportTarget).trim()) {
+        const curTargets = Array.isArray(item.exportTargets) ? item.exportTargets : [];
+        data.exportTargets = Array.from(
+          new Set([...curTargets, String(addExportTarget).trim().toLowerCase()])
+        );
+      }
+      batchItems.push({ ref: this.db.collection("files").doc(fid), data, merge: true });
+    }
+    return this._commitBatchItems(batchItems);
+  }
+
+  async createBurstStack({
+    fileItems,
+    primaryFileId = "",
+    type = "burst",
+    label = "",
+    proposalId = null,
+  }) {
+    const members = (fileItems || []).slice();
+    if (members.length < 2) {
+      throw new Error("Select at least 2 photos to group into a burst/series stack.");
+    }
+    members.sort((a, b) => String(a.takenAt || a.name || "").localeCompare(String(b.takenAt || b.name || "")));
+
+    const winner =
+      members.find((m) => (m.driveFileId || m.id) === primaryFileId) ||
+      members.find((m) => m.pickStatus === "pick") ||
+      members[0];
+    const winnerFileId = winner.driveFileId || winner.id;
+    const winnerPhotoId = winner.photoId || winnerFileId;
+
+    const now = new Date().toISOString();
+    const stackRef = this.db.collection("stacks").doc();
+    const stackId = stackRef.id;
+    const startAt = members[0].takenAt || null;
+    const endAt = members[members.length - 1].takenAt || null;
+
+    const stackDoc = {
+      stackId,
+      type,
+      label:
+        label ||
+        `Burst — ${(startAt || now).slice(0, 19).replace("T", " ")} (${members.length} shots)`,
+      primaryPhotoId: winnerPhotoId,
+      primaryFileId: winnerFileId,
+      memberPhotoIds: members.map((m) => m.photoId || m.driveFileId || m.id),
+      memberFileIds: members.map((m) => m.driveFileId || m.id),
+      cameraModel: winner.cameraModel || null,
+      capturedStartAt: startAt,
+      capturedEndAt: endAt,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const batchItems = [{ ref: stackRef, data: stackDoc, merge: false }];
+    for (const m of members) {
+      const fid = m.driveFileId || m.id;
+      const isPrimary = fid === winnerFileId;
+      batchItems.push({
+        ref: this.db.collection("files").doc(fid),
+        data: {
+          stackId,
+          isStackPrimary: isPrimary,
+          ...(isPrimary && (!m.pickStatus || m.pickStatus === "neutral") ? { pickStatus: "pick" } : {}),
+          curationUpdatedAt: now,
+        },
+        merge: true,
+      });
     }
 
-    async fetchGeotaggedFiles({ cursor = null, pageSize = 100 } = {}) {
-      let query = this.db
-        .collection("files")
-        .where("hasGps", "==", true)
-        .orderBy("takenAt", "desc")
-        .limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
+    if (proposalId) {
+      batchItems.push({
+        ref: this.db.collection("proposals").doc(String(proposalId)),
+        data: { status: "accepted", resultingStackId: stackId, decidedAt: now },
+        merge: true,
+      });
     }
 
-    async fetchFileById(driveFileId) {
-      const snap = await this.db.collection("files").doc(driveFileId).get();
-      this._recordReads(1);
-      return snap.exists ? { id: snap.id, ...snap.data() } : null;
-    }
+    await this._commitBatchItems(batchItems);
+    return stackDoc;
+  }
 
-    async fetchPhotoById(photoId) {
-      const snap = await this.db.collection("photos").doc(photoId).get();
-      this._recordReads(1);
-      return snap.exists ? { id: snap.id, ...snap.data() } : null;
-    }
+  async setStackPrimary(stackId, primaryFile, memberFiles = []) {
+    const members = memberFiles.length ? memberFiles : await this.fetchStackMembers(stackId);
+    const winnerId = primaryFile.driveFileId || primaryFile.id || String(primaryFile);
+    const winnerObj = members.find((m) => (m.driveFileId || m.id) === winnerId) || primaryFile;
+    const winnerPhotoId = winnerObj.photoId || winnerId;
+    const now = new Date().toISOString();
 
-    async updateFileManualMetadata(driveFileId, { tags, categories, manual }) {
-      const now = new Date().toISOString();
-      const payload = {
-        tags: Array.isArray(tags) ? tags : parseTagList(tags),
-        categories: Array.isArray(categories) ? categories : parseTagList(categories),
-        manual: {
-          title: (manual?.title || "").trim() || null,
-          notes: (manual?.notes || "").trim() || null,
-          takenAt: (manual?.takenAt || "").trim() || null,
+    const batchItems = [
+      {
+        ref: this.db.collection("stacks").doc(String(stackId)),
+        data: { primaryFileId: winnerId, primaryPhotoId: winnerPhotoId, updatedAt: now },
+        merge: true,
+      },
+    ];
+    for (const m of members) {
+      const fid = m.driveFileId || m.id;
+      const isPrimary = fid === winnerId;
+      batchItems.push({
+        ref: this.db.collection("files").doc(fid),
+        data: {
+          isStackPrimary: isPrimary,
+          ...(isPrimary ? { pickStatus: "pick" } : m.pickStatus === "pick" ? { pickStatus: "neutral" } : {}),
+          curationUpdatedAt: now,
+        },
+        merge: true,
+      });
+    }
+    await this._commitBatchItems(batchItems);
+  }
+
+  async dissolveStack(stackId, memberFiles = []) {
+    const members = memberFiles.length ? memberFiles : await this.fetchStackMembers(stackId);
+    const now = new Date().toISOString();
+    const batchItems = [
+      { ref: this.db.collection("stacks").doc(String(stackId)), delete: true },
+    ];
+    for (const m of members) {
+      const fid = m.driveFileId || m.id;
+      batchItems.push({
+        ref: this.db.collection("files").doc(fid),
+        data: { stackId: null, isStackPrimary: false, curationUpdatedAt: now },
+        merge: true,
+      });
+    }
+    await this._commitBatchItems(batchItems);
+  }
+
+  async fetchStacks(limitCount = 50) {
+    const snap = await this.db
+      .collection("stacks")
+      .orderBy("createdAt", "desc")
+      .limit(limitCount)
+      .get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+
+  async fetchProposals({ status = "pending", limitCount = 50 } = {}) {
+    let query = this.db.collection("proposals");
+    if (status && status !== "all") {
+      query = query.where("status", "==", status).orderBy("createdAt", "desc");
+    } else {
+      query = query.orderBy("createdAt", "desc");
+    }
+    const snap = await query.limit(limitCount).get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+
+  async dismissProposal(proposalId) {
+    const now = new Date().toISOString();
+    // Retain proposal doc with `status: "dismissed"` so `dedupeKey` prevents future nagging (ADR-0009).
+    await this.db
+      .collection("proposals")
+      .doc(String(proposalId))
+      .set({ status: "dismissed", decidedAt: now }, { merge: true });
+    this._recordWrites(1);
+  }
+
+  async fetchDuplicates({ cursor = null, pageSize = 50 } = {}) {
+    let query = this.db
+      .collection("duplicateGroups")
+      .orderBy("extraBytes", "desc")
+      .limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchQuarantineItems({ state = "quarantined", cursor = null, pageSize = 50 } = {}) {
+    let query = this.db.collection("quarantineItems");
+    if (state && state !== "all") {
+      query = query.where("state", "==", state).orderBy("quarantinedAt", "desc");
+    } else {
+      query = query.orderBy("quarantinedAt", "desc");
+    }
+    query = query.limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchTombstones({ cursor = null, pageSize = 50 } = {}) {
+    let query = this.db
+      .collection("tombstones")
+      .orderBy("deletedAt", "desc")
+      .limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchFindings({ state = "all", cursor = null, pageSize = 50 } = {}) {
+    let query = this.db.collection("findings");
+    if (state !== "all") {
+      query = query.where("state", "==", state);
+    }
+    query = query.orderBy("discoveredAt", "desc").limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchEvents({ eventType = "all", scanRunId = "", cursor = null, pageSize = 50 } = {}) {
+    let query = this.db.collection("scanEvents");
+    if (scanRunId) {
+      query = query.where("scanRunId", "==", scanRunId).orderBy("seq", "asc");
+    } else if (eventType !== "all") {
+      query = query.where("eventType", "==", eventType).orderBy("occurredAt", "desc");
+    } else {
+      query = query.orderBy("occurredAt", "desc");
+    }
+    query = query.limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async fetchOperations({ status = "all", cursor = null, pageSize = 50 } = {}) {
+    let query = this.db.collection("operations");
+    if (status !== "all") {
+      query = query.where("status", "==", status).orderBy("createdAt", "asc");
+    } else {
+      query = query.orderBy("createdAt", "desc");
+    }
+    query = query.limit(pageSize);
+    if (cursor) query = query.startAfter(cursor);
+    const snap = await query.get();
+    this._recordReads(snap.size);
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
+    return { items, nextCursor };
+  }
+
+  async queueOperation(op) {
+    const type = String(op.type || "").toLowerCase();
+    if (!SAFE_OP_TYPES.has(type)) {
+      throw new Error(`Unsupported or unsafe operation type: ${type}`);
+    }
+    if (type === "purge_quarantined" || type === "mark_deleted") {
+      const rc = String(op.reasonCode || "").trim().toLowerCase();
+      if (!VALID_DELETE_REASONS.has(rc)) {
+        throw new Error("A deletion reason is required to record a tombstone.");
+      }
+    }
+    const now = new Date().toISOString();
+    const doc = {
+      type,
+      status: op.status === "approved" ? "approved" : "pending",
+      driveFileId: String(op.driveFileId),
+      fromRootId: op.fromRootId || "",
+      fromRootRole: op.fromRootRole || "",
+      fromState: op.fromState || "",
+      fromParentId: op.fromParentId || "",
+      fromRelPath: op.fromRelPath || "",
+      fromName: op.fromName || "",
+      originalRelPath: op.originalRelPath || op.fromRelPath || "",
+      originalName: op.originalName || op.fromName || "",
+      expectedSha256: op.expectedSha256 || null,
+      sizeBytes: Number(op.sizeBytes || 0) || null,
+      keptDriveFileId: op.keptDriveFileId || null,
+      keptParentId: op.keptParentId || null,
+      keptRelPath: op.keptRelPath || null,
+      keptName: op.keptName || null,
+      keptRootId: op.keptRootId || null,
+      quarantineItemId: op.quarantineItemId || null,
+      targetRootId: op.targetRootId || null,
+      targetRootFolderId: op.targetRootFolderId || null,
+      targetRelDir: op.targetRelDir || null,
+      targetParentId: op.targetParentId || null,
+      targetRelPath: op.targetRelPath || null,
+      targetName: op.targetName || null,
+      previousParentId: op.previousParentId || null,
+      previousName: op.previousName || null,
+      restoreState: op.restoreState || null,
+      reasonCode: op.reasonCode || null,
+      reasonNote: op.reasonNote || null,
+      reason: op.reason || "",
+      requestedBy: op.requestedBy || null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ref = await this.db.collection("operations").add(doc);
+    this._recordWrites(1);
+    return { id: ref.id, ...doc };
+  }
+
+  async swapDuplicateOperation(op) {
+    const nextPayload = swapDuplicateOperationPayload(op);
+    const { id, ...fields } = nextPayload;
+    await this.db.collection("operations").doc(String(op.id)).set(fields, { merge: true });
+    this._recordWrites(1);
+    return { id: op.id, ...fields };
+  }
+
+  async updateOperationStatus(opId, status, extra = {}) {
+    const allowed = new Set(["pending", "approved", "cancelled"]);
+    if (!allowed.has(status)) {
+      throw new Error(`Invalid UI status transition: ${status}`);
+    }
+    const now = new Date().toISOString();
+    await this.db
+      .collection("operations")
+      .doc(opId)
+      .set(
+        {
+          status,
+          ...(status === "approved" ? { approvedAt: now } : {}),
+          ...extra,
           updatedAt: now,
         },
-      };
-      await this.db.collection("files").doc(driveFileId).set(payload, { merge: true });
-      this._recordWrites(1);
-      return payload;
-    }
-
-    async fetchDuplicates({ cursor = null, pageSize = 50 } = {}) {
-      let query = this.db
-        .collection("duplicateGroups")
-        .orderBy("extraBytes", "desc")
-        .limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
-    }
-
-    async fetchFindings({ state = "all", cursor = null, pageSize = 50 } = {}) {
-      let query = this.db.collection("findings");
-      if (state !== "all") {
-        query = query.where("state", "==", state);
-      }
-      query = query.orderBy("discoveredAt", "desc").limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
-    }
-
-    async fetchEvents({ eventType = "all", scanRunId = "", cursor = null, pageSize = 50 } = {}) {
-      let query = this.db.collection("scanEvents");
-      if (scanRunId) {
-        query = query.where("scanRunId", "==", scanRunId).orderBy("seq", "asc");
-      } else if (eventType !== "all") {
-        query = query.where("eventType", "==", eventType).orderBy("occurredAt", "desc");
-      } else {
-        query = query.orderBy("occurredAt", "desc");
-      }
-      query = query.limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
-    }
-
-    async fetchOperations({ status = "all", cursor = null, pageSize = 50 } = {}) {
-      let query = this.db.collection("operations");
-      if (status !== "all") {
-        query = query.where("status", "==", status).orderBy("createdAt", "asc");
-      } else {
-        query = query.orderBy("createdAt", "desc");
-      }
-      query = query.limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const snap = await query.get();
-      this._recordReads(snap.size);
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
-      return { items, nextCursor };
-    }
-
-    async queueOperation(op) {
-      const type = String(op.type || "").toLowerCase();
-      if (!SAFE_OP_TYPES.has(type)) {
-        throw new Error(`Unsupported or unsafe operation type: ${type}`);
-      }
-      const now = new Date().toISOString();
-      const doc = {
-        type,
-        status: op.status === "approved" ? "approved" : "pending",
-        driveFileId: String(op.driveFileId),
-        fromParentId: op.fromParentId || "",
-        fromRelPath: op.fromRelPath || "",
-        fromName: op.fromName || "",
-        expectedSha256: op.expectedSha256 || null,
-        targetParentId: op.targetParentId || null,
-        targetRelPath: op.targetRelPath || null,
-        targetName: op.targetName || null,
-        previousParentId: op.previousParentId || null,
-        previousName: op.previousName || null,
-        restoreState: op.restoreState || null,
-        reason: op.reason || "",
-        createdAt: now,
-        updatedAt: now,
-      };
-      const ref = await this.db.collection("operations").add(doc);
-      this._recordWrites(1);
-      return { id: ref.id, ...doc };
-    }
-
-    async updateOperationStatus(opId, status) {
-      const allowed = new Set(["pending", "approved", "cancelled"]);
-      if (!allowed.has(status)) {
-        throw new Error(`Invalid UI status transition: ${status}`);
-      }
-      await this.db.collection("operations").doc(opId).set(
-        { status, updatedAt: new Date().toISOString() },
         { merge: true }
       );
-      this._recordWrites(1);
+    this._recordWrites(1);
+  }
+
+  async bulkUpdateOperationStatus(opIds, status, approvedBy = null) {
+    const allowed = new Set(["pending", "approved", "cancelled"]);
+    if (!allowed.has(status)) throw new Error(`Invalid status: ${status}`);
+    const ids = Array.from(new Set((opIds || []).filter(Boolean)));
+    if (!ids.length) return 0;
+    const now = new Date().toISOString();
+    const items = ids.map((id) => ({
+      ref: this.db.collection("operations").doc(String(id)),
+      data: {
+        status,
+        ...(status === "approved" ? { approvedAt: now, approvedBy } : {}),
+        updatedAt: now,
+      },
+      merge: true,
+    }));
+    return this._commitBatchItems(items);
+  }
+
+  async fetchSampleForExport({ includeStaging = false, maxDocs = 500 } = {}) {
+    let query = this.db.collection("files").where("state", "==", "present");
+    if (!includeStaging) {
+      query = query.where("rootRole", "==", "canonical");
+    }
+    const [filesSnap, stacksSnap] = await Promise.all([
+      query.limit(maxDocs).get(),
+      this.db.collection("stacks").limit(200).get(),
+    ]);
+    this._recordReads(filesSnap.size + stacksSnap.size);
+    const files = filesSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const stacksById = {};
+    for (const s of stacksSnap.docs) {
+      stacksById[s.id] = { id: s.id, ...s.data() };
+    }
+    return { files, stacksById, truncated: filesSnap.size >= maxDocs };
+  }
+
+  async exportCurationSnapshot({ maxFiles = 2000 } = {}) {
+    const [pickedSnap, rejectedSnap, stacksSnap, tombSnap] = await Promise.all([
+      this.db.collection("files").where("pickStatus", "==", "pick").limit(maxFiles).get(),
+      this.db.collection("files").where("pickStatus", "==", "reject").limit(maxFiles).get(),
+      this.db.collection("stacks").limit(500).get(),
+      this.db.collection("tombstones").limit(2000).get(),
+    ]);
+    this._recordReads(pickedSnap.size + rejectedSnap.size + stacksSnap.size + tombSnap.size);
+
+    const fileMap = new Map();
+    for (const d of [...pickedSnap.docs, ...rejectedSnap.docs]) {
+      fileMap.set(d.id, { id: d.id, ...d.data() });
+    }
+    // Also include stacked members
+    const stacks = stacksSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const tombstones = tombSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+    return buildCurationBackupSnapshot({
+      files: Array.from(fileMap.values()),
+      stacks,
+      tombstones,
+    });
+  }
+
+  async importCurationSnapshot(snapshot) {
+    if (!snapshot || snapshot.schema !== "photo-gc-curation-v1") {
+      throw new Error("Unrecognized curation backup schema (expected 'photo-gc-curation-v1').");
+    }
+    const now = new Date().toISOString();
+    const batchItems = [];
+
+    for (const t of snapshot.tombstones || []) {
+      const sha = String(t.sha256 || t.id || "").trim().toLowerCase();
+      if (!sha) continue;
+      batchItems.push({
+        ref: this.db.collection("tombstones").doc(sha),
+        data: { ...t, sha256: sha, importedAt: now },
+        merge: true,
+      });
     }
 
-    /**
-     * Resolve a private Cloud Storage thumbnail URL for an image file.
-     * - Reads `thumbs/{sha256}.webp` directly when already generated (0 Function calls).
-     * - When `generateIfMissing` is true, invokes `getOrCreateThumbnail` in `us-west1`.
-     */
-    async getThumbnailUrl(file, { generateIfMissing = false } = {}) {
-      if (!this.storage || !file) return null;
-      const mimeType = String(file.mimeType || "");
-      if (mimeType && !mimeType.startsWith("image/")) return null;
-
-      const driveFileId = file.driveFileId || file.id;
-      const cachedPath = file.thumbStatus === "ready" && file.thumbPath ? file.thumbPath : null;
-      if (cachedPath && this.thumbUrlCache.has(cachedPath)) {
-        return { url: this.thumbUrlCache.get(cachedPath), thumbPath: cachedPath, cached: true };
-      }
-
-      if (cachedPath) {
-        try {
-          const url = await this.storage.ref(cachedPath).getDownloadURL();
-          this.thumbUrlCache.set(cachedPath, url);
-          return { url, thumbPath: cachedPath, cached: true };
-        } catch (_err) {
-          if (!generateIfMissing) return null;
-        }
-      }
-
-      if (!generateIfMissing || !this.functions || !driveFileId) return null;
-
-      const fn = this.functions.httpsCallable("getOrCreateThumbnail");
-      const res = await fn({ driveFileId });
-      const data = res && res.data ? res.data : {};
-      if (!data.thumbPath) {
-        throw new Error("Thumbnail function did not return a thumbPath.");
-      }
-
-      const url = await this.storage.ref(data.thumbPath).getDownloadURL();
-      this.thumbUrlCache.set(data.thumbPath, url);
-      return {
-        url,
-        thumbPath: data.thumbPath,
-        width: data.width || null,
-        height: data.height || null,
-        cached: Boolean(data.cached),
-      };
+    for (const st of snapshot.stacks || []) {
+      const sid = String(st.stackId || st.id || "").trim();
+      if (!sid) continue;
+      batchItems.push({
+        ref: this.db.collection("stacks").doc(sid),
+        data: { ...st, stackId: sid, updatedAt: now },
+        merge: true,
+      });
     }
 
-    /**
-     * Build zero-OAuth Google Drive preview & viewer URLs.
-     * Uses the user's normal Google browser session — requests NO Drive OAuth scopes.
-     */
-    getDriveUrls(driveFileId) {
-      const encoded = encodeURIComponent(driveFileId);
-      return {
-        previewUrl: `https://drive.google.com/file/d/${encoded}/preview`,
-        viewUrl: `https://drive.google.com/file/d/${encoded}/view`,
-      };
+    let matchedFiles = 0;
+    for (const cf of snapshot.curatedFiles || []) {
+      let targetId = null;
+      if (cf.driveFileId) {
+        const direct = await this.db.collection("files").doc(String(cf.driveFileId)).get();
+        this._recordReads(1);
+        if (direct.exists) targetId = direct.id;
+      }
+      if (!targetId && cf.sha256) {
+        const bySha = await this.db
+          .collection("files")
+          .where("sha256", "==", String(cf.sha256))
+          .limit(1)
+          .get();
+        this._recordReads(Math.max(1, bySha.size));
+        if (!bySha.empty) targetId = bySha.docs[0].id;
+      }
+      if (!targetId) continue;
+      matchedFiles += 1;
+      batchItems.push({
+        ref: this.db.collection("files").doc(targetId),
+        data: {
+          pickStatus: cf.pickStatus || "neutral",
+          rating: Number(cf.rating || 0),
+          stackId: cf.stackId || null,
+          isStackPrimary: Boolean(cf.isStackPrimary),
+          tags: Array.isArray(cf.tags) ? cf.tags : [],
+          categories: Array.isArray(cf.categories) ? cf.categories : [],
+          exportTargets: Array.isArray(cf.exportTargets) ? cf.exportTargets : [],
+          ...(cf.manual && Object.keys(cf.manual).length ? { manual: cf.manual } : {}),
+          curationUpdatedAt: now,
+        },
+        merge: true,
+      });
+    }
+
+    if (batchItems.length) {
+      await this._commitBatchItems(batchItems);
+    }
+    return {
+      matchedFiles,
+      stacksRestored: (snapshot.stacks || []).length,
+      tombstonesRestored: (snapshot.tombstones || []).length,
+    };
+  }
+
+  async getThumbnailUrlByPath(thumbPath) {
+    if (!this.storage || !thumbPath) return null;
+    if (this.thumbUrlCache.has(thumbPath)) {
+      return this.thumbUrlCache.get(thumbPath);
+    }
+    try {
+      const url = await this.storage.ref(thumbPath).getDownloadURL();
+      this.thumbUrlCache.set(thumbPath, url);
+      return url;
+    } catch (_err) {
+      return null;
     }
   }
 
-  global.PhotoGcCatalog = {
+  /**
+   * Resolve a private Cloud Storage thumbnail URL for an image file.
+   * - Reads `thumbs/{sha256}.webp` directly when already generated (0 Function calls).
+   * - When `generateIfMissing` is true, invokes `getOrCreateThumbnail` in `us-west1`.
+   */
+  async getThumbnailUrl(file, { generateIfMissing = false } = {}) {
+    if (!this.storage || !file) return null;
+    const mimeType = String(file.mimeType || "");
+    if (mimeType && !mimeType.startsWith("image/")) return null;
+
+    const driveFileId = file.driveFileId || file.id;
+    const cachedPath = file.thumbStatus === "ready" && file.thumbPath ? file.thumbPath : null;
+    if (cachedPath && this.thumbUrlCache.has(cachedPath)) {
+      return { url: this.thumbUrlCache.get(cachedPath), thumbPath: cachedPath, cached: true };
+    }
+
+    if (cachedPath) {
+      try {
+        const url = await this.storage.ref(cachedPath).getDownloadURL();
+        this.thumbUrlCache.set(cachedPath, url);
+        return { url: url, thumbPath: cachedPath, cached: true };
+      } catch (_err) {
+        if (!generateIfMissing) return null;
+      }
+    }
+
+    if (!generateIfMissing || !this.functions || !driveFileId) return null;
+
+    const fn = this.functions.httpsCallable("getOrCreateThumbnail");
+    const res = await fn({ driveFileId });
+    const data = res && res.data ? res.data : {};
+    if (!data.thumbPath) {
+      throw new Error("Thumbnail function did not return a thumbPath.");
+    }
+
+    const url = await this.storage.ref(data.thumbPath).getDownloadURL();
+    this.thumbUrlCache.set(data.thumbPath, url);
+    return {
+      url,
+      thumbPath: data.thumbPath,
+      width: data.width || null,
+      height: data.height || null,
+      cached: Boolean(data.cached),
+    };
+  }
+
+  getDriveUrls(driveFileId) {
+    const encoded = encodeURIComponent(driveFileId);
+    return {
+      previewUrl: `https://drive.google.com/file/d/${encoded}/preview`,
+      viewUrl: `https://drive.google.com/file/d/${encoded}/view`,
+    };
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.PhotoGcCatalog = {
     APP_VERSION,
     CatalogClient,
     formatBytes,
     formatTimestamp,
     parseTagList,
   };
-})(window);
+}

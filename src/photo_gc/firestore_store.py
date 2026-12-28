@@ -25,6 +25,7 @@ def save_local_state(path: Path, state: CatalogState) -> None:
         "findings": state.findings,
         "folders": state.folders,
         "duplicateGroups": state.duplicate_groups,
+        "tombstones": state.tombstones,
         "syncState": state.sync_state,
         "publicStats": state.public_stats,
     }
@@ -42,6 +43,7 @@ def load_local_state(path: Path) -> CatalogState:
         findings=dict(raw.get("findings") or {}),
         folders=dict(raw.get("folders") or {}),
         duplicate_groups=dict(raw.get("duplicateGroups") or {}),
+        tombstones=dict(raw.get("tombstones") or {}),
         sync_state=dict(raw.get("syncState") or {}),
         public_stats=dict(raw.get("publicStats") or {}),
     )
@@ -55,6 +57,7 @@ def apply_plan_to_state(state: CatalogState, plan: ScanPlan) -> CatalogState:
         findings={**state.findings, **plan.finding_upserts},
         folders={**state.folders, **plan.folder_upserts},
         duplicate_groups={**state.duplicate_groups, **plan.duplicate_group_upserts},
+        tombstones=dict(state.tombstones),
         sync_state=dict(plan.sync_state_update or state.sync_state),
         public_stats=dict(plan.stats_library or state.public_stats),
     )
@@ -136,6 +139,9 @@ class InMemoryCatalogStore:
             duplicate_groups={
                 k: dict(v) for k, v in self.collections.get("duplicateGroups", {}).items()
             },
+            tombstones={
+                k: dict(v) for k, v in self.collections.get("tombstones", {}).items()
+            },
             sync_state=dict(self.collections.get("syncState", {}).get(root_id) or {}),
             public_stats=dict(self.collections.get("stats", {}).get("library") or {}),
         )
@@ -209,6 +215,10 @@ class FirestoreCatalogStore:
             doc.id: doc.to_dict()
             for doc in self._db.collection("duplicateGroups").stream()
         }
+        tombstones = {
+            doc.id: doc.to_dict()
+            for doc in self._db.collection("tombstones").stream()
+        }
         sync_snap = self._db.collection("syncState").document(root_id).get()
         sync_state = sync_snap.to_dict() if sync_snap.exists else {}
         public_stats = self.load_public_stats()
@@ -218,6 +228,7 @@ class FirestoreCatalogStore:
             findings=findings,
             folders=folders,
             duplicate_groups=dup_groups,
+            tombstones=tombstones,
             sync_state=sync_state or {},
             public_stats=public_stats,
         )

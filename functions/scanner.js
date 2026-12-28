@@ -26,14 +26,27 @@ const DEFAULT_EXCLUDE_PATTERNS = [
   ".DS_Store",
   "Thumbs.db",
   "desktop.ini",
+  "@eaDir/**",
+  "#recycle/**",
+  "SYNOPHOTO_*",
   "_photo-gc/**",
   "_quarantine/**",
+  "_exports/**",
 ];
+
+const VALID_ROOT_ROLES = new Set(["canonical", "staging", "quarantine"]);
 
 const PUBLIC_STATS_ALLOWED_KEYS = new Set([
   "totalPhotos",
   "totalFiles",
   "missingFiles",
+  "canonicalFiles",
+  "stagingFiles",
+  "quarantinedFiles",
+  "purgedFiles",
+  "tombstoneCount",
+  "stackCount",
+  "exportableCount",
   "totalBytes",
   "totalFolders",
   "duplicateGroupCount",
@@ -220,10 +233,20 @@ function sortKeys(obj) {
   );
 }
 
-function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
+function computeFolderMap({
+  rootFolderId,
+  scanRootId = "",
+  rootRole = "staging",
+  observedFolders,
+  fileEntries,
+  now,
+}) {
+  const role = VALID_ROOT_ROLES.has(rootRole) ? rootRole : "staging";
   const folderMap = {};
   folderMap[rootFolderId] = {
     folderId: rootFolderId,
+    scanRootId,
+    rootRole: role,
     name: "root",
     parentId: "",
     relPath: "",
@@ -237,6 +260,8 @@ function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
   for (const item of observedFolders) {
     folderMap[item.id] = {
       folderId: item.id,
+      scanRootId,
+      rootRole: role,
       name: item.name || "",
       parentId: item.parentId || "",
       relPath: item.relPath || item.name || "",
@@ -273,12 +298,16 @@ function computeFolderMap({ rootFolderId, observedFolders, fileEntries, now }) {
 
 function computeCountsResult({
   rootFolderId,
+  scanRootId = "",
+  rootRole = "staging",
+  otherRootFolders = {},
   observedItems,
   excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
   existingStats = {},
   now,
-  scannerVersion = "0.8.0-fn",
+  scannerVersion = "1.1.0-fn",
 }) {
+  const role = VALID_ROOT_ROLES.has(rootRole) ? rootRole : "staging";
   const observedFolders = [];
   const fileEntries = [];
   let excluded = 0;
@@ -300,19 +329,67 @@ function computeCountsResult({
     }
   }
 
-  const folderMap = computeFolderMap({ rootFolderId, observedFolders, fileEntries, now });
-  const totalFiles = fileEntries.length;
-  const totalBytes = fileEntries.reduce((sum, f) => sum + f.sizeBytes, 0);
-  const totalFolders = Object.keys(folderMap).length;
+  const folderMap = computeFolderMap({
+    rootFolderId,
+    scanRootId,
+    rootRole: role,
+    observedFolders,
+    fileEntries,
+    now,
+  });
+  const combinedFolders = Object.assign({}, otherRootFolders || {}, folderMap);
+
+  let canonicalFiles = 0;
+  let canonicalBytes = 0;
+  let canonicalFolders = 0;
+  let stagingFiles = 0;
+  let stagingBytes = 0;
+  let nonQuarantineFolders = 0;
+
+  for (const f of Object.values(combinedFolders)) {
+    const fRole = f.rootRole || "staging";
+    const fDirect = Number(f.directFileCount || 0);
+    const fBytes = Number(f.directBytes != null ? f.directBytes : 0);
+    if (fRole === "canonical") {
+      canonicalFiles += fDirect;
+      canonicalBytes += fBytes;
+      canonicalFolders += 1;
+      nonQuarantineFolders += 1;
+    } else if (fRole !== "quarantine") {
+      stagingFiles += fDirect;
+      stagingBytes += fBytes;
+      nonQuarantineFolders += 1;
+    }
+  }
+
+  const useCanonical = canonicalFiles > 0;
+  const primaryFiles = useCanonical ? canonicalFiles : canonicalFiles + stagingFiles;
+  const primaryBytes = useCanonical
+    ? canonicalBytes || fileEntries.reduce((sum, f) => sum + f.sizeBytes, 0)
+    : Object.keys(otherRootFolders || {}).length > 0
+    ? canonicalBytes + stagingBytes
+    : fileEntries.reduce((sum, f) => sum + f.sizeBytes, 0);
+  const primaryFolders = useCanonical ? canonicalFolders : nonQuarantineFolders || Object.keys(folderMap).length;
+
+  const rootTotalFiles = fileEntries.length;
+  const rootTotalBytes = fileEntries.reduce((sum, f) => sum + f.sizeBytes, 0);
+  const rootTotalFolders = Object.keys(folderMap).length;
 
   const prev = existingStats || {};
-  const preservePhotoCount = prev.totalFiles === totalFiles && prev.totalPhotos != null;
+  const preservePhotoCount = prev.totalFiles === primaryFiles && prev.totalPhotos != null;
   const statsLibrary = {
-    totalPhotos: preservePhotoCount ? Number(prev.totalPhotos) : totalFiles,
-    totalFiles,
+    totalPhotos: preservePhotoCount ? Number(prev.totalPhotos) : primaryFiles,
+    totalFiles: primaryFiles,
     missingFiles: Number(prev.missingFiles || 0),
-    totalBytes,
-    totalFolders,
+    canonicalFiles,
+    stagingFiles,
+    quarantinedFiles: Number(prev.quarantinedFiles || 0),
+    purgedFiles: Number(prev.purgedFiles || 0),
+    tombstoneCount: Number(prev.tombstoneCount || 0),
+    stackCount: Number(prev.stackCount || 0),
+    exportableCount: Number(prev.exportableCount || 0),
+    totalBytes: primaryBytes,
+    totalFolders: primaryFolders,
     duplicateGroupCount: Number(prev.duplicateGroupCount || 0),
     duplicateExtraBytes: Number(prev.duplicateExtraBytes || 0),
     findingsCount: Number(prev.findingsCount || 0),
@@ -334,9 +411,11 @@ function computeCountsResult({
     folderMap,
     statsLibrary,
     summary: {
-      totalFiles,
-      totalFolders,
-      totalBytes,
+      totalFiles: rootTotalFiles,
+      totalFolders: rootTotalFolders,
+      totalBytes: rootTotalBytes,
+      canonicalFiles,
+      stagingFiles,
       excluded,
     },
   };
@@ -353,7 +432,13 @@ function computeDuplicateGroups(fileRecords, now) {
   const groups = {};
   for (const [sha, recs] of Array.from(byHash.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
     if (recs.length < 2) continue;
-    const ordered = recs.slice().sort((a, b) => String(a.driveFileId).localeCompare(String(b.driveFileId)));
+    // Prefer canonical copies first so duplicate review keeps Curated and quarantines RAW.
+    const ordered = recs.slice().sort((a, b) => {
+      const ra = a.rootRole === "canonical" ? 0 : 1;
+      const rb = b.rootRole === "canonical" ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return String(a.driveFileId).localeCompare(String(b.driveFileId));
+    });
     const exifTimes = new Set(
       ordered
         .filter((r) => r.takenAtSource === "exif" && r.takenAt)
@@ -363,7 +448,24 @@ function computeDuplicateGroups(fileRecords, now) {
     const extraBytes = ordered.slice(1).reduce((s, r) => s + Number(r.sizeBytes || 0), 0);
     groups[sha] = {
       sha256: sha,
+      keptFileId: ordered[0].driveFileId,
+      keptRelPath: ordered[0].relPath || ordered[0].name || "",
+      keptRootRole: ordered[0].rootRole || "staging",
       fileIds: ordered.map((r) => r.driveFileId),
+      filesMeta: ordered.map((r) => ({
+        driveFileId: r.driveFileId,
+        relPath: r.relPath || r.name || "",
+        name: r.name || "",
+        parentId: r.parentId || "",
+        scanRootId: r.scanRootId || "primary",
+        rootRole: r.rootRole || "staging",
+        sizeBytes: Number(r.sizeBytes || 0),
+        takenAt: r.takenAt || null,
+        width: r.width || null,
+        height: r.height || null,
+        thumbPath: r.thumbPath || null,
+        thumbStatus: r.thumbStatus || null,
+      })),
       photoIds: Array.from(new Set(ordered.map((r) => String(r.photoId || r.driveFileId)))).sort(),
       count: ordered.length,
       sizeBytes,
@@ -540,8 +642,27 @@ function aggregateStatsFromFolders({
   existingStats = {},
   now,
   scanMode = "full",
-  scannerVersion = "0.9.0-fn",
+  scannerVersion = "1.1.0-fn",
 }) {
+  const allFolders = Object.values(folderMap || {});
+  const canonicalFolders = allFolders.filter((f) => f.rootRole === "canonical");
+  const stagingFolders = allFolders.filter(
+    (f) => f.rootRole !== "canonical" && f.rootRole !== "quarantine"
+  );
+
+  const countFilesIn = (list) =>
+    list.reduce((sum, f) => {
+      if (f.directSummary && typeof f.directSummary === "object") {
+        return sum + Number(f.directSummary.files || 0);
+      }
+      return sum + Number(f.directFileCount || 0);
+    }, 0);
+
+  const canonicalFiles = countFilesIn(canonicalFolders);
+  const stagingFiles = countFilesIn(stagingFolders);
+  // ADR-0008: When canonical files exist, primary stats reflect canonical only.
+  const activeFolders = canonicalFiles > 0 ? canonicalFolders : [...canonicalFolders, ...stagingFolders];
+
   const byYear = {};
   const byMime = {};
   const byExt = {};
@@ -552,8 +673,7 @@ function aggregateStatsFromFolders({
   let findingsCount = 0;
   let hasAnyDirectSummary = false;
 
-  const folders = Object.values(folderMap || {});
-  for (const f of folders) {
+  for (const f of activeFolders) {
     const ds = f.directSummary;
     if (ds && typeof ds === "object") {
       hasAnyDirectSummary = true;
@@ -576,8 +696,15 @@ function aggregateStatsFromFolders({
     totalPhotos: totalFiles,
     totalFiles,
     missingFiles: Number(prev.missingFiles || 0),
+    canonicalFiles,
+    stagingFiles,
+    quarantinedFiles: Number(prev.quarantinedFiles || 0),
+    purgedFiles: Number(prev.purgedFiles || 0),
+    tombstoneCount: Number(prev.tombstoneCount || 0),
+    stackCount: Number(prev.stackCount || 0),
+    exportableCount: Number(prev.exportableCount || 0),
     totalBytes,
-    totalFolders: folders.length,
+    totalFolders: activeFolders.length,
     duplicateGroupCount: Number(prev.duplicateGroupCount || 0),
     duplicateExtraBytes: Number(prev.duplicateExtraBytes || 0),
     findingsCount: hasAnyDirectSummary ? findingsCount : Number(prev.findingsCount || 0),
@@ -597,14 +724,127 @@ function aggregateStatsFromFolders({
   return doc;
 }
 
+function resolveTombstoneMatch(sha256, tombstonesMap) {
+  if (!sha256 || !tombstonesMap) return null;
+  const key = String(sha256).toLowerCase();
+  const tomb = tombstonesMap[key] || tombstonesMap[sha256];
+  if (!tomb) return null;
+  const origins = Array.isArray(tomb.origins) ? tomb.origins : [];
+  const firstOrigin = origins[0] && typeof origins[0] === "object" ? origins[0] : {};
+  return {
+    sha256: key,
+    deletedAt: tomb.deletedAt || null,
+    reasonCode: tomb.reasonCode || null,
+    reasonNote: tomb.reasonNote || null,
+    originalRelPath: firstOrigin.relPath || tomb.originalRelPath || null,
+  };
+}
+
+function detectBurstProposalsFromRecords(
+  fileRecords,
+  { windowSeconds = 3, minSize = 3, dismissedKeys = new Set(), now = new Date().toISOString() } = {}
+) {
+  const byPhoto = new Map();
+  for (const rec of Object.values(fileRecords || {})) {
+    if (!rec || rec.state !== "present" || rec.stackId) continue;
+    if (String(rec.mimeType || "").startsWith("video/")) continue;
+    const pid = String(rec.photoId || rec.driveFileId || "");
+    if (!pid) continue;
+    if (!byPhoto.has(pid)) {
+      byPhoto.set(pid, rec);
+    }
+  }
+
+  const timed = [];
+  for (const [pid, rec] of byPhoto.entries()) {
+    const cam = String(rec.cameraModel || "").trim();
+    const takenRaw = (rec.manual && rec.manual.takenAt) || rec.takenAt || "";
+    if (!cam || !takenRaw) continue;
+    const ms = Date.parse(takenRaw.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(takenRaw) ? takenRaw : `${takenRaw}Z`);
+    if (Number.isNaN(ms)) continue;
+    timed.push({ ms, pid, takenRaw, cam, rec });
+  }
+
+  timed.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.pid.localeCompare(b.pid)));
+
+  const groups = [];
+  let cur = [];
+  for (const entry of timed) {
+    if (!cur.length) {
+      cur = [entry];
+      continue;
+    }
+    const prev = cur[cur.length - 1];
+    const gapSec = (entry.ms - prev.ms) / 1000;
+    if (entry.cam === prev.cam && gapSec >= 0 && gapSec <= windowSeconds) {
+      cur.push(entry);
+    } else {
+      if (cur.length >= minSize) groups.push(cur);
+      cur = [entry];
+    }
+  }
+  if (cur.length >= minSize) groups.push(cur);
+
+  const proposals = [];
+  for (const burst of groups) {
+    const photoIds = burst.map((b) => b.pid);
+    const fileIds = burst.map((b) => String(b.rec.driveFileId || b.pid));
+    const dedupeKey = crypto
+      .createHash("sha256")
+      .update(`burst::${photoIds.slice().sort().join(",")}`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+    if (dismissedKeys && dismissedKeys.has(dedupeKey)) continue;
+
+    let bestIdx = 0;
+    let bestScore = [-1, -1, 0];
+    for (let i = 0; i < burst.length; i++) {
+      const r = burst[i].rec;
+      const sc = [r.pickStatus === "pick" ? 1 : 0, Number(r.rating || 0), Number(r.sizeBytes || 0)];
+      if (
+        sc[0] > bestScore[0] ||
+        (sc[0] === bestScore[0] && sc[1] > bestScore[1]) ||
+        (sc[0] === bestScore[0] && sc[1] === bestScore[1] && sc[2] > bestScore[2])
+      ) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+    }
+
+    const startIso = burst[0].takenRaw;
+    const endIso = burst[burst.length - 1].takenRaw;
+    const cam = burst[0].cam;
+    proposals.push({
+      proposalId: `prop_burst_${dedupeKey}`,
+      type: "burst_stack",
+      status: "pending",
+      dedupeKey,
+      confidence: 0.9,
+      label: `Burst — ${startIso.slice(0, 19).replace("T", " ")} (${burst.length} shots)`,
+      reason: `${burst.length} rapid shots from ${cam} within ${windowSeconds}s intervals; keep all in canonical archive and pick 1 for cloud export.`,
+      recommendedPrimaryPhotoId: photoIds[bestIdx],
+      memberPhotoIds: photoIds,
+      memberFileIds: fileIds,
+      cameraModel: cam,
+      capturedStartAt: startIso,
+      capturedEndAt: endIso,
+      createdAt: now,
+    });
+  }
+  return proposals;
+}
+
 function computeCountsFromBulkListing({
   rootFolderId,
+  scanRootId = "",
+  rootRole = "staging",
+  otherRootFolders = {},
   allFolders,
   allFiles,
   excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
   existingStats = {},
   now,
-  scannerVersion = "0.9.1-fn",
+  scannerVersion = "1.1.0-fn",
 }) {
   // Index children folders by parentId so we can strictly BFS from rootFolderId.
   const childFoldersByParent = new Map();
@@ -675,6 +915,9 @@ function computeCountsFromBulkListing({
 
   const res = computeCountsResult({
     rootFolderId,
+    scanRootId,
+    rootRole,
+    otherRootFolders,
     observedItems,
     excludePatterns,
     existingStats,
@@ -714,6 +957,7 @@ module.exports = {
   GOOGLE_NATIVE_MIME_PREFIX,
   DEFAULT_SUPPORTED_EXTENSIONS,
   DEFAULT_EXCLUDE_PATTERNS,
+  VALID_ROOT_ROLES,
   PUBLIC_STATS_ALLOWED_KEYS,
   COUNTS_FILE_FIELDS,
   FULL_FILE_FIELDS,
@@ -734,5 +978,7 @@ module.exports = {
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveTombstoneMatch,
+  detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,
 };

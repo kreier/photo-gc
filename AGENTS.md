@@ -13,16 +13,22 @@ Instructions and architectural guardrails for AI coding agents working in `photo
    - Keep Spark-tier quota discipline to minimize cost: pre-aggregate `stats/library` (1 read per public visit), paginate authenticated queries (`limit(50)` + `startAfter`), lazily materialize `photos/{photoId}`, and configure GCP billing budget alerts.
    - Bulk historical Drive indexing and thumbnail backfills run outside Cloud Functions (via `src/photo_gc/` CLI scripts or future Cloud Run jobs) to avoid unnecessary cold starts; Cloud Functions handle incremental / on-demand thumbnail generation and authenticated server-side Drive access.
 
-2. **Google Drive Access Model**
-   - **Service Account (Phase 1+)**: A dedicated Google Cloud Service Account is granted access to the root photo folder and its subfolders in Google Drive. Use it for read-only indexing, metadata extraction, and supported operations.
-   - **Dedicated Sync Account (`kreier.sync@gmail.com`, Phase 2+)**: Personal Google Drive folders impose ownership and 0 GB quota limits on service accounts. Operations that service accounts cannot perform (e.g., creating new files, certain cross-folder moves, or ownership-restricted writes) will use OAuth2 credentials for `kreier.sync@gmail.com`.
+2. **Google Drive Access & Multi-Zone Canonical Model ([ADR-0002](docs/adr/0002-google-drive-service-account-and-sync-account.md), [ADR-0008](docs/adr/0008-canonical-archive-quarantine-and-tombstone-ledger.md))**
+   - **Service Account (Phase 1+)**: Granted read-only access to the Drive photo roots for indexing, metadata extraction, and WebP thumbnail generation.
+   - **Dedicated Sync Account (`kreier.sync@gmail.com`, Phase 2+)**: Used via OAuth2 for Drive folder moves (`promote`, `quarantine`, `revert`, and two-stage `purge_quarantined` into `_quarantine/_to_purge/`).
+   - **Three Zones (`scanRoots/{rootId}.role`)**: `canonical` (Curated `/photo` folder synced with Synology DS216+II — byte-immutable originals, single origin of truth), `staging` (`RAW` intake folder with frozen `raw/ds216`), and `quarantine` (`_quarantine/`, outside NAS sync).
+   - **Tombstone Memory**: Direct single-step deletion is forbidden. Approved two-stage purges commit `tombstones/{sha256}` (retaining `thumbs/{sha256}.webp`, original paths, timestamp, and reason) before moving files to `_quarantine/_to_purge/`.
 
-3. **Public vs. Authenticated Surface**
+3. **Burst Stacks & Selective Cloud Export ([ADR-0009](docs/adr/0009-burst-stacks-curation-and-cloud-photo-export.md))**
+   - Keep `Photo` (`photoId`) strictly for a single exposure (e.g. RAW+JPEG pair); group multi-shot camera bursts under `stacks/{stackId}` (`Stack → Photo → File → FileVersion`) so all 8 burst frames stay archived in `canonical` while only the picked winner exports to iCloud Photos / Google Photos.
+   - Keep the frontend in `public/js/` as **zero-build native ES modules** (`curation.js`, `catalog.js`, `lightbox.js`, `app.js`).
+
+4. **Public vs. Authenticated Surface**
    - **Unauthenticated (`photo-gc.web.app`)**: Shows only pre-aggregated library statistics (total count, storage size, year/folder breakdown, last sync timestamp) from `stats/library` (1 Firestore read per visit).
    - **Authenticated (Firebase Auth + email allowlist)**: Unlocks photo library browsing, filtering, categorization, tagging, and queuing/executing organize & move operations.
    - Never expose individual file IDs, filenames, paths, or thumbnails to unauthenticated users in `firestore.rules`.
 
-4. **Security & Secrets**
+5. **Security & Secrets**
    - Never commit service account JSON keys, OAuth `credentials.json`, `token.json`, `.env` files, or private catalog exports (`*.db`, `*.sqlite`, `catalog*.json`).
    - Keep `firestore.rules` (and future `storage.rules` for `thumbs/{sha256}.webp`) strict: public read is allowed **only** on `stats/library`. Private metadata (including exact GPS coordinates, thumbnails, and `syncState`) must stay strictly behind the authorized email allowlist.
 

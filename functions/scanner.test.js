@@ -14,6 +14,8 @@ const {
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveTombstoneMatch,
+  detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
@@ -217,4 +219,131 @@ test("computeCountsFromBulkListing scopes strictly to rootFolderId and excludes 
   assert.equal(folderMap.root.totalBytes, 3000);
   assert.equal(statsLibrary.byYear["2025"], 42);
   assertPublicStatsSafe(statsLibrary);
+});
+
+test("ADR-0008: excludes Synology @eaDir/#recycle, scopes stats to canonical, and matches tombstones", () => {
+  const synoThumb = {
+    id: "syn1",
+    name: "SYNOPHOTO_THUMB_M.jpg",
+    relPath: "2024/@eaDir/IMG_1.jpg/SYNOPHOTO_THUMB_M.jpg",
+    mimeType: "image/jpeg",
+    sha256Checksum: "1".repeat(64),
+  };
+  assert.equal(classifyDriveItem(synoThumb).kind, "excluded");
+
+  const tombSha = "c".repeat(64);
+  const match = resolveTombstoneMatch(tombSha.toUpperCase(), {
+    [tombSha]: {
+      deletedAt: "2026-12-27T18:00:00Z",
+      reasonCode: "quality_reject",
+      origins: [{ relPath: "raw/ds216/blurry.jpg" }],
+    },
+  });
+  assert.equal(match.reasonCode, "quality_reject");
+  assert.equal(match.originalRelPath, "raw/ds216/blurry.jpg");
+  assert.equal(resolveTombstoneMatch("f".repeat(64), {}), null);
+
+  // Canonical-first public stats prevent double-counting RAW + Curated
+  const folderMap = {
+    raw_dir: {
+      folderId: "raw_dir",
+      scanRootId: "primary",
+      rootRole: "staging",
+      directFileCount: 100,
+      directBytes: 500000,
+      directSummary: { files: 100, bytes: 500000, hasGpsCount: 20, findingsCount: 0, byYear: { "2020": 100 }, byMimeType: {}, byExtension: {}, byCamera: {} },
+    },
+    cur_dir: {
+      folderId: "cur_dir",
+      scanRootId: "curated",
+      rootRole: "canonical",
+      directFileCount: 25,
+      directBytes: 125000,
+      directSummary: { files: 25, bytes: 125000, hasGpsCount: 10, findingsCount: 0, byYear: { "2024": 25 }, byMimeType: {}, byExtension: {}, byCamera: {} },
+    },
+  };
+  const stats = aggregateStatsFromFolders({
+    folderMap,
+    existingStats: { tombstoneCount: 4 },
+    now: "2026-12-27T18:30:00Z",
+  });
+  assertPublicStatsSafe(stats);
+  assert.equal(stats.totalFiles, 25);
+  assert.equal(stats.canonicalFiles, 25);
+  assert.equal(stats.stagingFiles, 100);
+  assert.equal(stats.tombstoneCount, 4);
+  assert.deepEqual(stats.byYear, { "2024": 25 });
+
+  // Duplicate groups order canonical copies first (kept) and staging copies second (quarantine candidate)
+  const dups = computeDuplicateGroups(
+    {
+      z_raw: { driveFileId: "a_raw", rootRole: "staging", relPath: "raw/a.jpg", state: "present", sha256: "d".repeat(64), sizeBytes: 500 },
+      z_cur: { driveFileId: "z_cur", rootRole: "canonical", relPath: "2024/a.jpg", state: "present", sha256: "d".repeat(64), sizeBytes: 500 },
+    },
+    "2026-12-27T18:30:00Z"
+  );
+  assert.equal(dups["d".repeat(64)].keptFileId, "z_cur");
+  assert.equal(dups["d".repeat(64)].fileIds[1], "a_raw");
+});
+
+test("ADR-0009: burst proposal detector and zero-build ES module export evaluator", async () => {
+  const records = {};
+  for (let i = 1; i <= 8; i++) {
+    records[`b${i}`] = {
+      driveFileId: `b${i}`,
+      photoId: `b${i}`,
+      rootRole: "canonical",
+      state: "present",
+      mimeType: "image/jpeg",
+      ext: "jpg",
+      sizeBytes: 2000000 + i * 1000,
+      cameraModel: "Sony ILCE-7M4",
+      takenAt: `2026-07-01T12:00:0${Math.floor(i / 2)}Z`,
+      rating: 4,
+      pickStatus: i === 5 ? "pick" : "neutral",
+    };
+  }
+  const props = detectBurstProposalsFromRecords(records, { windowSeconds: 3, minSize: 3 });
+  assert.equal(props.length, 1);
+  assert.equal(props[0].recommendedPrimaryPhotoId, "b5");
+  assert.equal(
+    detectBurstProposalsFromRecords(records, { dismissedKeys: new Set([props[0].dedupeKey]) }).length,
+    0
+  );
+
+  // Dynamically import the zero-build browser ES module `public/js/curation.js`
+  const curation = await import("../public/js/curation.js");
+  const filesList = Object.values(records).map((r) => ({
+    ...r,
+    stackId: "stack_burst_1",
+    isStackPrimary: r.driveFileId === "b5",
+  }));
+
+  const collapsed = curation.collapseBurstStacksForGrid(filesList, { collapseStacks: true });
+  assert.equal(collapsed.visibleItems.length, 1);
+  assert.equal(collapsed.visibleItems[0].driveFileId, "b5");
+  assert.equal(collapsed.stackCountsById.stack_burst_1, 8);
+
+  const exportManifest = curation.evaluateExportSubset(filesList, {
+    profileId: "icloud",
+    target: "icloud",
+    requireCanonical: true,
+    minRating: 3,
+    collapseStacks: true,
+  });
+  assert.equal(exportManifest.summary.candidatePhotos, 8);
+  assert.equal(exportManifest.summary.suppressedBurstFrames, 7);
+  assert.equal(exportManifest.summary.exportedPhotos, 1);
+  assert.equal(exportManifest.items[0].selectedDriveFileId, "b5");
+
+  const swapped = curation.swapDuplicateOperationPayload({
+    type: "quarantine",
+    status: "pending",
+    driveFileId: "raw_1",
+    fromRelPath: "raw/img.jpg",
+    keptDriveFileId: "cur_1",
+    keptRelPath: "2026/img.jpg",
+  });
+  assert.equal(swapped.driveFileId, "cur_1");
+  assert.equal(swapped.keptDriveFileId, "raw_1");
 });

@@ -84,6 +84,36 @@ service cloud.firestore {
       allow read, write: if isAuthorizedUser();
     }
 
+    // ADR-0008: Quarantine inventory and eternal deletion tombstone ledger.
+    match /quarantineItems/{itemId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /tombstones/{sha256} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    // ADR-0009: Burst/series stacks, non-authoritative proposals, virtual collections & exports.
+    match /stacks/{stackId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /proposals/{proposalId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /collections/{collectionId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /exportProfiles/{profileId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /exportItems/{exportItemId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
     // Legacy queued scan requests (routine scans now run directly in Cloud Functions).
     match /scanRequests/{requestId} {
       allow read, write: if isAuthorizedUser();

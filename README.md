@@ -40,7 +40,9 @@ See the [Architecture Decision Records](docs/adr/README.md) and the [Project Doc
 │       ├── 0004-firestore-data-model-for-100k-photos.md
 │       ├── 0005-photo-file-version-firestore-model.md
 │       ├── 0006-drive-metadata-and-preview-access.md
-│       └── 0007-firebase-blaze-plan-and-thumbnail-pipeline.md
+│       ├── 0007-firebase-blaze-plan-and-thumbnail-pipeline.md
+│       ├── 0008-canonical-archive-quarantine-and-tombstone-ledger.md
+│       └── 0009-burst-stacks-curation-and-cloud-photo-export.md
 ├── functions/                  # Node.js 24 Cloud Functions (sharp WebP thumbnails + backfill)
 ├── src/photo_gc/               # Python Google Drive indexer, scan queue & safe ops worker
 ├── tests/                      # Synthetic unittest suite (no real Drive required)

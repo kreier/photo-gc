@@ -1,1492 +1,2725 @@
-(function () {
-  "use strict";
+/**
+ * photo-gc v1.1.0 Main Zero-Build ES Module Application
+ *
+ * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
+ * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
+ */
 
-  const { APP_VERSION, CatalogClient, formatBytes, formatTimestamp, parseTagList } = window.PhotoGcCatalog;
+import { CatalogClient } from "./catalog.js";
+import {
+  APP_VERSION,
+  DEFAULT_EXPORT_TAGS,
+  DELETE_REASONS,
+  collapseBurstStacksForGrid,
+  esc,
+  evaluateExportSubset,
+  formatBytes,
+  formatTimestamp,
+  normalizeCameraMap,
+  parseTagList,
+  sortMapDesc,
+  sortYearAsc,
+} from "./curation.js";
+import { PhotoLightbox } from "./lightbox.js";
 
-  function esc(val) {
-    return String(val ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
+function stateBadge(st) {
+  const s = String(st || "unknown").toLowerCase();
+  let cls = "muted";
+  if (
+    s === "present" ||
+    s === "completed" ||
+    s === "active" ||
+    s === "classified" ||
+    s === "approved" ||
+    s === "canonical"
+  ) {
+    cls = "ok";
+  } else if (
+    s === "partial" ||
+    s === "paused" ||
+    s === "current" ||
+    s === "quarantined" ||
+    s === "pending" ||
+    s === "running" ||
+    s === "staging"
+  ) {
+    cls = "warn";
+  } else if (
+    s === "missing" ||
+    s === "failed" ||
+    s === "trashed" ||
+    s === "cancelled" ||
+    s === "purged"
+  ) {
+    cls = "err";
   }
+  return `<span class="badge ${cls}">${esc(s)}</span>`;
+}
 
-  function stateBadge(state) {
-    const s = String(state || "unknown").toLowerCase();
-    let cls = "muted";
-    if (s === "present" || s === "completed" || s === "active" || s === "classified" || s === "approved") cls = "ok";
-    else if (s === "partial" || s === "paused" || s === "current" || s === "quarantined" || s === "pending" || s === "running") cls = "warn";
-    else if (s === "missing" || s === "failed" || s === "trashed" || s === "cancelled") cls = "err";
-    return `<span class="badge ${cls}">${esc(s)}</span>`;
+function roleBadge(role) {
+  const r = String(role || "staging").toLowerCase();
+  if (r === "canonical") return `<span class="badge ok">Curated</span>`;
+  if (r === "quarantine") return `<span class="badge warn">Quarantine</span>`;
+  return `<span class="badge info">RAW</span>`;
+}
+
+function renderBarChartHtml(
+  mapObj,
+  emptyText = "No data yet",
+  { cols = 1, labelClass = "", titles = null } = {}
+) {
+  const entries = Object.entries(mapObj || {});
+  if (!entries.length) {
+    return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
   }
+  const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
+  const listCls =
+    cols === 3 ? "bar-list cols-3" : cols === 2 ? "bar-list cols-2" : "bar-list";
+  const rowCls = labelClass ? `bar-row ${labelClass}` : "bar-row";
+  return `<div class="${listCls}">${entries
+    .map(([k, v]) => {
+      const count = Number(v) || 0;
+      const pct = Math.max(1, Math.round((count / maxVal) * 100));
+      const tip = titles && titles[k] ? titles[k].join(" / ") : k;
+      return `
+        <div class="${rowCls}">
+          <div class="bar-label" title="${esc(tip)}">${esc(k)}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          <div class="bar-count">${count.toLocaleString()}</div>
+        </div>`;
+    })
+    .join("")}</div>`;
+}
 
-  function shortenCameraName(name) {
-    let s = String(name || "");
-    // Strip Unicode replacement / non-printable control characters and trailing EXIF garbage.
-    const badIdx = s.search(/[\uFFFD\x00-\x1F\x7F]/);
-    if (badIdx >= 0) {
-      s = s.slice(0, badIdx);
-    }
-    s = s.replace(/\s+/g, " ").trim();
-    if (!s) return "unknown";
-
-    // Shorten verbose manufacturer prefixes (including truncated EXIF strings).
-    s = s.replace(/^CASIO\s+COMPUTER(?:\s+CO\.?,?\s*L(?:T(?:D\.?)?)?)?\s*/i, "CASIO ");
-    s = s.replace(/^PENTAX\s+Corporation\s*/i, "PENTAX ");
-    s = s.replace(/^OLYMPUS\s+(?:IMAGING\s+CORP\.?|OPTICAL\s+CO\.?,?\s*L(?:T(?:D\.?)?)?|CORPORATION)\s*/i, "OLYMPUS ");
-    s = s.replace(/^EASTMAN\s+KODAK\s+COMPANY\s*/i, "KODAK ");
-    s = s.replace(/^NIKON\s+CORPORATION\s*/i, "NIKON ");
-    s = s.replace(/^SANYO\s+Electric\s+Co\.?,?\s*Ltd\.?\s*/i, "SANYO ");
-    s = s.replace(/^samsung\b/i, "Samsung");
-    s = s.replace(/\s+/g, " ").trim();
-
-    // Collapse duplicated leading brand token (e.g., "PENTAX PENTAX Optio S" -> "PENTAX Optio S").
-    s = s.replace(/^([A-Za-z0-9-]+)\s+\1\b\s*/i, "$1 ");
-
-    return s.replace(/\s+/g, " ").trim() || "unknown";
+function renderColumnChartHtml(mapObj, emptyText = "No data yet", { clickable = false } = {}) {
+  const entries = Object.entries(mapObj || {});
+  if (!entries.length) {
+    return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
   }
+  const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
+  return `<div class="col-chart">${entries
+    .map(([k, v], idx) => {
+      const count = Number(v) || 0;
+      const pct = Math.max(2, Math.round((count / maxVal) * 100));
+      const yearNum = /^\d{4}$/.test(k) ? Number(k) : null;
+      const nextKey = idx < entries.length - 1 ? entries[idx + 1][0] : null;
+      const nextYearNum = nextKey && /^\d{4}$/.test(nextKey) ? Number(nextKey) : null;
 
-  function normalizeCameraMap(obj) {
-    const totals = {};
-    const displayNames = {};
-    const titles = {};
-    for (const [rawKey, rawVal] of Object.entries(obj || {})) {
-      const shortKey = shortenCameraName(rawKey) || rawKey;
-      const canonKey = shortKey.toLowerCase();
-      const val = Number(rawVal) || 0;
-      if (!displayNames[canonKey]) displayNames[canonKey] = shortKey;
-      totals[canonKey] = (totals[canonKey] || 0) + val;
-      if (!titles[canonKey]) titles[canonKey] = [];
-      if (!titles[canonKey].includes(rawKey)) titles[canonKey].push(rawKey);
-    }
-    const mergedMap = {};
-    const mergedTitles = {};
-    for (const [canonKey, val] of Object.entries(totals)) {
-      const label = displayNames[canonKey];
-      mergedMap[label] = val;
-      mergedTitles[label] = titles[canonKey];
-    }
-    return { map: sortMapDesc(mergedMap), titles: mergedTitles };
-  }
+      const showLabel = yearNum === null || yearNum < 1958 || yearNum % 2 === 0;
+      const hasGap = yearNum !== null && nextYearNum !== null && nextYearNum - yearNum > 1;
+      const cls = hasGap ? "col-item has-gap" : "col-item";
+      const jumpAttr = clickable && yearNum !== null ? `data-jump-year="${esc(k)}"` : "";
 
-  function renderBarChartHtml(mapObj, emptyText = "No data yet", { cols = 1, labelClass = "", titles = null } = {}) {
-    const entries = Object.entries(mapObj || {});
-    if (!entries.length) {
-      return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
-    }
-    const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
-    const listCls = cols === 3 ? "bar-list cols-3" : cols === 2 ? "bar-list cols-2" : "bar-list";
-    const rowCls = labelClass ? `bar-row ${labelClass}` : "bar-row";
-    return `<div class="${listCls}">${entries
-      .map(([k, v]) => {
-        const count = Number(v) || 0;
-        const pct = Math.max(1, Math.round((count / maxVal) * 100));
-        const tip = titles && titles[k] ? titles[k].join(" / ") : k;
-        return `
-          <div class="${rowCls}">
-            <div class="bar-label" title="${esc(tip)}">${esc(k)}</div>
-            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-            <div class="bar-count">${count.toLocaleString()}</div>
-          </div>`;
-      })
-      .join("")}</div>`;
-  }
+      return `
+        <div class="${cls}" ${jumpAttr} title="${esc(k)}: ${count.toLocaleString()}${clickable && yearNum ? " (click to browse year)" : ""}">
+          <div class="col-tooltip">${esc(k)}: ${count.toLocaleString()}</div>
+          <div class="col-count">${showLabel ? count.toLocaleString() : ""}</div>
+          <div class="col-track"><div class="col-fill" style="height:${pct}%"></div></div>
+          <div class="col-label">${showLabel ? esc(k) : ""}</div>
+        </div>`;
+    })
+    .join("")}</div>`;
+}
 
-  function renderColumnChartHtml(mapObj, emptyText = "No data yet") {
-    const entries = Object.entries(mapObj || {});
-    if (!entries.length) {
-      return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
-    }
-    const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
-    return `<div class="col-chart">${entries
-      .map(([k, v], idx) => {
-        const count = Number(v) || 0;
-        const pct = Math.max(2, Math.round((count / maxVal) * 100));
-        const yearNum = /^\d{4}$/.test(k) ? Number(k) : null;
-        const nextKey = idx < entries.length - 1 ? entries[idx + 1][0] : null;
-        const nextYearNum = nextKey && /^\d{4}$/.test(nextKey) ? Number(nextKey) : null;
+function renderSummaryChipsHtml(summary) {
+  if (!summary || typeof summary !== "object") return "";
+  const entries = Object.entries(summary);
+  if (!entries.length) return "";
+  return `<div class="summary-chips">${entries
+    .map(([k, v]) => {
+      const valText =
+        typeof v === "number"
+          ? v.toLocaleString()
+          : typeof v === "boolean"
+          ? String(v)
+          : String(v ?? "—");
+      return `<span class="summary-chip">${esc(k)}: <strong>${esc(valText)}</strong></span>`;
+    })
+    .join("")}</div>`;
+}
 
-        // Show labels on all pre-1958 years, "unknown", and even years from 1958 onward.
-        const showLabel = yearNum === null || yearNum < 1958 || yearNum % 2 === 0;
-        // Add extra spacing after early sparse years when there is a multi-year gap before the next column.
-        const hasGap = yearNum !== null && nextYearNum !== null && nextYearNum - yearNum > 1;
-        const cls = hasGap ? "col-item has-gap" : "col-item";
+function chartCountMeta(mapObj) {
+  const entries = Object.entries(mapObj || {});
+  const count = entries.length;
+  const total = entries.reduce((sum, [, v]) => sum + (Number(v) || 0), 0);
+  return { count, total };
+}
 
-        return `
-          <div class="${cls}" title="${esc(k)}: ${count.toLocaleString()}">
-            <div class="col-tooltip">${esc(k)}: ${count.toLocaleString()}</div>
-            <div class="col-count">${showLabel ? count.toLocaleString() : ""}</div>
-            <div class="col-track"><div class="col-fill" style="height:${pct}%"></div></div>
-            <div class="col-label">${showLabel ? esc(k) : ""}</div>
-          </div>`;
-      })
-      .join("")}</div>`;
-  }
-
-  function renderSummaryChipsHtml(summary) {
-    if (!summary || typeof summary !== "object") return "";
-    const entries = Object.entries(summary);
-    if (!entries.length) return "";
-    return `<div class="summary-chips">${entries
-      .map(([k, v]) => {
-        const valText =
-          typeof v === "number"
-            ? v.toLocaleString()
-            : typeof v === "boolean"
-            ? String(v)
-            : String(v ?? "—");
-        return `<span class="summary-chip">${esc(k)}: <strong>${esc(valText)}</strong></span>`;
-      })
-      .join("")}</div>`;
-  }
-
-  function chartCountMeta(mapObj) {
-    const entries = Object.entries(mapObj || {});
-    const count = entries.length;
-    const total = entries.reduce((sum, [, v]) => sum + (Number(v) || 0), 0);
-    return { count, total };
-  }
-
-  function renderChartHeadingHtml(label, mapObj) {
-    const { count, total } = chartCountMeta(mapObj);
-    const badge = count > 0
+function renderChartHeadingHtml(label, mapObj) {
+  const { count, total } = chartCountMeta(mapObj);
+  const badge =
+    count > 0
       ? `<span class="badge muted" title="${count.toLocaleString()} entries · ${total.toLocaleString()} files total">${count.toLocaleString()}</span>`
       : "";
-    return `<div class="section-heading"><span>${esc(label)}</span>${badge}</div>`;
-  }
+  return `<div class="section-heading"><span>${esc(label)}</span>${badge}</div>`;
+}
 
-  function setChartCountBadge(id, mapObj) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const { count, total } = chartCountMeta(mapObj);
-    if (count > 0) {
-      el.textContent = count.toLocaleString();
-      el.title = `${count.toLocaleString()} entries · ${total.toLocaleString()} files total`;
-      el.classList.remove("hidden");
-    } else {
-      el.classList.add("hidden");
+function setChartCountBadge(id, mapObj) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const { count, total } = chartCountMeta(mapObj);
+  if (count > 0) {
+    el.textContent = count.toLocaleString();
+    el.title = `${count.toLocaleString()} entries · ${total.toLocaleString()} files total`;
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+  }
+}
+
+function renderBarChart(containerId, mapObj, emptyText = "No data yet", options = {}) {
+  const el = document.getElementById(containerId);
+  if (el) el.innerHTML = renderBarChartHtml(mapObj, emptyText, options);
+}
+
+function hasYearData(stats) {
+  const years = Object.keys(stats?.byYear || {}).filter((y) => y && y !== "unknown");
+  return years.length > 0;
+}
+
+function downloadJsonFile(filename, dataObj) {
+  const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// --- Theme initialization (Light / Dark mode inspired by kreier/bilder) ---
+function initTheme() {
+  const themeBtn = document.getElementById("themeBtn");
+  let current = "dark";
+  try {
+    const saved = localStorage.getItem("photo-gc-theme");
+    if (saved === "light" || saved === "dark") current = saved;
+  } catch (_e) {}
+
+  const applyTheme = (mode) => {
+    current = mode === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = current;
+    if (themeBtn) {
+      themeBtn.textContent = current === "dark" ? "☀ Light" : "☾ Dark";
     }
+    try {
+      localStorage.setItem("photo-gc-theme", current);
+    } catch (_e) {}
+  };
+
+  applyTheme(current);
+  themeBtn?.addEventListener("click", () => {
+    applyTheme(current === "dark" ? "light" : "dark");
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initTheme();
+
+  const appVersionEl = document.getElementById("appVersion");
+  const footerVersionEl = document.getElementById("footerVersion");
+  if (appVersionEl) appVersionEl.textContent = `v${APP_VERSION}`;
+  if (footerVersionEl) footerVersionEl.textContent = `photo-gc v${APP_VERSION}`;
+
+  const authBtn = document.getElementById("authBtn");
+  const userEmailEl = document.getElementById("userEmail");
+  const publicDashboard = document.getElementById("publicDashboard");
+  const statsBanner = document.getElementById("statsBanner");
+  const authNotice = document.getElementById("authNotice");
+  const workspace = document.getElementById("workspace");
+  const viewContent = document.getElementById("viewContent");
+  const reviewBadge = document.getElementById("reviewBadge");
+  const scanNotice = document.getElementById("scanNotice");
+  const scanProgressCard = document.getElementById("scanProgressCard");
+  const scanProgressTitle = document.getElementById("scanProgressTitle");
+  const scanProgressPct = document.getElementById("scanProgressPct");
+  const scanProgressBar = document.getElementById("scanProgressBar");
+  const scanProgressMsg = document.getElementById("scanProgressMsg");
+  const activeScanRootSelect = document.getElementById("activeScanRootSelect");
+  const btnQuickRefresh = document.getElementById("btnQuickRefresh");
+  const btnQuickCounts = document.getElementById("btnQuickCounts");
+  const btnQuickFull = document.getElementById("btnQuickFull");
+  const drawerBackdrop = document.getElementById("drawerBackdrop");
+  const drawerTitle = document.getElementById("drawerTitle");
+  const drawerBody = document.getElementById("drawerBody");
+  const drawerClose = document.getElementById("drawerClose");
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
 
-  function renderBarChart(containerId, mapObj, emptyText = "No data yet", options = {}) {
-    const el = document.getElementById(containerId);
-    if (el) el.innerHTML = renderBarChartHtml(mapObj, emptyText, options);
+  if (typeof firebase === "undefined") {
+    statsBanner.className = "banner warn";
+    statsBanner.textContent =
+      "Firebase SDK not loaded. Open via photo-gc.web.app or `firebase serve`.";
+    return;
   }
 
-  function sortMapDesc(obj) {
-    return Object.fromEntries(
-      Object.entries(obj || {}).sort((a, b) => Number(b[1]) - Number(a[1]))
-    );
-  }
-
-  function sortYearAsc(obj) {
-    return Object.fromEntries(
-      Object.entries(obj || {}).sort((a, b) => {
-        if (a[0] === "unknown") return 1;
-        if (b[0] === "unknown") return -1;
-        return a[0].localeCompare(b[0]);
-      })
-    );
-  }
-
-  function hasYearData(stats) {
-    const years = Object.keys(stats?.byYear || {}).filter((y) => y && y !== "unknown");
-    return years.length > 0;
-  }
-
-  document.addEventListener("DOMContentLoaded", () => {
-    const appVersionEl = document.getElementById("appVersion");
-    const footerVersionEl = document.getElementById("footerVersion");
-    if (appVersionEl) appVersionEl.textContent = `v${APP_VERSION}`;
-    if (footerVersionEl) footerVersionEl.textContent = `photo-gc v${APP_VERSION}`;
-
-    const authBtn = document.getElementById("authBtn");
-    const userEmailEl = document.getElementById("userEmail");
-    const publicDashboard = document.getElementById("publicDashboard");
-    const statsBanner = document.getElementById("statsBanner");
-    const authNotice = document.getElementById("authNotice");
-    const workspace = document.getElementById("workspace");
-    const viewContent = document.getElementById("viewContent");
-    const reviewBadge = document.getElementById("reviewBadge");
-    const scanNotice = document.getElementById("scanNotice");
-    const scanProgressCard = document.getElementById("scanProgressCard");
-    const scanProgressTitle = document.getElementById("scanProgressTitle");
-    const scanProgressPct = document.getElementById("scanProgressPct");
-    const scanProgressBar = document.getElementById("scanProgressBar");
-    const scanProgressMsg = document.getElementById("scanProgressMsg");
-    const btnQuickRefresh = document.getElementById("btnQuickRefresh");
-    const btnQuickCounts = document.getElementById("btnQuickCounts");
-    const btnQuickFull = document.getElementById("btnQuickFull");
-    const drawerBackdrop = document.getElementById("drawerBackdrop");
-    const drawerTitle = document.getElementById("drawerTitle");
-    const drawerBody = document.getElementById("drawerBody");
-    const drawerClose = document.getElementById("drawerClose");
-
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
-
-    if (typeof firebase === "undefined") {
-      statsBanner.className = "banner warn";
-      statsBanner.textContent =
-        "Firebase SDK not loaded. Open via photo-gc.web.app or `firebase serve`.";
-      return;
-    }
-
-    const auth = firebase.auth();
-    const db = firebase.firestore();
-    const storage = typeof firebase.storage === "function" ? firebase.storage() : null;
-    const functions = typeof firebase.app().functions === "function"
+  const auth = firebase.auth();
+  const db = firebase.firestore();
+  const storage = typeof firebase.storage === "function" ? firebase.storage() : null;
+  const functions =
+    typeof firebase.app().functions === "function"
       ? firebase.app().functions("us-west1")
       : null;
 
-    const usage = { reads: 0, writes: 0 };
-    const catalog = new CatalogClient(
-      db,
-      (reads, writes) => {
-        usage.reads = reads;
-        usage.writes = writes;
-        const sysUsage = document.getElementById("sysSessionUsage");
-        if (sysUsage) {
-          sysUsage.textContent =
-            `${reads} read${reads === 1 ? "" : "s"} · ${writes} write${writes === 1 ? "" : "s"}`;
+  const usage = { reads: 0, writes: 0 };
+  const catalog = new CatalogClient(
+    db,
+    (reads, writes) => {
+      usage.reads = reads;
+      usage.writes = writes;
+      const sysUsage = document.getElementById("sysSessionUsage");
+      if (sysUsage) {
+        sysUsage.textContent = `${reads} read${reads === 1 ? "" : "s"} · ${writes} write${writes === 1 ? "" : "s"}`;
+      }
+    },
+    { storage, functions }
+  );
+
+  const state = {
+    authorized: false,
+    activeTab: "library",
+    reviewSubTab: "duplicates",
+    systemSubTab: "scans",
+    activeScanRootId: "primary",
+    stats: null,
+    dbStats: null,
+    thumbAutoRunning: false,
+    thumbStopRequested: false,
+    folders: [],
+    roots: [],
+    runs: [],
+    activeScanUnsub: null,
+    scanInFlight: false,
+    library: {
+      viewMode: "grid", // "grid" | "table"
+      collapseStacks: true,
+      showHighlights: false,
+      highlightSeed: 0,
+      selectMode: false,
+      checkedIds: new Set(),
+    },
+    files: {
+      items: [],
+      cursor: null,
+      filterParent: "",
+      filterYear: "",
+      filterState: "all",
+      filterRole: "",
+      filterCuration: "",
+    },
+    review: {
+      thumbSize: 180,
+      checkedOpIds: new Set(),
+    },
+    exportsView: {
+      profileId: "icloud",
+      requireCanonical: true,
+      minRating: 3,
+      collapseStacks: true,
+      includeTagsRaw: DEFAULT_EXPORT_TAGS.join(", "),
+      loadedSample: null,
+    },
+    locations: { items: [], cursor: null, map: null, cluster: null },
+    duplicates: { items: [], cursor: null },
+    quarantine: { items: [], cursor: null, filterState: "quarantined" },
+    tombstones: { items: [], cursor: null },
+    operations: { items: [], cursor: null, filterStatus: "all" },
+    findings: { items: [], cursor: null, filterState: "all" },
+    events: { items: [], cursor: null, filterType: "all", filterRunId: "" },
+  };
+
+  const lightbox = new PhotoLightbox({
+    catalog,
+    onFileUpdated: (updated) => {
+      const fid = updated.driveFileId || updated.id;
+      const hit = state.files.items.find((x) => (x.driveFileId || x.id) === fid);
+      if (hit) Object.assign(hit, updated);
+      if (state.activeTab === "library") drawLibraryView();
+    },
+    onOpenInspector: (fid) => showFileDetail(fid),
+  });
+
+  function showScanNotice(html, level = "") {
+    if (!scanNotice) return;
+    scanNotice.className = `scan-inline${level ? ` ${level}` : ""}`;
+    scanNotice.innerHTML = html;
+    scanNotice.classList.remove("hidden");
+  }
+
+  function hideScanNotice() {
+    if (!scanNotice) return;
+    scanNotice.classList.add("hidden");
+    scanNotice.innerHTML = "";
+  }
+
+  function syncRootSelector() {
+    if (!activeScanRootSelect) return;
+    if (!state.roots.length) {
+      activeScanRootSelect.classList.add("hidden");
+      return;
+    }
+    if (!state.roots.some((r) => (r.rootId || r.id) === state.activeScanRootId)) {
+      const canon = state.roots.find((r) => r.role === "canonical");
+      state.activeScanRootId = (canon || state.roots[0]).rootId || (canon || state.roots[0]).id || "primary";
+    }
+    activeScanRootSelect.innerHTML = state.roots
+      .map((r) => {
+        const rid = r.rootId || r.id;
+        const roleTag = r.role === "canonical" ? "Curated" : r.role === "quarantine" ? "Quarantine" : "RAW";
+        return `<option value="${esc(rid)}" ${rid === state.activeScanRootId ? "selected" : ""}>Scan: ${esc(r.label || rid)} (${roleTag})</option>`;
+      })
+      .join("");
+    activeScanRootSelect.classList.toggle("hidden", state.roots.length < 1);
+  }
+
+  activeScanRootSelect?.addEventListener("change", (e) => {
+    state.activeScanRootId = e.target.value;
+  });
+
+  function updateReviewBadge() {
+    if (!reviewBadge) return;
+    const total =
+      Number(state.stats?.duplicateGroupCount || 0) +
+      Number(state.stats?.findingsCount || 0) +
+      Number(state.stats?.quarantinedFiles || 0);
+    if (total > 0) {
+      reviewBadge.textContent = total > 99 ? "99+" : String(total);
+      reviewBadge.classList.remove("hidden");
+    } else {
+      reviewBadge.classList.add("hidden");
+    }
+  }
+
+  function setScanButtonsDisabled(disabled) {
+    if (btnQuickCounts) btnQuickCounts.disabled = disabled;
+    if (btnQuickFull) btnQuickFull.disabled = disabled;
+    document.querySelectorAll("[data-trigger-scan]").forEach((b) => {
+      b.disabled = disabled;
+    });
+  }
+
+  function openDrawer(title, html) {
+    drawerTitle.textContent = title;
+    drawerBody.innerHTML = html;
+    drawerBackdrop.classList.remove("hidden");
+  }
+
+  function closeDrawer() {
+    drawerBackdrop.classList.add("hidden");
+    drawerBody.innerHTML = "";
+    delete drawerBackdrop.dataset.activeFileId;
+  }
+
+  drawerClose.addEventListener("click", closeDrawer);
+  drawerBackdrop.addEventListener("click", (e) => {
+    if (e.target === drawerBackdrop) closeDrawer();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !lightbox.isOpen()) closeDrawer();
+  });
+
+  function hydrateThumbPlaceholders(rootEl) {
+    rootEl.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
+      const path = placeholder.dataset.thumbPath;
+      if (!path) return;
+      catalog
+        .getThumbnailUrlByPath(path)
+        .then((url) => {
+          if (!url || !placeholder.isConnected) return;
+          const img = document.createElement("img");
+          img.src = url;
+          img.alt = "";
+          if (placeholder.dataset.thumbCls) {
+            img.className = placeholder.dataset.thumbCls;
+          }
+          img.loading = "lazy";
+          placeholder.replaceWith(img);
+        })
+        .catch(() => {});
+    });
+  }
+
+  async function loadPublicDashboard() {
+    try {
+      const data = await catalog.fetchPublicStats();
+      if (!data) {
+        statsBanner.className = "banner warn";
+        statsBanner.textContent =
+          "No stats/library document yet. Run Scan Metadata or the Drive indexer CLI.";
+        return;
+      }
+      state.stats = data;
+      updateReviewBadge();
+
+      document.getElementById("kpiPhotos").textContent = (data.totalPhotos ?? 0).toLocaleString();
+      document.getElementById("kpiFiles").textContent = `${(data.totalFiles ?? 0).toLocaleString()} files`;
+      document.getElementById("kpiSize").textContent = formatBytes(data.totalBytes ?? 0);
+      document.getElementById("kpiFolders").textContent = (data.totalFolders ?? 0).toLocaleString();
+      document.getElementById("kpiDuplicates").textContent = (data.duplicateGroupCount ?? 0).toLocaleString();
+      document.getElementById("kpiDupBytes").textContent = `${formatBytes(data.duplicateExtraBytes ?? 0)} extra`;
+      document.getElementById("kpiGps").textContent = (data.hasGpsCount ?? 0).toLocaleString();
+      const gpsPct = data.totalFiles
+        ? Math.round(((data.hasGpsCount ?? 0) / data.totalFiles) * 100)
+        : 0;
+      document.getElementById("kpiGpsPct").textContent = `${gpsPct}% geotagged`;
+      document.getElementById("kpiFindings").textContent = (data.findingsCount ?? 0).toLocaleString();
+
+      const syncLabel = data.lastScanMode
+        ? `Last sync: ${formatTimestamp(data.lastSyncedAt)} (${data.lastScanMode})`
+        : `Last sync: ${formatTimestamp(data.lastSyncedAt)}`;
+      document.getElementById("lastSyncText").textContent = syncLabel;
+
+      const yearEl = document.getElementById("chartYear");
+      if (yearEl) yearEl.innerHTML = renderColumnChartHtml(sortYearAsc(data.byYear));
+      setChartCountBadge("chartYearCount", data.byYear);
+      renderBarChart("chartExt", sortMapDesc(data.byExtension), "No data yet", {
+        cols: 2,
+        labelClass: "label-sm",
+      });
+      setChartCountBadge("chartExtCount", data.byExtension);
+      const cam = normalizeCameraMap(data.byCamera);
+      renderBarChart("chartCamera", cam.map, "No camera EXIF reported", {
+        cols: 3,
+        labelClass: "label-lg",
+        titles: cam.titles,
+      });
+      setChartCountBadge("chartCameraCount", cam.map);
+      renderBarChart("chartMime", sortMapDesc(data.byMimeType), "No data yet", {
+        cols: 2,
+        labelClass: "label-md",
+      });
+      setChartCountBadge("chartMimeCount", data.byMimeType);
+
+      statsBanner.className = "banner muted";
+      statsBanner.textContent =
+        "Public aggregate statistics only — sign in to browse and curate the library.";
+    } catch (err) {
+      statsBanner.className = "banner err";
+      statsBanner.textContent = `Could not load library statistics: ${err.message}`;
+    }
+  }
+
+  function renderProgressCard(run) {
+    if (!scanProgressCard) return;
+    if (!run) {
+      scanProgressCard.classList.add("hidden");
+      return;
+    }
+    const p = run.progress || {};
+    const pct = Math.max(2, Math.min(100, Number(p.percent) || 0));
+    const modeLabel =
+      run.mode === "counts"
+        ? "Updating folder counts"
+        : run.mode === "thumbnails"
+        ? "Generating WebP thumbnails"
+        : run.mode === "curation"
+        ? "Analyzing duplicates & burst stacks"
+        : "Scanning metadata & tombstones";
+    if (scanProgressTitle) scanProgressTitle.textContent = modeLabel;
+    if (scanProgressPct) scanProgressPct.textContent = `${pct}%`;
+    if (scanProgressBar) scanProgressBar.style.width = `${pct}%`;
+    if (scanProgressMsg) scanProgressMsg.textContent = p.message || `${p.phase || "running"}…`;
+    scanProgressCard.classList.remove("hidden");
+  }
+
+  function startActiveScanListener() {
+    if (state.activeScanUnsub) return;
+    state.activeScanUnsub = catalog.subscribeActiveScanRuns(
+      (activeRuns) => {
+        const current = activeRuns[0] || null;
+        if (current) {
+          renderProgressCard(current);
+          setScanButtonsDisabled(true);
+        } else if (!state.scanInFlight) {
+          renderProgressCard(null);
+          setScanButtonsDisabled(false);
         }
       },
-      { storage, functions }
+      () => {}
     );
+  }
 
-    const state = {
-      authorized: false,
-      activeTab: "library",
-      reviewSubTab: "duplicates",
-      systemSubTab: "scans",
-      stats: null,
-      dbStats: null,
-      thumbAutoRunning: false,
-      thumbStopRequested: false,
-      folders: [],
-      roots: [],
-      runs: [],
-      scanRequests: [],
-      activeScanUnsub: null,
-      scanInFlight: false,
-      files: { items: [], cursor: null, filterParent: "", filterYear: "", filterState: "all" },
-      locations: { items: [], cursor: null, map: null, cluster: null },
-      duplicates: { items: [], cursor: null },
-      operations: { items: [], cursor: null, filterStatus: "all" },
-      findings: { items: [], cursor: null, filterState: "all" },
-      events: { items: [], cursor: null, filterType: "all", filterRunId: "" },
-    };
-
-    function showScanNotice(html, level = "") {
-      if (!scanNotice) return;
-      scanNotice.className = `scan-inline${level ? ` ${level}` : ""}`;
-      scanNotice.innerHTML = html;
-      scanNotice.classList.remove("hidden");
+  function stopActiveScanListener() {
+    if (state.activeScanUnsub) {
+      state.activeScanUnsub();
+      state.activeScanUnsub = null;
     }
+    renderProgressCard(null);
+  }
 
-    function hideScanNotice() {
-      if (!scanNotice) return;
-      scanNotice.classList.add("hidden");
-      scanNotice.innerHTML = "";
-    }
+  async function triggerScanRequest(mode) {
+    if (!state.authorized || state.scanInFlight) return;
+    const rootId = state.activeScanRootId || state.roots[0]?.rootId || "primary";
+    state.scanInFlight = true;
+    setScanButtonsDisabled(true);
 
-    function updateReviewBadge() {
-      if (!reviewBadge) return;
-      const total = Number(state.stats?.duplicateGroupCount || 0) + Number(state.stats?.findingsCount || 0);
-      if (total > 0) {
-        reviewBadge.textContent = total > 99 ? "99+" : String(total);
-        reviewBadge.classList.remove("hidden");
-      } else {
-        reviewBadge.classList.add("hidden");
-      }
-    }
-
-    function setScanButtonsDisabled(disabled) {
-      if (btnQuickCounts) btnQuickCounts.disabled = disabled;
-      if (btnQuickFull) btnQuickFull.disabled = disabled;
-      document.querySelectorAll("[data-trigger-scan]").forEach((b) => {
-        b.disabled = disabled;
-      });
-    }
-
-    function openDrawer(title, html) {
-      drawerTitle.textContent = title;
-      drawerBody.innerHTML = html;
-      drawerBackdrop.classList.remove("hidden");
-    }
-
-    function closeDrawer() {
-      drawerBackdrop.classList.add("hidden");
-      drawerBody.innerHTML = "";
-      delete drawerBackdrop.dataset.activeFileId;
-    }
-
-    drawerClose.addEventListener("click", closeDrawer);
-    drawerBackdrop.addEventListener("click", (e) => {
-      if (e.target === drawerBackdrop) closeDrawer();
-    });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeDrawer();
-    });
-
-    async function loadPublicDashboard() {
-      try {
-        const data = await catalog.fetchPublicStats();
-        if (!data) {
-          statsBanner.className = "banner warn";
-          statsBanner.textContent =
-            "No stats/library document yet. Run the Drive indexer with --write-firestore.";
-          return;
-        }
-        state.stats = data;
-        updateReviewBadge();
-
-        document.getElementById("kpiPhotos").textContent = (data.totalPhotos ?? 0).toLocaleString();
-        document.getElementById("kpiFiles").textContent =
-          `${(data.totalFiles ?? 0).toLocaleString()} files`;
-        document.getElementById("kpiSize").textContent = formatBytes(data.totalBytes ?? 0);
-        document.getElementById("kpiFolders").textContent = (data.totalFolders ?? 0).toLocaleString();
-        document.getElementById("kpiDuplicates").textContent =
-          (data.duplicateGroupCount ?? 0).toLocaleString();
-        document.getElementById("kpiDupBytes").textContent =
-          `${formatBytes(data.duplicateExtraBytes ?? 0)} extra`;
-        document.getElementById("kpiGps").textContent = (data.hasGpsCount ?? 0).toLocaleString();
-        const gpsPct = data.totalFiles
-          ? Math.round(((data.hasGpsCount ?? 0) / data.totalFiles) * 100)
-          : 0;
-        document.getElementById("kpiGpsPct").textContent = `${gpsPct}% geotagged`;
-        document.getElementById("kpiFindings").textContent = (data.findingsCount ?? 0).toLocaleString();
-
-        const syncLabel = data.lastScanMode
-          ? `Last sync: ${formatTimestamp(data.lastSyncedAt)} (${data.lastScanMode})`
-          : `Last sync: ${formatTimestamp(data.lastSyncedAt)}`;
-        document.getElementById("lastSyncText").textContent = syncLabel;
-
-        const yearEl = document.getElementById("chartYear");
-        if (yearEl) yearEl.innerHTML = renderColumnChartHtml(sortYearAsc(data.byYear));
-        setChartCountBadge("chartYearCount", data.byYear);
-        renderBarChart("chartExt", sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" });
-        setChartCountBadge("chartExtCount", data.byExtension);
-        const cam = normalizeCameraMap(data.byCamera);
-        renderBarChart("chartCamera", cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles });
-        setChartCountBadge("chartCameraCount", cam.map);
-        renderBarChart("chartMime", sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" });
-        setChartCountBadge("chartMimeCount", data.byMimeType);
-
-        statsBanner.className = "banner muted";
-        statsBanner.textContent =
-          "Public aggregate statistics only — sign in to browse and organize the library.";
-      } catch (err) {
-        statsBanner.className = "banner err";
-        statsBanner.textContent = `Could not load library statistics: ${err.message}`;
-      }
-    }
-
-    function renderProgressCard(run) {
-      if (!scanProgressCard) return;
-      if (!run) {
-        scanProgressCard.classList.add("hidden");
-        return;
-      }
-      const p = run.progress || {};
-      const pct = Math.max(2, Math.min(100, Number(p.percent) || 0));
-      const modeLabel =
-        run.mode === "counts"
-          ? "Updating folder counts"
-          : run.mode === "thumbnails"
-          ? "Generating WebP thumbnails"
-          : "Scanning metadata & years";
-      if (scanProgressTitle) scanProgressTitle.textContent = modeLabel;
-      if (scanProgressPct) scanProgressPct.textContent = `${pct}%`;
-      if (scanProgressBar) scanProgressBar.style.width = `${pct}%`;
-      if (scanProgressMsg) scanProgressMsg.textContent = p.message || `${p.phase || "running"}…`;
-      scanProgressCard.classList.remove("hidden");
-    }
-
-    function startActiveScanListener() {
-      if (state.activeScanUnsub) return;
-      state.activeScanUnsub = catalog.subscribeActiveScanRuns(
-        (activeRuns) => {
-          const current = activeRuns[0] || null;
-          if (current) {
-            renderProgressCard(current);
-            setScanButtonsDisabled(true);
-          } else if (!state.scanInFlight) {
-            renderProgressCard(null);
-            setScanButtonsDisabled(false);
-          }
-        },
-        () => {}
-      );
-    }
-
-    function stopActiveScanListener() {
-      if (state.activeScanUnsub) {
-        state.activeScanUnsub();
-        state.activeScanUnsub = null;
-      }
-      renderProgressCard(null);
-    }
-
-    async function triggerScanRequest(mode) {
-      if (!state.authorized || state.scanInFlight) return;
-      const rootId = state.roots[0]?.rootId || "primary";
-      state.scanInFlight = true;
-      setScanButtonsDisabled(true);
-
-      if (mode === "counts") {
-        hideScanNotice();
-        renderProgressCard({
-          mode: "counts",
-          progress: { percent: 25, message: "Walking Google Drive folders via Cloud Function…" },
-        });
-        try {
-          const res = await catalog.refreshFolderCounts(rootId);
-          if (res.stats) state.stats = res.stats;
-          if (Array.isArray(res.folders)) state.folders = res.folders;
-          updateReviewBadge();
-          const s = res.summary || {};
-          const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
-          showScanNotice(
-            `<span><strong>Counts updated</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.totalFolders || 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes || 0))}</span>`,
-            "ok"
-          );
-          await loadPublicDashboard();
-          await switchTab(state.activeTab);
-        } catch (err) {
-          showScanNotice(`<span>Count scan failed: ${esc(err.message)}</span>`, "err");
-        } finally {
-          state.scanInFlight = false;
-          renderProgressCard(null);
-          setScanButtonsDisabled(false);
-        }
-        return;
-      }
-
-      if (mode === "thumbnails-auto") {
-        hideScanNotice();
-        state.thumbAutoRunning = true;
-        state.thumbStopRequested = false;
-        let batchNum = 0;
-        let totalCreated = 0;
-        let totalCached = 0;
-        let totalErrors = 0;
-        let totalProcessed = 0;
-        let lastRes = null;
-        const autoStartMs = Date.now();
-
-        try {
-          while (!state.thumbStopRequested) {
-            batchNum += 1;
-            renderProgressCard({
-              mode: "thumbnails",
-              progress: {
-                percent: Math.min(95, 5 + (batchNum % 10) * 9),
-                message: `Auto batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors so far`,
-              },
-            });
-            showScanNotice(
-              `<span><strong>Auto-generating thumbnails</strong> · Batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
-                `<button type="button" id="btnStopAutoThumbs" class="secondary icon-btn">Stop after batch</button>`,
-              "warn"
-            );
-            const stopBtn = document.getElementById("btnStopAutoThumbs");
-            if (stopBtn) {
-              stopBtn.addEventListener("click", () => {
-                state.thumbStopRequested = true;
-                stopBtn.disabled = true;
-                stopBtn.textContent = "Stopping…";
-              });
-            }
-
-            const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 8, maxSeconds: 300 });
-            lastRes = res;
-            const s = res.summary || {};
-            totalCreated += Number(s.created || 0);
-            totalCached += Number(s.cached || 0);
-            totalErrors += Number(s.errors || 0);
-            totalProcessed += Number(s.processed || 0);
-
-            if (!res.canResume || res.status === "completed") {
-              break;
-            }
-          }
-
-          const totalSecs = ((Date.now() - autoStartMs) / 1000).toFixed(1);
-          if (state.thumbStopRequested) {
-            showScanNotice(
-              `<span><strong>Stopped after batch #${batchNum}</strong> (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
-                `<button type="button" id="btnResumeAutoThumbs" class="icon-btn">Resume Auto</button>`,
-              "warn"
-            );
-            const btn = document.getElementById("btnResumeAutoThumbs");
-            if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
-          } else {
-            showScanNotice(
-              `<span><strong>All thumbnails complete</strong> in ${batchNum} batch${batchNum === 1 ? "" : "es"} (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors (${totalProcessed.toLocaleString()} processed)</span>`,
-              "ok"
-            );
-          }
-          // Invalidate cached dbStats so the next System view refresh shows updated counts if measured.
-          await switchTab(state.activeTab);
-        } catch (err) {
-          showScanNotice(
-            `<span>Auto thumbnail loop stopped at batch #${batchNum}: ${esc(err.message)} · ${totalCreated.toLocaleString()} created so far</span>` +
-              `<button type="button" id="btnResumeAutoThumbs" class="secondary icon-btn">Resume Auto</button>`,
-            "err"
-          );
-          const btn = document.getElementById("btnResumeAutoThumbs");
-          if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
-        } finally {
-          state.thumbAutoRunning = false;
-          state.thumbStopRequested = false;
-          state.scanInFlight = false;
-          renderProgressCard(null);
-          setScanButtonsDisabled(false);
-        }
-        return;
-      }
-
-      if (mode === "thumbnails") {
-        hideScanNotice();
-        renderProgressCard({
-          mode: "thumbnails",
-          progress: { percent: 3, message: "Starting batch WebP thumbnail generator…" },
-        });
-        try {
-          const res = await catalog.backfillThumbnails({ limit: 500, concurrency: 8, maxSeconds: 300 });
-          const s = res.summary || {};
-          const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
-          if (res.canResume || res.status === "paused") {
-            showScanNotice(
-              `<span><strong>Thumbnails batch saved</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>` +
-                `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Next 500</button>` +
-                `<button type="button" id="btnRunAllThumbs" class="icon-btn">Auto-run All</button>`,
-              "warn"
-            );
-            const btn = document.getElementById("btnResumeThumbs");
-            if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails"));
-            const autoBtn = document.getElementById("btnRunAllThumbs");
-            if (autoBtn) autoBtn.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
-          } else {
-            showScanNotice(
-              `<span><strong>Thumbnails complete</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>`,
-              "ok"
-            );
-          }
-          await switchTab(state.activeTab);
-        } catch (err) {
-          showScanNotice(
-            `<span>Thumbnail batch stopped: ${esc(err.message)}</span>` +
-              `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Resume</button>`,
-            "err"
-          );
-          const btn = document.getElementById("btnResumeThumbs");
-          if (btn) btn.addEventListener("click", () => triggerScanRequest("thumbnails"));
-        } finally {
-          state.scanInFlight = false;
-          renderProgressCard(null);
-          setScanButtonsDisabled(false);
-        }
-        return;
-      }
-
-      // Resumable, per-folder metadata scan (dirFingerprint skip + immediate checkpoint commits).
+    if (mode === "curation") {
       hideScanNotice();
       renderProgressCard({
-        mode: "full",
-        progress: { percent: 4, message: "Starting resumable per-folder metadata scan…" },
+        mode: "curation",
+        progress: { percent: 25, message: "Evaluating SHA-256 duplicates, root roles & rapid camera bursts…" },
       });
       try {
-        const res = await catalog.runMetadataScan({ rootId });
-        if (res.stats) state.stats = res.stats;
-        state.folders = [];
-        updateReviewBadge();
-        const s = res.summary || {};
+        const res = await catalog.analyzeLibraryCuration({});
         const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
-        if (res.status === "paused" || res.canResume) {
-          showScanNotice(
-            `<span><strong>Paused &amp; saved</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged, ${Number(s.foldersRemaining || 0)} left · ${Number(s.totalFiles || 0).toLocaleString()} files saved (${Number(s.years || 0)} yrs)</span>` +
-              `<button type="button" id="btnResumeScan" class="icon-btn">Resume Scan</button>`,
-            "warn"
-          );
-          const resumeBtn = document.getElementById("btnResumeScan");
-          if (resumeBtn) resumeBtn.addEventListener("click", () => triggerScanRequest("full"));
-        } else {
-          showScanNotice(
-            `<span><strong>Metadata scan ${esc(res.status || "done")}</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years</span>`,
-            res.status === "completed" ? "ok" : "warn"
-          );
-        }
+        showScanNotice(
+          `<span><strong>Curation analysis complete</strong> in ${esc(secs)}s · ${Number(res.duplicateGroupCount || 0).toLocaleString()} duplicate groups (${esc(formatBytes(res.duplicateExtraBytes || 0))} extra) · ${Number(res.burstProposalsDetected || 0)} burst proposals (${Number(res.newProposalsWritten || 0)} new)</span>`,
+          "ok"
+        );
         await loadPublicDashboard();
         await switchTab(state.activeTab);
       } catch (err) {
-        showScanNotice(`<span>Metadata scan stopped: ${esc(err.message)} — any already-scanned folders were saved.</span><button type="button" id="btnResumeScan" class="secondary icon-btn">Resume Scan</button>`, "err");
-        const resumeBtn = document.getElementById("btnResumeScan");
-        if (resumeBtn) resumeBtn.addEventListener("click", () => triggerScanRequest("full"));
-        await loadPublicDashboard().catch(() => {});
+        showScanNotice(`<span>Curation analysis failed: ${esc(err.message)}</span>`, "err");
       } finally {
         state.scanInFlight = false;
         renderProgressCard(null);
         setScanButtonsDisabled(false);
       }
+      return;
     }
 
-    async function refreshAllData() {
-      if (btnQuickRefresh) {
-        btnQuickRefresh.disabled = true;
-        btnQuickRefresh.textContent = "Refreshing…";
-      }
+    if (mode === "counts") {
+      hideScanNotice();
+      renderProgressCard({
+        mode: "counts",
+        progress: { percent: 25, message: `Walking Google Drive folders for root '${rootId}'…` },
+      });
       try {
+        const res = await catalog.refreshFolderCounts(rootId);
+        if (res.stats) state.stats = res.stats;
         state.folders = [];
-        state.roots = [];
+        updateReviewBadge();
+        const s = res.summary || {};
+        const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+        showScanNotice(
+          `<span><strong>Counts updated (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.totalFolders || 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes || 0))}</span>`,
+          "ok"
+        );
         await loadPublicDashboard();
-        if (state.authorized) {
-          await switchTab(state.activeTab);
-          const s = state.stats;
-          if (s) {
-            const t = new Date().toLocaleTimeString();
-            showScanNotice(
-              `<span>Refreshed at ${esc(t)} · ${(s.totalFiles ?? 0).toLocaleString()} files · ${(s.totalFolders ?? 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes ?? 0))}</span>`,
-              "ok"
-            );
-          } else {
-            showScanNotice(`<span>Refreshed — no library stats found yet.</span>`, "warn");
-          }
-        }
+        await switchTab(state.activeTab);
       } catch (err) {
-        showScanNotice(`<span>Refresh failed: ${esc(err.message)}</span>`, "err");
+        showScanNotice(`<span>Count scan failed: ${esc(err.message)}</span>`, "err");
       } finally {
-        if (btnQuickRefresh) {
-          btnQuickRefresh.disabled = false;
-          btnQuickRefresh.textContent = "Refresh";
-        }
+        state.scanInFlight = false;
+        renderProgressCard(null);
+        setScanButtonsDisabled(false);
       }
+      return;
     }
 
-    if (btnQuickRefresh) btnQuickRefresh.addEventListener("click", refreshAllData);
-    if (btnQuickCounts) btnQuickCounts.addEventListener("click", () => triggerScanRequest("counts"));
-    if (btnQuickFull) btnQuickFull.addEventListener("click", () => triggerScanRequest("full"));
+    if (mode === "thumbnails-auto") {
+      hideScanNotice();
+      state.thumbAutoRunning = true;
+      state.thumbStopRequested = false;
+      let batchNum = 0;
+      let totalCreated = 0;
+      let totalCached = 0;
+      let totalErrors = 0;
+      let totalProcessed = 0;
+      const autoStartMs = Date.now();
 
-    async function showFileDetail(driveFileId) {
-      openDrawer("Loading file...", `<p class="muted">Fetching details…</p>`);
       try {
-        if (!state.folders.length) {
-          state.folders = await catalog.fetchFolders();
+        while (!state.thumbStopRequested) {
+          batchNum += 1;
+          renderProgressCard({
+            mode: "thumbnails",
+            progress: {
+              percent: Math.min(95, 5 + (batchNum % 10) * 9),
+              message: `Auto batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors so far`,
+            },
+          });
+          showScanNotice(
+            `<span><strong>Auto-generating thumbnails</strong> · Batch #${batchNum} running · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
+              `<button type="button" id="btnStopAutoThumbs" class="secondary icon-btn">Stop after batch</button>`,
+            "warn"
+          );
+          const stopBtn = document.getElementById("btnStopAutoThumbs");
+          if (stopBtn) {
+            stopBtn.addEventListener("click", () => {
+              state.thumbStopRequested = true;
+              stopBtn.disabled = true;
+              stopBtn.textContent = "Stopping…";
+            });
+          }
+
+          const res = await catalog.backfillThumbnails({
+            limit: 500,
+            concurrency: 8,
+            maxSeconds: 300,
+          });
+          const s = res.summary || {};
+          totalCreated += Number(s.created || 0);
+          totalCached += Number(s.cached || 0);
+          totalErrors += Number(s.errors || 0);
+          totalProcessed += Number(s.processed || 0);
+
+          if (!res.canResume || res.status === "completed") break;
         }
-        const f = await catalog.fetchFileById(driveFileId);
-        if (!f) {
-          openDrawer("Not found", `<p class="muted">No record for ${esc(driveFileId)}.</p>`);
-          return;
+
+        const totalSecs = ((Date.now() - autoStartMs) / 1000).toFixed(1);
+        if (state.thumbStopRequested) {
+          showScanNotice(
+            `<span><strong>Stopped after batch #${batchNum}</strong> (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors</span>` +
+              `<button type="button" id="btnResumeAutoThumbs" class="icon-btn">Resume Auto</button>`,
+            "warn"
+          );
+          document
+            .getElementById("btnResumeAutoThumbs")
+            ?.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
+        } else {
+          showScanNotice(
+            `<span><strong>All thumbnails complete</strong> in ${batchNum} batch${batchNum === 1 ? "" : "es"} (${esc(totalSecs)}s) · ${totalCreated.toLocaleString()} created, ${totalCached.toLocaleString()} cached, ${totalErrors.toLocaleString()} errors (${totalProcessed.toLocaleString()} processed)</span>`,
+            "ok"
+          );
         }
-        const photo = f.photoId && f.photoId !== f.driveFileId
+        await switchTab(state.activeTab);
+      } catch (err) {
+        showScanNotice(
+          `<span>Auto thumbnail loop stopped at batch #${batchNum}: ${esc(err.message)} · ${totalCreated.toLocaleString()} created so far</span>` +
+            `<button type="button" id="btnResumeAutoThumbs" class="secondary icon-btn">Resume Auto</button>`,
+          "err"
+        );
+        document
+          .getElementById("btnResumeAutoThumbs")
+          ?.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
+      } finally {
+        state.thumbAutoRunning = false;
+        state.thumbStopRequested = false;
+        state.scanInFlight = false;
+        renderProgressCard(null);
+        setScanButtonsDisabled(false);
+      }
+      return;
+    }
+
+    if (mode === "thumbnails") {
+      hideScanNotice();
+      renderProgressCard({
+        mode: "thumbnails",
+        progress: { percent: 3, message: "Starting batch WebP thumbnail generator…" },
+      });
+      try {
+        const res = await catalog.backfillThumbnails({
+          limit: 500,
+          concurrency: 8,
+          maxSeconds: 300,
+        });
+        const s = res.summary || {};
+        const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+        if (res.canResume || res.status === "paused") {
+          showScanNotice(
+            `<span><strong>Thumbnails batch saved</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>` +
+              `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Next 500</button>` +
+              `<button type="button" id="btnRunAllThumbs" class="icon-btn">Auto-run All</button>`,
+            "warn"
+          );
+          document
+            .getElementById("btnResumeThumbs")
+            ?.addEventListener("click", () => triggerScanRequest("thumbnails"));
+          document
+            .getElementById("btnRunAllThumbs")
+            ?.addEventListener("click", () => triggerScanRequest("thumbnails-auto"));
+        } else {
+          showScanNotice(
+            `<span><strong>Thumbnails complete</strong> in ${esc(secs)}s · ${Number(s.created || 0)} created, ${Number(s.cached || 0)} cached, ${Number(s.errors || 0)} errors</span>`,
+            "ok"
+          );
+        }
+        await switchTab(state.activeTab);
+      } catch (err) {
+        showScanNotice(
+          `<span>Thumbnail batch stopped: ${esc(err.message)}</span>` +
+            `<button type="button" id="btnResumeThumbs" class="secondary icon-btn">Resume</button>`,
+          "err"
+        );
+        document
+          .getElementById("btnResumeThumbs")
+          ?.addEventListener("click", () => triggerScanRequest("thumbnails"));
+      } finally {
+        state.scanInFlight = false;
+        renderProgressCard(null);
+        setScanButtonsDisabled(false);
+      }
+      return;
+    }
+
+    hideScanNotice();
+    renderProgressCard({
+      mode: "full",
+      progress: {
+        percent: 4,
+        message: `Starting resumable per-folder metadata & tombstone scan for '${rootId}'…`,
+      },
+    });
+    try {
+      const res = await catalog.runMetadataScan({ rootId });
+      if (res.stats) state.stats = res.stats;
+      state.folders = [];
+      updateReviewBadge();
+      const s = res.summary || {};
+      const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
+      const tombNote = s.previouslyDeletedMatches
+        ? ` · ${s.previouslyDeletedMatches} tombstone match(es)`
+        : "";
+      if (res.status === "paused" || res.canResume) {
+        showScanNotice(
+          `<span><strong>Paused &amp; saved (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged, ${Number(s.foldersRemaining || 0)} left · ${Number(s.totalFiles || 0).toLocaleString()} files${esc(tombNote)}</span>` +
+            `<button type="button" id="btnResumeScan" class="icon-btn">Resume Scan</button>`,
+          "warn"
+        );
+        document
+          .getElementById("btnResumeScan")
+          ?.addEventListener("click", () => triggerScanRequest("full"));
+      } else {
+        showScanNotice(
+          `<span><strong>Metadata scan ${esc(res.status || "done")} (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years${esc(tombNote)}</span>`,
+          res.status === "completed" ? "ok" : "warn"
+        );
+      }
+      await loadPublicDashboard();
+      await switchTab(state.activeTab);
+    } catch (err) {
+      showScanNotice(
+        `<span>Metadata scan stopped: ${esc(err.message)} — already-scanned folders were saved.</span>` +
+          `<button type="button" id="btnResumeScan" class="secondary icon-btn">Resume Scan</button>`,
+        "err"
+      );
+      document
+        .getElementById("btnResumeScan")
+        ?.addEventListener("click", () => triggerScanRequest("full"));
+      await loadPublicDashboard().catch(() => {});
+    } finally {
+      state.scanInFlight = false;
+      renderProgressCard(null);
+      setScanButtonsDisabled(false);
+    }
+  }
+
+  async function refreshAllData() {
+    if (btnQuickRefresh) {
+      btnQuickRefresh.disabled = true;
+      btnQuickRefresh.textContent = "Refreshing…";
+    }
+    try {
+      state.folders = [];
+      state.roots = await catalog.fetchScanRoots().catch(() => []);
+      syncRootSelector();
+      await loadPublicDashboard();
+      if (state.authorized) {
+        await switchTab(state.activeTab);
+        const s = state.stats;
+        if (s) {
+          const t = new Date().toLocaleTimeString();
+          showScanNotice(
+            `<span>Refreshed at ${esc(t)} · ${(s.totalFiles ?? 0).toLocaleString()} files · ${(s.totalFolders ?? 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes ?? 0))}</span>`,
+            "ok"
+          );
+        }
+      }
+    } catch (err) {
+      showScanNotice(`<span>Refresh failed: ${esc(err.message)}</span>`, "err");
+    } finally {
+      if (btnQuickRefresh) {
+        btnQuickRefresh.disabled = false;
+        btnQuickRefresh.textContent = "Refresh";
+      }
+    }
+  }
+
+  btnQuickRefresh?.addEventListener("click", refreshAllData);
+  btnQuickCounts?.addEventListener("click", () => triggerScanRequest("counts"));
+  btnQuickFull?.addEventListener("click", () => triggerScanRequest("full"));
+
+  // --- Technical File Inspector & Safe Actions Drawer ---
+
+  async function showFileDetail(driveFileId) {
+    openDrawer("Loading file…", `<p class="muted">Fetching details…</p>`);
+    try {
+      if (!state.folders.length) state.folders = await catalog.fetchFolders();
+      if (!state.roots.length) {
+        state.roots = await catalog.fetchScanRoots();
+        syncRootSelector();
+      }
+      const f = await catalog.fetchFileById(driveFileId);
+      if (!f) {
+        openDrawer("Not found", `<p class="muted">No record for ${esc(driveFileId)}.</p>`);
+        return;
+      }
+      const photo =
+        f.photoId && f.photoId !== f.driveFileId
           ? await catalog.fetchPhotoById(f.photoId)
           : null;
 
-        let gpsHtml = `<span class="muted">None</span>`;
-        if (f.gps && typeof f.gps.lat === "number" && typeof f.gps.lng === "number") {
-          const lat = f.gps.lat.toFixed(6);
-          const lng = f.gps.lng.toFixed(6);
-          const alt = f.gps.alt !== undefined ? `, alt ${Number(f.gps.alt).toFixed(1)}m` : "";
-          const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${f.gps.lat},${f.gps.lng}`)}`;
-          const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(f.gps.lat)}&mlon=${encodeURIComponent(f.gps.lng)}#map=15/${encodeURIComponent(f.gps.lat)}/${encodeURIComponent(f.gps.lng)}`;
-          gpsHtml = `<span class="mono">${esc(lat)}, ${esc(lng)}${esc(alt)}</span><br/><a href="${gmap}" target="_blank" rel="noopener">Google Maps</a> &middot; <a href="${osm}" target="_blank" rel="noopener">OpenStreetMap</a>`;
-        }
+      let gpsHtml = `<span class="muted">None</span>`;
+      if (f.gps && typeof f.gps.lat === "number" && typeof f.gps.lng === "number") {
+        const lat = f.gps.lat.toFixed(6);
+        const lng = f.gps.lng.toFixed(6);
+        const alt = f.gps.alt !== undefined ? `, alt ${Number(f.gps.alt).toFixed(1)}m` : "";
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${f.gps.lat},${f.gps.lng}`)}`;
+        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(f.gps.lat)}&mlon=${encodeURIComponent(f.gps.lng)}#map=15/${encodeURIComponent(f.gps.lat)}/${encodeURIComponent(f.gps.lng)}`;
+        gpsHtml = `<span class="mono">${esc(lat)}, ${esc(lng)}${esc(alt)}</span><br/><a href="${gmap}" target="_blank" rel="noopener">Google Maps</a> &middot; <a href="${osm}" target="_blank" rel="noopener">OpenStreetMap</a>`;
+      }
 
-        const versionsHtml = Array.isArray(f.versions) && f.versions.length
+      const versionsHtml =
+        Array.isArray(f.versions) && f.versions.length
           ? `<pre class="json-box">${esc(JSON.stringify(f.versions, null, 2))}</pre>`
           : `<p class="muted" style="font-size:0.82rem;">Single observed version (v${esc(f.currentVersion ?? 1)}).</p>`;
 
-        const folderMoveOpts = state.folders
-          .filter((fl) => (fl.folderId || fl.id) !== f.parentId)
-          .map((fl) => `<option value="${esc(fl.folderId || fl.id)}" data-rel="${esc(fl.relPath || "")}">${esc(fl.relPath || "(root)")}</option>`)
-          .join("");
+      const folderMoveOpts = state.folders
+        .filter((fl) => (fl.folderId || fl.id) !== f.parentId)
+        .map(
+          (fl) =>
+            `<option value="${esc(fl.folderId || fl.id)}" data-rel="${esc(fl.relPath || "")}">[${fl.rootRole === "canonical" ? "Curated" : "RAW"}] ${esc(fl.relPath || "(root)")}</option>`
+        )
+        .join("");
 
-        const manual = f.manual || {};
-        const effectiveTitle = manual.title || f.name || driveFileId;
-        const { previewUrl, viewUrl: driveUrl } = catalog.getDriveUrls(driveFileId);
-        const isImage = String(f.mimeType || "").startsWith("image/");
+      const canonicalRoot = state.roots.find((r) => r.role === "canonical");
+      const defaultRefinedDir = f.takenAt && /^\d{4}-\d{2}/.test(f.takenAt)
+        ? `${f.takenAt.slice(0, 4)}/${f.takenAt.slice(0, 7)}`
+        : f.year
+        ? String(f.year)
+        : "unsorted";
 
-        const previewHtml = isImage
-          ? `
-          <div id="previewSlot" class="preview-box">
-            <div id="thumbStatus" class="muted" style="font-size:0.82rem;">Loading WebP thumbnail…</div>
-            <div class="item-row" style="width:100%;font-size:0.78rem;flex-wrap:wrap;gap:0.4rem;">
-              <button id="btnToggleDriveEmbed" class="secondary" type="button" style="font-size:0.74rem;padding:0.22rem 0.55rem;">Load Drive embed</button>
-              <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
-            </div>
-          </div>`
-          : `
-          <div id="previewSlot" class="preview-box">
-            <iframe
-              src="${esc(previewUrl)}"
-              title="${esc(effectiveTitle)}"
-              class="preview-iframe"
-              loading="lazy"
-              allow="autoplay"
-            ></iframe>
-            <div class="item-row" style="width:100%;font-size:0.78rem;">
-              <span class="muted">Google Drive preview</span>
-              <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
-            </div>
-          </div>`;
+      const manual = f.manual || {};
+      const effectiveTitle = manual.title || f.name || driveFileId;
+      const { previewUrl, viewUrl: driveUrl } = catalog.getDriveUrls(driveFileId);
+      const isImage = String(f.mimeType || "").startsWith("image/");
+      const pick = f.pickStatus || "neutral";
+      const rating = Number(f.rating || 0);
 
-        openDrawer(
-          effectiveTitle,
-          `
-          ${previewHtml}
-          <div class="chip-row">
-            ${stateBadge(f.state)}
-            <span class="badge info">${esc(f.ext || f.mimeType || "")}</span>
-            ${f.hasGps ? `<span class="badge ok">GPS</span>` : ""}
-            ${manual.title || manual.notes || manual.takenAt ? `<span class="badge warn">Manual override</span>` : ""}
+      const previewHtml = isImage
+        ? `
+        <div id="previewSlot" class="preview-box">
+          <div id="thumbStatus" class="muted" style="font-size:0.82rem;">Loading WebP thumbnail…</div>
+          <div class="item-row" style="width:100%;font-size:0.78rem;flex-wrap:wrap;gap:0.4rem;">
+            <button id="btnToggleDriveEmbed" class="secondary" type="button" style="font-size:0.74rem;padding:0.22rem 0.55rem;">Load Drive embed</button>
+            <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
           </div>
-          <div class="kv-grid">
-            <div class="kv-key">Relative Path</div><div class="kv-val mono">${esc(f.relPath)}</div>
-            <div class="kv-key">Drive File ID</div><div class="kv-val mono">${esc(f.driveFileId)}</div>
-            <div class="kv-key">Logical Photo ID</div><div class="kv-val mono">${esc(f.photoId)}</div>
-            <div class="kv-key">SHA-256</div><div class="kv-val mono">${esc(f.sha256 || "—")}</div>
-            <div class="kv-key">Size</div><div class="kv-val">${esc(formatBytes(f.sizeBytes))}</div>
-            <div class="kv-key">Dimensions</div><div class="kv-val">${f.width && f.height ? esc(`${f.width} × ${f.height}`) : "—"}</div>
-            <div class="kv-key">Captured (EXIF)</div><div class="kv-val">${esc(f.takenAt || "—")} <span class="muted">(${esc(f.takenAtSource || "unknown")})</span></div>
-            <div class="kv-key">Camera</div><div class="kv-val">${esc([f.cameraMake, f.cameraModel].filter(Boolean).join(" ") || "—")}</div>
-            <div class="kv-key">GPS (private)</div><div class="kv-val">${gpsHtml}</div>
-            <div class="kv-key">Revision</div><div class="kv-val mono">${esc(f.headRevisionId || "—")}</div>
-            <div class="kv-key">Modified</div><div class="kv-val">${esc(formatTimestamp(f.modifiedTime))}</div>
-            <div class="kv-key">Last Scan Run</div><div class="kv-val mono">${esc(f.lastScanRunId || "—")}</div>
+        </div>`
+        : `
+        <div id="previewSlot" class="preview-box">
+          <iframe src="${esc(previewUrl)}" title="${esc(effectiveTitle)}" class="preview-iframe" loading="lazy" allow="autoplay"></iframe>
+          <div class="item-row" style="width:100%;font-size:0.78rem;">
+            <span class="muted">Google Drive preview</span>
+            <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
           </div>
+        </div>`;
 
-          <div class="action-box">
-            <div class="section-heading" style="margin-bottom:0.2rem;">
-              <span>Manual Metadata Overrides</span>
-              <span class="muted" style="font-size:0.72rem;">Originals stay immutable</span>
-            </div>
-            <form id="manualMetaForm" class="form-stack">
-              <div class="form-field">
-                <label for="metaTitle">Title override</label>
-                <input id="metaTitle" type="text" value="${esc(manual.title || "")}" placeholder="Optional display title" />
-              </div>
-              <div class="form-field">
-                <label for="metaTags">Tags (comma-separated)</label>
-                <input id="metaTags" type="text" value="${esc((f.tags || []).join(", "))}" placeholder="family, vacation, bangkok" />
-              </div>
-              <div class="form-field">
-                <label for="metaCategories">Categories (comma-separated)</label>
-                <input id="metaCategories" type="text" value="${esc((f.categories || []).join(", "))}" placeholder="archive, favorite" />
-              </div>
-              <div class="form-field">
-                <label for="metaTakenAt">Captured date override (ISO-8601)</label>
-                <input id="metaTakenAt" type="text" value="${esc(manual.takenAt || "")}" placeholder="2025-07-14T19:42:08" />
-              </div>
-              <div class="form-field">
-                <label for="metaNotes">Notes / diary entry</label>
-                <textarea id="metaNotes" placeholder="Optional personal notes">${esc(manual.notes || "")}</textarea>
-              </div>
-              <div class="item-row">
-                <button type="submit">Save overrides</button>
-                <span id="metaSaveMsg" class="muted" style="font-size:0.78rem;"></span>
-              </div>
-            </form>
+      const tombAlertHtml = f.previouslyDeleted
+        ? `<div class="banner err">
+             <strong>Previously Deleted Reappearance:</strong> SHA-256 matches tombstone (${esc(f.tombstoneMatch?.reasonCode || "deleted")} on ${esc(formatTimestamp(f.tombstoneMatch?.deletedAt))}${f.tombstoneMatch?.originalRelPath ? ` from <code>${esc(f.tombstoneMatch.originalRelPath)}</code>` : ""}).
+           </div>`
+        : "";
+
+      const deleteReasonOpts = DELETE_REASONS.map(
+        (r) => `<option value="${esc(r.code)}">${esc(r.label)}</option>`
+      ).join("");
+
+      openDrawer(
+        effectiveTitle,
+        `
+        ${tombAlertHtml}
+        ${previewHtml}
+        <div class="chip-row">
+          ${stateBadge(f.state)}
+          ${roleBadge(f.rootRole)}
+          <span class="badge info">${esc(f.ext || f.mimeType || "")}</span>
+          ${f.hasGps ? `<span class="badge ok">GPS</span>` : ""}
+          ${f.stackId ? `<span class="badge info">⧉ Stack ${f.isStackPrimary ? "(Winner)" : ""}</span>` : ""}
+          ${manual.title || manual.notes || manual.takenAt ? `<span class="badge warn">Manual override</span>` : ""}
+        </div>
+
+        <div class="kv-grid">
+          <div class="kv-key">Zone / Root</div><div class="kv-val mono">${esc(f.scanRootId || "primary")} (${esc(f.rootRole || "staging")})</div>
+          <div class="kv-key">Relative Path</div><div class="kv-val mono">${esc(f.relPath)}</div>
+          <div class="kv-key">Drive File ID</div><div class="kv-val mono">${esc(f.driveFileId)}</div>
+          <div class="kv-key">Logical Photo ID</div><div class="kv-val mono">${esc(f.photoId)}</div>
+          <div class="kv-key">SHA-256</div><div class="kv-val mono">${esc(f.sha256 || "—")}</div>
+          <div class="kv-key">Size</div><div class="kv-val">${esc(formatBytes(f.sizeBytes))}</div>
+          <div class="kv-key">Dimensions</div><div class="kv-val">${f.width && f.height ? esc(`${f.width} × ${f.height}`) : "—"}</div>
+          <div class="kv-key">Captured</div><div class="kv-val">${esc(f.takenAt || "—")} <span class="muted">(${esc(f.takenAtSource || "unknown")})</span></div>
+          <div class="kv-key">Camera</div><div class="kv-val">${esc([f.cameraMake, f.cameraModel].filter(Boolean).join(" ") || "—")}</div>
+          <div class="kv-key">GPS (private)</div><div class="kv-val">${gpsHtml}</div>
+        </div>
+
+        <div class="action-box">
+          <div class="section-heading" style="margin-bottom:0.2rem;">
+            <span>Curation &amp; Manual Overrides</span>
+            <span class="muted" style="font-size:0.72rem;">Originals stay byte-immutable</span>
           </div>
-
-          <div class="action-box">
-            <div class="section-heading" style="margin-bottom:0.2rem;">
-              <span>Safe Drive Actions</span>
-              <span class="muted" style="font-size:0.72rem;">Queued in Review → Operations</span>
-            </div>
-            <div class="chip-row">
-              <button id="btnQueueQuarantine" class="warn-btn" type="button">Queue Quarantine</button>
-            </div>
-            ${folderMoveOpts ? `
+          <form id="manualMetaForm" class="form-stack">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;">
               <div class="form-field">
-                <label for="moveTargetSelect">Move to folder</label>
-                <div style="display:flex;gap:0.45rem;">
-                  <select id="moveTargetSelect">${folderMoveOpts}</select>
-                  <button id="btnQueueMove" class="secondary" type="button">Queue Move</button>
-                </div>
-              </div>` : ""}
+                <label for="metaPick">Export Pick Status</label>
+                <select id="metaPick">
+                  <option value="neutral" ${pick === "neutral" ? "selected" : ""}>Neutral</option>
+                  <option value="pick" ${pick === "pick" ? "selected" : ""}>✓ Pick (Export)</option>
+                  <option value="reject" ${pick === "reject" ? "selected" : ""}>✕ Reject</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="metaRating">Star Rating (0–5)</label>
+                <select id="metaRating">
+                  ${[0, 1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${rating === n ? "selected" : ""}>${n === 0 ? "Unrated (0)" : "★".repeat(n) + ` (${n})`}</option>`).join("")}
+                </select>
+              </div>
+            </div>
             <div class="form-field">
-              <label for="renameInput">Rename file</label>
-              <div style="display:flex;gap:0.45rem;">
-                <input id="renameInput" type="text" value="${esc(f.name || "")}" />
-                <button id="btnQueueRename" class="secondary" type="button">Queue Rename</button>
-              </div>
+              <label for="metaTitle">Title override</label>
+              <input id="metaTitle" type="text" value="${esc(manual.title || "")}" placeholder="Optional display title" />
             </div>
-            <div id="opActionMsg" class="muted" style="font-size:0.78rem;"></div>
+            <div class="form-field">
+              <label for="metaTags">Tags (comma-separated — use 'export', 'icloud', 'gphotos')</label>
+              <input id="metaTags" type="text" value="${esc((f.tags || []).join(", "))}" placeholder="family, vacation, export" />
+            </div>
+            <div class="form-field">
+              <label for="metaCategories">Categories (comma-separated)</label>
+              <input id="metaCategories" type="text" value="${esc((f.categories || []).join(", "))}" placeholder="archive, favorite" />
+            </div>
+            <div class="form-field">
+              <label for="metaTakenAt">Captured date override (ISO-8601)</label>
+              <input id="metaTakenAt" type="text" value="${esc(manual.takenAt || "")}" placeholder="2025-07-14T19:42:08" />
+            </div>
+            <div class="form-field">
+              <label for="metaNotes">Notes / diary entry</label>
+              <textarea id="metaNotes" placeholder="Optional personal notes">${esc(manual.notes || "")}</textarea>
+            </div>
+            <div class="item-row">
+              <button type="submit">Save curation &amp; overrides</button>
+              <span id="metaSaveMsg" class="muted" style="font-size:0.78rem;"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="action-box">
+          <div class="section-heading" style="margin-bottom:0.2rem;">
+            <span>Safe Preservation &amp; Drive Actions (ADR-0008)</span>
+            <span class="muted" style="font-size:0.72rem;">Review → Operations</span>
           </div>
 
-          ${photo ? `<div><div class="section-heading">Logical Photo Override</div><pre class="json-box">${esc(JSON.stringify(photo, null, 2))}</pre></div>` : ""}
-          <div>
-            <div class="section-heading">Version History (v${esc(f.currentVersion ?? 1)})</div>
-            ${versionsHtml}
-          </div>
-          `
-        );
-
-        drawerBackdrop.dataset.activeFileId = driveFileId;
-
-        function thumbSlotStillOpen(expectedId) {
-          return (
-            !drawerBackdrop.classList.contains("hidden") &&
-            drawerBackdrop.dataset.activeFileId === expectedId
-          );
-        }
-
-        // Load or lazily generate private WebP thumbnail for image files, with Drive embed fallback.
-        if (isImage) {
-          const previewSlot = document.getElementById("previewSlot");
-          const thumbStatus = document.getElementById("thumbStatus");
-          const embedBtn = document.getElementById("btnToggleDriveEmbed");
-
-          const showDriveEmbed = (reason) => {
-            if (!previewSlot) return;
-            previewSlot.innerHTML = `
-              <iframe
-                src="${esc(previewUrl)}"
-                title="${esc(effectiveTitle)}"
-                class="preview-iframe"
-                loading="lazy"
-                allow="autoplay"
-              ></iframe>
-              <div class="item-row" style="width:100%;font-size:0.78rem;">
-                <span class="muted">${esc(reason || "Google Drive preview")}</span>
-                <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
-              </div>`;
-          };
-
-          if (embedBtn) embedBtn.addEventListener("click", () => showDriveEmbed());
-
-          (async () => {
-            try {
-              const thumb = await catalog.getThumbnailUrl(f, { generateIfMissing: true });
-              if (!thumb || !thumb.url || !previewSlot || !thumbSlotStillOpen(driveFileId)) return;
-              const img = document.createElement("img");
-              img.src = thumb.url;
-              img.alt = effectiveTitle;
-              img.className = "thumb-img";
-              img.loading = "eager";
-              const label = thumb.cached
-                ? "Cached WebP thumbnail"
-                : "Generated WebP thumbnail";
-              if (thumbStatus) thumbStatus.replaceWith(img);
-              if (embedBtn) embedBtn.title = label;
-              const metaNote = document.createElement("span");
-              metaNote.className = "muted";
-              metaNote.style.fontSize = "0.74rem";
-              metaNote.textContent = label + (thumb.width && thumb.height ? ` · ${thumb.width}×${thumb.height}` : "");
-              previewSlot.appendChild(metaNote);
-
-              f.thumbPath = thumb.thumbPath;
-              f.thumbStatus = "ready";
-              const rowItem = state.files.items.find((it) => (it.driveFileId || it.id) === driveFileId);
-              if (rowItem) {
-                rowItem.thumbPath = thumb.thumbPath;
-                rowItem.thumbStatus = "ready";
-              }
-              document.querySelectorAll(`[data-thumb-for="${CSS.escape(driveFileId)}"]`).forEach((el) => {
-                const mini = document.createElement("img");
-                mini.src = thumb.url;
-                mini.alt = "";
-                mini.className = "thumb-mini";
-                mini.loading = "lazy";
-                el.replaceWith(mini);
-              });
-            } catch (err) {
-              if (!thumbSlotStillOpen(driveFileId)) return;
-              showDriveEmbed(`Thumbnail unavailable (${err.message || "error"}) — showing Drive embed`);
-            }
-          })();
-        }
-
-        document.getElementById("manualMetaForm").addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const msg = document.getElementById("metaSaveMsg");
-          msg.textContent = "Saving…";
-          try {
-            await catalog.updateFileManualMetadata(driveFileId, {
-              tags: parseTagList(document.getElementById("metaTags").value),
-              categories: parseTagList(document.getElementById("metaCategories").value),
-              manual: {
-                title: document.getElementById("metaTitle").value,
-                notes: document.getElementById("metaNotes").value,
-                takenAt: document.getElementById("metaTakenAt").value,
-              },
-            });
-            msg.textContent = "Saved.";
-          } catch (err) {
-            msg.textContent = `Error: ${err.message}`;
+          ${
+            canonicalRoot && f.rootRole !== "canonical" && f.state === "present"
+              ? `<div class="form-field">
+                   <label for="promoteRelDirInput">Promote to Curated (${esc(canonicalRoot.label || "curated")}) folder path</label>
+                   <div style="display:flex;gap:0.45rem;">
+                     <input id="promoteRelDirInput" type="text" value="${esc(defaultRefinedDir)}" placeholder="e.g. 2024/2024-07 Vacation" />
+                     <button id="btnQueuePromote" class="ok-btn" type="button">Queue Promote</button>
+                   </div>
+                 </div>`
+              : ""
           }
-        });
 
-        const opMsg = document.getElementById("opActionMsg");
-        const queueCommon = {
-          driveFileId: f.driveFileId,
-          fromParentId: f.parentId,
-          fromRelPath: f.relPath,
-          fromName: f.name,
-          expectedSha256: f.sha256,
+          <div class="chip-row">
+            ${f.state === "present" ? `<button id="btnQueueQuarantine" class="warn-btn" type="button">Queue Quarantine</button>` : ""}
+            ${
+              f.state === "quarantined" || f.state === "missing"
+                ? `<div style="display:flex;gap:0.4rem;flex-wrap:wrap;width:100%;">
+                     <select id="purgeReasonSelect" style="flex:1;">${deleteReasonOpts}</select>
+                     <button id="btnQueuePurge" class="err-btn" type="button">${f.state === "quarantined" ? "Move to _to_purge + Tombstone" : "Record Deletion Tombstone"}</button>
+                   </div>`
+                : ""
+            }
+          </div>
+
+          ${
+            folderMoveOpts && f.state === "present"
+              ? `<div class="form-field">
+                   <label for="moveTargetSelect">Move to existing folder</label>
+                   <div style="display:flex;gap:0.45rem;">
+                     <select id="moveTargetSelect">${folderMoveOpts}</select>
+                     <button id="btnQueueMove" class="secondary" type="button">Queue Move</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+
+          ${
+            f.state === "present"
+              ? `<div class="form-field">
+                   <label for="renameInput">Rename file</label>
+                   <div style="display:flex;gap:0.45rem;">
+                     <input id="renameInput" type="text" value="${esc(f.name || "")}" />
+                     <button id="btnQueueRename" class="secondary" type="button">Queue Rename</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+          <div id="opActionMsg" class="muted" style="font-size:0.78rem;"></div>
+        </div>
+
+        ${photo ? `<div><div class="section-heading">Logical Photo Record</div><pre class="json-box">${esc(JSON.stringify(photo, null, 2))}</pre></div>` : ""}
+        <div>
+          <div class="section-heading">Version History (v${esc(f.currentVersion ?? 1)})</div>
+          ${versionsHtml}
+        </div>`
+      );
+
+      drawerBackdrop.dataset.activeFileId = driveFileId;
+      const thumbSlotStillOpen = (expectedId) =>
+        !drawerBackdrop.classList.contains("hidden") &&
+        drawerBackdrop.dataset.activeFileId === expectedId;
+
+      if (isImage) {
+        const previewSlot = document.getElementById("previewSlot");
+        const thumbStatus = document.getElementById("thumbStatus");
+        const embedBtn = document.getElementById("btnToggleDriveEmbed");
+
+        const showDriveEmbed = (reason) => {
+          if (!previewSlot) return;
+          previewSlot.innerHTML = `
+            <iframe src="${esc(previewUrl)}" title="${esc(effectiveTitle)}" class="preview-iframe" loading="lazy" allow="autoplay"></iframe>
+            <div class="item-row" style="width:100%;font-size:0.78rem;">
+              <span class="muted">${esc(reason || "Google Drive preview")}</span>
+              <a href="${esc(driveUrl)}" target="_blank" rel="noopener">Open in Google Drive</a>
+            </div>`;
         };
+        embedBtn?.addEventListener("click", () => showDriveEmbed());
 
-        document.getElementById("btnQueueQuarantine").addEventListener("click", async () => {
-          opMsg.textContent = "Queuing…";
+        (async () => {
           try {
-            const op = await catalog.queueOperation({
-              ...queueCommon,
-              type: "quarantine",
-              status: "pending",
-              reason: "Queued from Library",
-            });
-            opMsg.textContent = `Queued quarantine op ${op.id} (approve in Review → Operations).`;
-          } catch (err) {
-            opMsg.textContent = `Error: ${err.message}`;
-          }
-        });
-
-        const moveBtn = document.getElementById("btnQueueMove");
-        if (moveBtn) {
-          moveBtn.addEventListener("click", async () => {
-            const sel = document.getElementById("moveTargetSelect");
-            const opt = sel.options[sel.selectedIndex];
-            const targetRel = opt.dataset.rel ? `${opt.dataset.rel}/${f.name}` : f.name;
-            opMsg.textContent = "Queuing…";
-            try {
-              const op = await catalog.queueOperation({
-                ...queueCommon,
-                type: "move",
-                status: "pending",
-                targetParentId: sel.value,
-                targetRelPath: targetRel,
-                reason: "Queued move from Library",
-              });
-              opMsg.textContent = `Queued move op ${op.id} (approve in Review → Operations).`;
-            } catch (err) {
-              opMsg.textContent = `Error: ${err.message}`;
+            const thumb = await catalog.getThumbnailUrl(f, { generateIfMissing: true });
+            if (!thumb || !thumb.url || !previewSlot || !thumbSlotStillOpen(driveFileId)) return;
+            const img = document.createElement("img");
+            img.src = thumb.url;
+            img.alt = effectiveTitle;
+            img.className = "thumb-img";
+            img.loading = "eager";
+            if (thumbStatus) thumbStatus.replaceWith(img);
+            f.thumbPath = thumb.thumbPath;
+            f.thumbStatus = "ready";
+            const rowItem = state.files.items.find((it) => (it.driveFileId || it.id) === driveFileId);
+            if (rowItem) {
+              rowItem.thumbPath = thumb.thumbPath;
+              rowItem.thumbStatus = "ready";
             }
-          });
-        }
-
-        document.getElementById("btnQueueRename").addEventListener("click", async () => {
-          const newName = document.getElementById("renameInput").value.trim();
-          if (!newName || newName === f.name) {
-            opMsg.textContent = "Enter a different filename first.";
-            return;
-          }
-          opMsg.textContent = "Queuing…";
-          try {
-            const parentDir = (f.relPath || "").includes("/")
-              ? f.relPath.slice(0, f.relPath.lastIndexOf("/"))
-              : "";
-            const op = await catalog.queueOperation({
-              ...queueCommon,
-              type: "rename",
-              status: "pending",
-              targetName: newName,
-              targetRelPath: parentDir ? `${parentDir}/${newName}` : newName,
-              reason: "Queued rename from Library",
-            });
-            opMsg.textContent = `Queued rename op ${op.id} (approve in Review → Operations).`;
           } catch (err) {
-            opMsg.textContent = `Error: ${err.message}`;
+            if (!thumbSlotStillOpen(driveFileId)) return;
+            showDriveEmbed(`Thumbnail unavailable (${err.message || "error"}) — showing Drive embed`);
           }
-        });
-      } catch (err) {
-        openDrawer("Error", `<div class="banner err">${esc(err.message)}</div>`);
+        })();
       }
-    }
 
-    // --- Tab 1: Library ---
-
-    async function loadFilesPage(append = false) {
-      if (!append) {
-        state.files.items = [];
-        state.files.cursor = null;
-      }
-      const res = await catalog.fetchFiles({
-        parentId: state.files.filterParent,
-        year: state.files.filterYear,
-        state: state.files.filterState,
-        cursor: append ? state.files.cursor : null,
-        pageSize: 50,
+      document.getElementById("manualMetaForm")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const msg = document.getElementById("metaSaveMsg");
+        msg.textContent = "Saving…";
+        try {
+          const patch = await catalog.updateFileManualMetadata(driveFileId, {
+            pickStatus: document.getElementById("metaPick").value,
+            rating: Number(document.getElementById("metaRating").value),
+            tags: parseTagList(document.getElementById("metaTags").value),
+            categories: parseTagList(document.getElementById("metaCategories").value),
+            manual: {
+              title: document.getElementById("metaTitle").value,
+              notes: document.getElementById("metaNotes").value,
+              takenAt: document.getElementById("metaTakenAt").value,
+            },
+          });
+          const rowItem = state.files.items.find((it) => (it.driveFileId || it.id) === driveFileId);
+          if (rowItem) Object.assign(rowItem, patch);
+          msg.textContent = "Saved.";
+          if (state.activeTab === "library") drawLibraryView();
+        } catch (err) {
+          msg.textContent = `Error: ${err.message}`;
+        }
       });
-      state.files.items = append ? state.files.items.concat(res.items) : res.items;
-      state.files.cursor = res.nextCursor;
-      drawLibraryView();
+
+      const opMsg = document.getElementById("opActionMsg");
+      const queueCommon = {
+        driveFileId: f.driveFileId || f.id,
+        fromRootId: f.scanRootId || "primary",
+        fromRootRole: f.rootRole || "staging",
+        fromState: f.state || "present",
+        fromParentId: f.parentId || "",
+        fromRelPath: f.relPath || "",
+        fromName: f.name || "",
+        sizeBytes: f.sizeBytes || 0,
+        expectedSha256: f.sha256 || null,
+        requestedBy: auth.currentUser?.email || null,
+      };
+
+      document.getElementById("btnQueuePromote")?.addEventListener("click", async () => {
+        if (!canonicalRoot) return;
+        const relDir = (document.getElementById("promoteRelDirInput")?.value || "").trim().replace(/^\/+|\/+$/g, "");
+        opMsg.textContent = "Queuing promote…";
+        try {
+          const op = await catalog.queueOperation({
+            ...queueCommon,
+            type: "promote",
+            status: "pending",
+            targetRootId: canonicalRoot.rootId || canonicalRoot.id,
+            targetRootFolderId: canonicalRoot.driveFolderId,
+            targetRelDir: relDir,
+            targetRelPath: relDir ? `${relDir}/${f.name}` : f.name,
+            reason: `Promote from ${f.scanRootId || "RAW"} to Curated (${relDir || "root"})`,
+          });
+          opMsg.textContent = `Queued promote op ${op.id} (approve in Review → Operations).`;
+        } catch (err) {
+          opMsg.textContent = `Error: ${err.message}`;
+        }
+      });
+
+      document.getElementById("btnQueueQuarantine")?.addEventListener("click", async () => {
+        opMsg.textContent = "Queuing…";
+        try {
+          const op = await catalog.queueOperation({
+            ...queueCommon,
+            type: "quarantine",
+            status: "pending",
+            reason: "Queued from Library Inspector",
+          });
+          opMsg.textContent = `Queued quarantine op ${op.id} (approve in Review → Operations).`;
+        } catch (err) {
+          opMsg.textContent = `Error: ${err.message}`;
+        }
+      });
+
+      document.getElementById("btnQueuePurge")?.addEventListener("click", async () => {
+        const reasonCode = document.getElementById("purgeReasonSelect")?.value || "unwanted";
+        const opType = f.state === "quarantined" ? "purge_quarantined" : "mark_deleted";
+        opMsg.textContent = "Queuing tombstone + _to_purge…";
+        try {
+          const op = await catalog.queueOperation({
+            ...queueCommon,
+            type: opType,
+            status: "pending",
+            reasonCode,
+            reason: `Permanent removal (${reasonCode})`,
+          });
+          opMsg.textContent = `Queued ${opType} op ${op.id} (approve in Review → Operations).`;
+        } catch (err) {
+          opMsg.textContent = `Error: ${err.message}`;
+        }
+      });
+
+      document.getElementById("btnQueueMove")?.addEventListener("click", async () => {
+        const sel = document.getElementById("moveTargetSelect");
+        const opt = sel.options[sel.selectedIndex];
+        const targetRel = opt.dataset.rel ? `${opt.dataset.rel}/${f.name}` : f.name;
+        opMsg.textContent = "Queuing…";
+        try {
+          const op = await catalog.queueOperation({
+            ...queueCommon,
+            type: "move",
+            status: "pending",
+            targetParentId: sel.value,
+            targetRelPath: targetRel,
+            reason: "Queued move from Library",
+          });
+          opMsg.textContent = `Queued move op ${op.id} (approve in Review → Operations).`;
+        } catch (err) {
+          opMsg.textContent = `Error: ${err.message}`;
+        }
+      });
+
+      document.getElementById("btnQueueRename")?.addEventListener("click", async () => {
+        const newName = document.getElementById("renameInput").value.trim();
+        if (!newName || newName === f.name) {
+          opMsg.textContent = "Enter a different filename first.";
+          return;
+        }
+        opMsg.textContent = "Queuing…";
+        try {
+          const parentDir = (f.relPath || "").includes("/")
+            ? f.relPath.slice(0, f.relPath.lastIndexOf("/"))
+            : "";
+          const op = await catalog.queueOperation({
+            ...queueCommon,
+            type: "rename",
+            status: "pending",
+            targetName: newName,
+            targetRelPath: parentDir ? `${parentDir}/${newName}` : newName,
+            reason: "Queued rename from Library",
+          });
+          opMsg.textContent = `Queued rename op ${op.id} (approve in Review → Operations).`;
+        } catch (err) {
+          opMsg.textContent = `Error: ${err.message}`;
+        }
+      });
+    } catch (err) {
+      openDrawer("Error", `<div class="banner err">${esc(err.message)}</div>`);
     }
+  }
 
-    function drawLibraryView() {
-      const folderOpts = state.folders
-        .map(
-          (f) =>
-            `<option value="${esc(f.folderId || f.id)}" ${state.files.filterParent === (f.folderId || f.id) ? "selected" : ""}>${esc(f.relPath || "(root)")} (${f.directFileCount ?? 0})</option>`
-        )
-        .join("");
+  // --- Tab 1: Library (Visual Grid + Lightbox + Multi-Select Bulk Curation + Table) ---
 
-      const years = Object.keys(state.stats?.byYear || {}).filter((y) => y !== "unknown").sort().reverse();
-      const yearOpts = years
-        .map(
-          (y) => `<option value="${esc(y)}" ${state.files.filterYear === y ? "selected" : ""}>${esc(y)}</option>`
-        )
-        .join("");
+  async function loadFilesPage(append = false) {
+    if (!append) {
+      state.files.items = [];
+      state.files.cursor = null;
+      state.library.checkedIds.clear();
+    }
+    const res = await catalog.fetchFiles({
+      parentId: state.files.filterParent,
+      year: state.files.filterYear,
+      state: state.files.filterState,
+      rootRole: state.files.filterRole,
+      curationFilter: state.files.filterCuration,
+      cursor: append ? state.files.cursor : null,
+      pageSize: 50,
+    });
+    state.files.items = append ? state.files.items.concat(res.items) : res.items;
+    state.files.cursor = res.nextCursor;
+    drawLibraryView();
+  }
 
-      const promptHtml = state.stats && !hasYearData(state.stats)
+  function buildHighlightsStripHtml(items) {
+    if (!state.library.showHighlights || !items.length) return "";
+    const pool = items.filter((x) => x.state === "present");
+    if (!pool.length) return "";
+    const offset = (state.library.highlightSeed * 7) % pool.length;
+    const picks = [];
+    for (let i = 0; i < Math.min(8, pool.length); i++) {
+      picks.push(pool[(offset + i * 3) % pool.length]);
+    }
+    return `
+      <div class="panel" style="padding:0.75rem 0.9rem;margin-bottom:0.85rem;">
+        <div class="item-row" style="margin-bottom:0.5rem;">
+          <strong style="font-size:0.84rem;">Rediscover Highlights</strong>
+          <button type="button" class="secondary icon-btn" id="btnShuffleHighlights">Shuffle ↻</button>
+        </div>
+        <div class="highlights-strip">
+          ${picks
+            .map((f) => {
+              const fid = f.driveFileId || f.id;
+              const thumb =
+                f.thumbStatus === "ready" && f.thumbPath
+                  ? `<span data-thumb-path="${esc(f.thumbPath)}">${esc((f.ext || "img").slice(0, 4))}</span>`
+                  : `<span>${esc((f.ext || "img").slice(0, 4))}</span>`;
+              return `
+                <div class="highlight-card" data-open-lightbox="${esc(fid)}">
+                  <div class="highlight-card-img">${thumb}</div>
+                  <div class="highlight-card-meta">
+                    <div class="truncate" style="font-weight:600;">${esc(f.manual?.title || f.name)}</div>
+                    <div class="muted">${esc((f.takenAt || "").slice(0, 10) || "Undated")}</div>
+                  </div>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </div>`;
+  }
+
+  function drawLibraryView() {
+    const folderOpts = state.folders
+      .map(
+        (f) =>
+          `<option value="${esc(f.folderId || f.id)}" ${state.files.filterParent === (f.folderId || f.id) ? "selected" : ""}>[${f.rootRole === "canonical" ? "Curated" : "RAW"}] ${esc(f.relPath || "(root)")} (${f.directFileCount ?? 0})</option>`
+      )
+      .join("");
+
+    const years = Object.keys(state.stats?.byYear || {})
+      .filter((y) => y !== "unknown")
+      .sort()
+      .reverse();
+    const yearOpts = years
+      .map(
+        (y) =>
+          `<option value="${esc(y)}" ${state.files.filterYear === y ? "selected" : ""}>${esc(y)}</option>`
+      )
+      .join("");
+
+    const promptHtml =
+      state.stats && !hasYearData(state.stats)
         ? `<div class="prompt-strip">
              <span>Years taken &amp; camera details haven't been indexed yet.</span>
              <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
            </div>`
         : "";
 
-      const summaryChip = state.stats
-        ? `<span class="muted" style="font-size:0.8rem;">${(state.stats.totalFiles ?? 0).toLocaleString()} files &middot; ${(state.stats.totalFolders ?? 0).toLocaleString()} folders &middot; showing ${state.files.items.length}</span>`
-        : `<span class="muted" style="font-size:0.8rem;">Showing ${state.files.items.length}</span>`;
+    const { visibleItems, stackCountsById } = collapseBurstStacksForGrid(state.files.items, {
+      collapseStacks: state.library.collapseStacks,
+    });
 
-      const rowsDesktop = state.files.items
+    const checkedCount = state.library.checkedIds.size;
+    const canonicalRoot = state.roots.find((r) => r.role === "canonical");
+
+    const bulkBarHtml =
+      checkedCount > 0
+        ? `<div class="bulk-bar">
+             <strong style="font-size:0.82rem;">${checkedCount} selected:</strong>
+             <button type="button" class="ok-btn icon-btn" data-bulk-pick="pick">✓ Pick</button>
+             <button type="button" class="err-btn icon-btn" data-bulk-pick="reject">✕ Reject</button>
+             <button type="button" class="secondary icon-btn" data-bulk-pick="neutral">Clear Flag</button>
+             <select id="bulkStarSelect" style="padding:0.28rem 0.5rem;font-size:0.78rem;">
+               <option value="">Set Stars…</option>
+               <option value="5">★★★★★ (5)</option>
+               <option value="4">★★★★ (4)</option>
+               <option value="3">★★★ (3 — Export)</option>
+               <option value="2">★★ (2)</option>
+               <option value="1">★ (1)</option>
+               <option value="0">Clear (0)</option>
+             </select>
+             <form id="bulkTagForm" style="display:inline-flex;gap:0.3rem;">
+               <input type="text" id="bulkTagInput" placeholder="+ Tag (e.g. export)…" style="width:140px;padding:0.28rem 0.5rem;font-size:0.78rem;" />
+               <button type="submit" class="secondary icon-btn">Tag</button>
+             </form>
+             ${checkedCount >= 2 ? `<button type="button" class="icon-btn" id="btnBulkGroupBurst" title="Group selected shots into a Burst Stack (keeps all in archive, exports 1)">⧉ Group Burst (${checkedCount})</button>` : ""}
+             ${
+               canonicalRoot
+                 ? `<div style="display:inline-flex;gap:0.3rem;align-items:center;">
+                      <input type="text" id="bulkPromoteDir" placeholder="Curated dir (e.g. 2024/2024-07)" style="width:175px;padding:0.28rem 0.5rem;font-size:0.78rem;" />
+                      <button type="button" class="ok-btn icon-btn" id="btnBulkPromote">Queue Promote</button>
+                    </div>`
+                 : ""
+             }
+             <button type="button" class="warn-btn icon-btn" id="btnBulkQuarantine">Queue Quarantine</button>
+             <button type="button" class="secondary icon-btn" id="btnBulkClearSel">Clear</button>
+           </div>`
+        : "";
+
+    let mainListingHtml = "";
+    if (state.library.viewMode === "grid") {
+      const tilesHtml = visibleItems
         .map((f) => {
           const fid = f.driveFileId || f.id;
-          const thumbEl = f.thumbStatus === "ready" && f.thumbPath
-            ? `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">…</span>`
-            : `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}">${esc((f.ext || "img").slice(0, 4))}</span>`;
+          const checked = state.library.checkedIds.has(fid);
+          const rating = Number(f.rating || 0);
+          const pick = f.pickStatus || "neutral";
+          const stackCount = f.stackId ? stackCountsById[f.stackId] || 0 : 0;
+          const thumbInner =
+            f.thumbStatus === "ready" && f.thumbPath
+              ? `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">${esc(f.ext || "img")}</span>`
+              : `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}">${esc(f.ext || "img")}</span>`;
+
+          const leftPills = [];
+          if (state.library.selectMode || checked) {
+            leftPills.push(
+              `<input type="checkbox" class="tile-check" data-tile-check="${esc(fid)}" ${checked ? "checked" : ""} aria-label="Select ${esc(f.name)}" />`
+            );
+          }
+          if (f.previouslyDeleted) {
+            leftPills.push(`<span class="tile-pill tomb" title="Matches deletion tombstone">⚠ Deleted Before</span>`);
+          } else if (pick === "pick") {
+            leftPills.push(`<span class="tile-pill pick">✓ Pick</span>`);
+          } else if (pick === "reject") {
+            leftPills.push(`<span class="tile-pill reject">✕ Reject</span>`);
+          }
+
+          const rightPills = [];
+          if (stackCount > 1) {
+            rightPills.push(`<span class="tile-pill stack" title="Burst stack (${stackCount} frames)">⧉ ${stackCount}</span>`);
+          }
+          rightPills.push(`<span class="tile-pill">${esc((f.ext || "").toUpperCase() || "FILE")}</span>`);
+
           return `
-          <tr>
-            <td>
-              <div class="file-cell">
-                ${thumbEl}
-                <div>
-                  <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
-                  <div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div>
+            <article class="photo-tile ${checked ? "is-checked" : ""}">
+              <div class="photo-tile-media" data-tile-click="${esc(fid)}">
+                ${thumbInner}
+                <div class="tile-overlay-top">
+                  <div style="display:flex;gap:0.25rem;align-items:center;">${leftPills.join("")}</div>
+                  <div style="display:flex;gap:0.25rem;">${rightPills.join("")}</div>
+                </div>
+                <div class="tile-overlay-bottom">
+                  <span>${rating > 0 ? `<span class="tile-pill" style="color:#fbbf24;">${"★".repeat(rating)}</span>` : ""}</span>
+                  <span class="tile-pill">${f.rootRole === "canonical" ? "Curated" : "RAW"}</span>
                 </div>
               </div>
-            </td>
-            <td>${stateBadge(f.state)}</td>
-            <td>${esc(f.ext || "")}</td>
-            <td>${esc(formatBytes(f.sizeBytes))}</td>
-            <td>${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")}</td>
-            <td>${f.hasGps ? `<span class="badge ok">GPS</span>` : `<span class="muted">—</span>`}</td>
-          </tr>`;
+              <div class="photo-tile-body">
+                <div class="photo-tile-title-row">
+                  <strong class="truncate" title="${esc(f.relPath || f.name)}">${esc(f.manual?.title || f.name)}</strong>
+                  <button type="button" class="link-btn muted" data-file-id="${esc(fid)}" title="Open technical inspector &amp; Drive actions" style="font-size:0.78rem;">⋯</button>
+                </div>
+                <div class="muted" style="font-size:0.72rem;">
+                  ${esc(((f.manual?.takenAt || f.takenAt || "").slice(0, 10)) || "Undated")}
+                  ${f.cameraModel ? ` · ${esc(f.cameraModel)}` : ""}
+                </div>
+                ${
+                  f.hasGps || (f.tags && f.tags.length)
+                    ? `<div class="chip-row" style="margin-top:0.15rem;">
+                         ${f.hasGps ? `<span class="badge ok" style="font-size:0.65rem;">GPS</span>` : ""}
+                         ${(f.tags || []).slice(0, 2).map((t) => `<span class="badge info" style="font-size:0.65rem;">#${esc(t)}</span>`).join("")}
+                       </div>`
+                    : ""
+                }
+              </div>
+            </article>`;
         })
         .join("");
 
-      const cardsMobile = state.files.items
+      mainListingHtml = visibleItems.length
+        ? `<div class="photo-grid">${tilesHtml}</div>`
+        : `<div class="panel muted">No photos match this filter.</div>`;
+    } else {
+      const rowsDesktop = visibleItems
         .map((f) => {
           const fid = f.driveFileId || f.id;
-          const thumbEl = f.thumbStatus === "ready" && f.thumbPath
-            ? `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">…</span>`
-            : `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}">${esc((f.ext || "img").slice(0, 4))}</span>`;
+          const rating = Number(f.rating || 0);
+          const thumbEl =
+            f.thumbStatus === "ready" && f.thumbPath
+              ? `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}" data-thumb-cls="thumb-mini">…</span>`
+              : `<span class="thumb-placeholder" data-thumb-for="${esc(fid)}">${esc((f.ext || "img").slice(0, 4))}</span>`;
           return `
-          <div class="item-card">
-            <div class="file-cell">
-              ${thumbEl}
-              <div style="flex:1;min-width:0;">
-                <div class="item-row">
-                  <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
-                  ${stateBadge(f.state)}
+            <tr>
+              <td>
+                <div class="file-cell">
+                  ${state.library.selectMode ? `<input type="checkbox" data-tile-check="${esc(fid)}" ${state.library.checkedIds.has(fid) ? "checked" : ""} />` : ""}
+                  <button type="button" class="link-btn" data-open-lightbox="${esc(fid)}" style="display:inline-flex;">${thumbEl}</button>
+                  <div>
+                    <button class="link-btn" data-file-id="${esc(fid)}">${esc(f.manual?.title || f.name)}</button>
+                    <div class="muted mono" style="font-size:0.74rem;">${esc(f.relPath)}</div>
+                  </div>
                 </div>
-                <div class="muted" style="font-size:0.78rem;">${esc(formatBytes(f.sizeBytes))} &middot; ${esc(f.ext || "")} &middot; ${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")} ${f.hasGps ? "&middot; GPS" : ""}</div>
-              </div>
-            </div>
-          </div>`;
+              </td>
+              <td>${roleBadge(f.rootRole)} ${stateBadge(f.state)}</td>
+              <td>${f.pickStatus === "pick" ? `<span class="badge ok">Pick</span>` : f.pickStatus === "reject" ? `<span class="badge err">Reject</span>` : ""} ${rating > 0 ? `<span style="color:#fbbf24;">${"★".repeat(rating)}</span>` : ""}</td>
+              <td>${esc(f.ext || "")}</td>
+              <td>${esc(formatBytes(f.sizeBytes))}</td>
+              <td>${esc((f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—")}</td>
+              <td>${f.hasGps ? `<span class="badge ok">GPS</span>` : `<span class="muted">—</span>`}</td>
+            </tr>`;
         })
         .join("");
 
-      viewContent.innerHTML = `
-        ${promptHtml}
-        <div class="toolbar">
+      mainListingHtml = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Photo</th><th>Zone / State</th><th>Curation</th><th>Ext</th><th>Size</th><th>Taken</th><th>GPS</th></tr></thead>
+            <tbody>${rowsDesktop || `<tr><td colspan="7" class="muted">No files match this filter.</td></tr>`}</tbody>
+          </table>
+        </div>`;
+    }
+
+    viewContent.innerHTML = `
+      ${promptHtml}
+      ${buildHighlightsStripHtml(state.files.items)}
+      <div class="toolbar" style="justify-content:space-between;">
+        <div class="chip-row" style="align-items:center;">
+          <select id="filterRole" title="Filter by storage zone">
+            <option value="" ${state.files.filterRole === "" ? "selected" : ""}>All zones</option>
+            <option value="canonical" ${state.files.filterRole === "canonical" ? "selected" : ""}>Curated (Canonical)</option>
+            <option value="staging" ${state.files.filterRole === "staging" ? "selected" : ""}>RAW (Staging)</option>
+          </select>
           <select id="filterFolder"><option value="">All folders</option>${folderOpts}</select>
           <select id="filterYear"><option value="">All years</option>${yearOpts}</select>
+          <select id="filterCuration">
+            <option value="" ${state.files.filterCuration === "" ? "selected" : ""}>All curation</option>
+            <option value="pick" ${state.files.filterCuration === "pick" ? "selected" : ""}>✓ Picks</option>
+            <option value="reject" ${state.files.filterCuration === "reject" ? "selected" : ""}>✕ Rejects</option>
+            <option value="previously_deleted" ${state.files.filterCuration === "previously_deleted" ? "selected" : ""}>⚠ Previously Deleted</option>
+          </select>
           <select id="filterState">
             <option value="all" ${state.files.filterState === "all" ? "selected" : ""}>All states</option>
             <option value="present" ${state.files.filterState === "present" ? "selected" : ""}>Present</option>
             <option value="quarantined" ${state.files.filterState === "quarantined" ? "selected" : ""}>Quarantined</option>
+            <option value="purged" ${state.files.filterState === "purged" ? "selected" : ""}>Purged</option>
             <option value="missing" ${state.files.filterState === "missing" ? "selected" : ""}>Missing</option>
           </select>
-          ${summaryChip}
         </div>
-        <div class="table-wrap desktop-only">
-          <table>
-            <thead><tr><th>Photo</th><th>State</th><th>Ext</th><th>Size</th><th>Taken</th><th>GPS</th></tr></thead>
-            <tbody>${rowsDesktop || `<tr><td colspan="6" class="muted">No files match this filter.</td></tr>`}</tbody>
-          </table>
-        </div>
-        <div class="list-stack mobile-only">
-          ${cardsMobile || `<div class="panel muted">No files match this filter.</div>`}
-        </div>
-        ${state.files.cursor ? `<div class="pager"><button id="loadMoreFiles" class="secondary">Load next 50</button></div>` : ""}`;
 
-      viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
-        btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
-      });
-      document.getElementById("filterFolder").addEventListener("change", (e) => {
-        state.files.filterParent = e.target.value;
-        state.files.filterYear = "";
-        state.files.filterState = "all";
-        loadFilesPage(false);
-      });
-      document.getElementById("filterYear").addEventListener("change", (e) => {
-        state.files.filterYear = e.target.value;
-        state.files.filterParent = "";
-        state.files.filterState = "all";
-        loadFilesPage(false);
-      });
-      document.getElementById("filterState").addEventListener("change", (e) => {
-        state.files.filterState = e.target.value;
-        state.files.filterParent = "";
-        state.files.filterYear = "";
-        loadFilesPage(false);
-      });
-      viewContent.querySelectorAll("[data-file-id]").forEach((btn) => {
-        btn.addEventListener("click", () => showFileDetail(btn.dataset.fileId));
-      });
-      // Hydrate only already-generated thumbnails from Cloud Storage (0 Function calls while browsing).
-      viewContent.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
-        const fid = placeholder.dataset.thumbFor;
-        const path = placeholder.dataset.thumbPath;
-        catalog
-          .getThumbnailUrl({ driveFileId: fid, thumbPath: path, thumbStatus: "ready", mimeType: "image/webp" })
-          .then((res) => {
-            if (!res || !res.url || !placeholder.isConnected) return;
-            const img = document.createElement("img");
-            img.src = res.url;
-            img.alt = "";
-            img.className = "thumb-mini";
-            img.loading = "lazy";
-            placeholder.replaceWith(img);
-          })
-          .catch(() => {});
-      });
-      const more = document.getElementById("loadMoreFiles");
-      if (more) more.addEventListener("click", () => loadFilesPage(true));
-    }
+        <div class="chip-row" style="align-items:center;">
+          <label class="muted" style="font-size:0.78rem;display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+            <input type="checkbox" id="chkCollapseStacks" ${state.library.collapseStacks ? "checked" : ""} />
+            ⧉ Collapse bursts
+          </label>
+          <button type="button" class="secondary icon-btn" id="btnToggleHighlights">${state.library.showHighlights ? "Hide Highlights" : "Highlights"}</button>
+          <button type="button" class="${state.library.selectMode ? "" : "secondary"} icon-btn" id="btnToggleSelect">${state.library.selectMode ? "Done Selecting" : "Select"}</button>
+          ${state.library.selectMode ? `<button type="button" class="secondary icon-btn" id="btnSelectPage">Select Page (${visibleItems.length})</button>` : ""}
+          <button type="button" class="secondary icon-btn" id="btnToggleViewMode">${state.library.viewMode === "grid" ? "☰ Table" : "⊞ Grid"}</button>
+        </div>
+      </div>
 
-    async function renderLibrary() {
-      viewContent.innerHTML = `<p class="muted">Loading library…</p>`;
-      if (!state.folders.length) {
-        state.folders = await catalog.fetchFolders();
+      ${bulkBarHtml}
+      ${mainListingHtml}
+      ${state.files.cursor ? `<div class="pager"><button id="loadMoreFiles" class="secondary">Load next 50</button></div>` : ""}`;
+
+    viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
+      btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
+    });
+
+    const resetOtherFilters = (keep) => {
+      if (keep !== "role") state.files.filterRole = "";
+      if (keep !== "parent") state.files.filterParent = "";
+      if (keep !== "year") state.files.filterYear = "";
+      if (keep !== "curation") state.files.filterCuration = "";
+      if (keep !== "state") state.files.filterState = "all";
+    };
+
+    document.getElementById("filterRole")?.addEventListener("change", (e) => {
+      resetOtherFilters("role");
+      state.files.filterRole = e.target.value;
+      loadFilesPage(false);
+    });
+    document.getElementById("filterFolder")?.addEventListener("change", (e) => {
+      resetOtherFilters("parent");
+      state.files.filterParent = e.target.value;
+      loadFilesPage(false);
+    });
+    document.getElementById("filterYear")?.addEventListener("change", (e) => {
+      resetOtherFilters("year");
+      state.files.filterYear = e.target.value;
+      loadFilesPage(false);
+    });
+    document.getElementById("filterCuration")?.addEventListener("change", (e) => {
+      resetOtherFilters("curation");
+      state.files.filterCuration = e.target.value;
+      loadFilesPage(false);
+    });
+    document.getElementById("filterState")?.addEventListener("change", (e) => {
+      resetOtherFilters("state");
+      state.files.filterState = e.target.value;
+      loadFilesPage(false);
+    });
+
+    document.getElementById("chkCollapseStacks")?.addEventListener("change", (e) => {
+      state.library.collapseStacks = e.target.checked;
+      drawLibraryView();
+    });
+    document.getElementById("btnToggleHighlights")?.addEventListener("click", () => {
+      state.library.showHighlights = !state.library.showHighlights;
+      drawLibraryView();
+    });
+    document.getElementById("btnShuffleHighlights")?.addEventListener("click", () => {
+      state.library.highlightSeed += 1;
+      drawLibraryView();
+    });
+    document.getElementById("btnToggleViewMode")?.addEventListener("click", () => {
+      state.library.viewMode = state.library.viewMode === "grid" ? "table" : "grid";
+      drawLibraryView();
+    });
+    document.getElementById("btnToggleSelect")?.addEventListener("click", () => {
+      state.library.selectMode = !state.library.selectMode;
+      if (!state.library.selectMode) state.library.checkedIds.clear();
+      drawLibraryView();
+    });
+    document.getElementById("btnSelectPage")?.addEventListener("click", () => {
+      for (const it of visibleItems) state.library.checkedIds.add(it.driveFileId || it.id);
+      drawLibraryView();
+    });
+    document.getElementById("btnBulkClearSel")?.addEventListener("click", () => {
+      state.library.checkedIds.clear();
+      drawLibraryView();
+    });
+
+    const getSelectedItems = () =>
+      state.files.items.filter((f) => state.library.checkedIds.has(f.driveFileId || f.id));
+
+    viewContent.querySelectorAll("[data-tile-check]").forEach((chk) => {
+      chk.addEventListener("click", (e) => e.stopPropagation());
+      chk.addEventListener("change", (e) => {
+        const fid = chk.dataset.tileCheck;
+        if (e.target.checked) state.library.checkedIds.add(fid);
+        else state.library.checkedIds.delete(fid);
+        drawLibraryView();
+      });
+    });
+
+    viewContent.querySelectorAll("[data-tile-click]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target && e.target.matches("input[type='checkbox']")) return;
+        const fid = el.dataset.tileClick;
+        if (state.library.selectMode) {
+          if (state.library.checkedIds.has(fid)) state.library.checkedIds.delete(fid);
+          else state.library.checkedIds.add(fid);
+          drawLibraryView();
+        } else {
+          lightbox.open(visibleItems, fid);
+        }
+      });
+    });
+
+    viewContent.querySelectorAll("[data-open-lightbox]").forEach((el) => {
+      el.addEventListener("click", () => lightbox.open(state.files.items, el.dataset.openLightbox));
+    });
+
+    viewContent.querySelectorAll("[data-file-id]").forEach((btn) => {
+      btn.addEventListener("click", () => showFileDetail(btn.dataset.fileId));
+    });
+
+    // Bulk curation actions
+    viewContent.querySelectorAll("[data-bulk-pick]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pickStatus = btn.dataset.bulkPick;
+        const selected = getSelectedItems();
+        await catalog.bulkUpdateCuration(selected, { pickStatus });
+        for (const s of selected) s.pickStatus = pickStatus;
+        showScanNotice(`<span>Updated flag to <strong>${esc(pickStatus)}</strong> on ${selected.length} photo(s).</span>`, "ok");
+        drawLibraryView();
+      });
+    });
+
+    document.getElementById("bulkStarSelect")?.addEventListener("change", async (e) => {
+      if (e.target.value === "") return;
+      const rating = Number(e.target.value);
+      const selected = getSelectedItems();
+      await catalog.bulkUpdateCuration(selected, { rating });
+      for (const s of selected) s.rating = rating;
+      showScanNotice(`<span>Set rating to <strong>${rating}★</strong> on ${selected.length} photo(s).</span>`, "ok");
+      drawLibraryView();
+    });
+
+    document.getElementById("bulkTagForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const tag = (document.getElementById("bulkTagInput")?.value || "").trim();
+      if (!tag) return;
+      const selected = getSelectedItems();
+      await catalog.bulkUpdateCuration(selected, { addTag: tag });
+      for (const s of selected) {
+        s.tags = Array.from(new Set([...(s.tags || []), tag]));
       }
-      await loadFilesPage(false);
-    }
+      showScanNotice(`<span>Applied tag <strong>#${esc(tag)}</strong> to ${selected.length} photo(s).</span>`, "ok");
+      drawLibraryView();
+    });
 
-    // --- Tab 2: Folders ---
-
-    async function renderFolders() {
-      viewContent.innerHTML = `<p class="muted">Loading folders…</p>`;
-      if (!state.folders.length) {
-        state.folders = await catalog.fetchFolders();
+    document.getElementById("btnBulkGroupBurst")?.addEventListener("click", async () => {
+      const selected = getSelectedItems();
+      try {
+        const stack = await catalog.createBurstStack({ fileItems: selected });
+        for (const s of selected) {
+          const fid = s.driveFileId || s.id;
+          s.stackId = stack.stackId;
+          s.isStackPrimary = fid === stack.primaryFileId;
+          if (s.isStackPrimary && (!s.pickStatus || s.pickStatus === "neutral")) s.pickStatus = "pick";
+        }
+        state.library.checkedIds.clear();
+        state.library.selectMode = false;
+        showScanNotice(
+          `<span>Created burst stack <strong>${esc(stack.label)}</strong> (${selected.length} frames archived, 1 winner marked Pick for export).</span>`,
+          "ok"
+        );
+        drawLibraryView();
+      } catch (err) {
+        showScanNotice(`<span>Could not create burst stack: ${esc(err.message)}</span>`, "err");
       }
-      if (!state.folders.length) {
-        viewContent.innerHTML = `<div class="panel muted">No folders indexed yet. Use <strong>Update Counts</strong> above to scan the folder tree.</div>`;
+    });
+
+    document.getElementById("btnBulkPromote")?.addEventListener("click", async () => {
+      if (!canonicalRoot) return;
+      const relDir = (document.getElementById("bulkPromoteDir")?.value || "").trim().replace(/^\/+|\/+$/g, "");
+      const selected = getSelectedItems().filter((f) => f.state === "present" && f.rootRole !== "canonical" && !f.previouslyDeleted);
+      if (!selected.length) {
+        showScanNotice(`<span>No eligible non-tombstoned RAW staging files in selection.</span>`, "warn");
         return;
       }
-      const rows = state.folders
-        .map(
-          (f) => `
-          <tr>
-            <td><button class="link-btn mono" data-open-folder="${esc(f.folderId || f.id)}">${esc(f.relPath || "(root)")}</button></td>
-            <td>${(f.directFileCount ?? 0).toLocaleString()}</td>
-            <td>${(f.totalFileCount ?? 0).toLocaleString()}</td>
-            <td>${esc(formatBytes(f.totalBytes))}</td>
-          </tr>`
-        )
-        .join("");
-
-      viewContent.innerHTML = `
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Path</th><th>Direct Files</th><th>Total Files</th><th>Total Size</th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table>
-        </div>`;
-
-      viewContent.querySelectorAll("[data-open-folder]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.files.filterParent = btn.dataset.openFolder;
-          state.files.filterYear = "";
-          state.files.filterState = "all";
-          state.files.items = [];
-          state.files.cursor = null;
-          switchTab("library");
+      for (const f of selected) {
+        const targetDir =
+          relDir ||
+          (f.takenAt && /^\d{4}-\d{2}/.test(f.takenAt) ? `${f.takenAt.slice(0, 4)}/${f.takenAt.slice(0, 7)}` : "curated");
+        await catalog.queueOperation({
+          type: "promote",
+          status: "pending",
+          driveFileId: f.driveFileId || f.id,
+          fromRootId: f.scanRootId || "primary",
+          fromRootRole: f.rootRole || "staging",
+          fromParentId: f.parentId || "",
+          fromRelPath: f.relPath || "",
+          fromName: f.name || "",
+          expectedSha256: f.sha256 || null,
+          targetRootId: canonicalRoot.rootId || canonicalRoot.id,
+          targetRootFolderId: canonicalRoot.driveFolderId,
+          targetRelDir: targetDir,
+          targetRelPath: `${targetDir}/${f.name}`,
+          reason: `Bulk promote to Curated (${targetDir})`,
         });
-      });
-    }
+      }
+      state.library.checkedIds.clear();
+      showScanNotice(`<span>Queued ${selected.length} promote operation(s) to Curated (approve in Review → Operations).</span>`, "ok");
+      drawLibraryView();
+    });
 
-    // --- Tab 3: Review (Duplicates / Findings / Operations) ---
-
-    function reviewSubtabsHtml() {
-      const dupCount = state.stats?.duplicateGroupCount ?? 0;
-      const findCount = state.stats?.findingsCount ?? 0;
-      return `
-        <div class="subtabs" role="tablist" aria-label="Review sections">
-          <button class="subtab-btn ${state.reviewSubTab === "duplicates" ? "active" : ""}" type="button" data-review-tab="duplicates">Duplicates${dupCount ? ` (${dupCount})` : ""}</button>
-          <button class="subtab-btn ${state.reviewSubTab === "findings" ? "active" : ""}" type="button" data-review-tab="findings">Findings${findCount ? ` (${findCount})` : ""}</button>
-          <button class="subtab-btn ${state.reviewSubTab === "operations" ? "active" : ""}" type="button" data-review-tab="operations">Operations</button>
-        </div>
-        <div id="reviewBody"></div>`;
-    }
-
-    function wireReviewSubtabs() {
-      viewContent.querySelectorAll("[data-review-tab]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.reviewSubTab = btn.dataset.reviewTab;
-          renderReview();
+    document.getElementById("btnBulkQuarantine")?.addEventListener("click", async () => {
+      const selected = getSelectedItems().filter((f) => f.state === "present");
+      for (const f of selected) {
+        await catalog.queueOperation({
+          type: "quarantine",
+          status: "pending",
+          driveFileId: f.driveFileId || f.id,
+          fromRootId: f.scanRootId || "primary",
+          fromRootRole: f.rootRole || "staging",
+          fromParentId: f.parentId || "",
+          fromRelPath: f.relPath || "",
+          fromName: f.name || "",
+          expectedSha256: f.sha256 || null,
+          reason: "Bulk quarantine from Library",
         });
-      });
-    }
-
-    async function renderDuplicatesInto(container) {
-      container.innerHTML = `<p class="muted">Loading duplicate groups…</p>`;
-      const res = await catalog.fetchDuplicates({ pageSize: 50 });
-      state.duplicates.items = res.items;
-      if (!res.items.length) {
-        container.innerHTML = `<div class="panel muted">No exact SHA-256 duplicates detected.</div>`;
-        return;
       }
-      container.innerHTML = `<div class="list-stack">${res.items
-        .map(
-          (g) => `
-          <div class="panel" style="margin-bottom:0;">
-            <div class="item-row" style="margin-bottom:0.45rem;">
-              <span class="mono">${esc((g.sha256 || "").slice(0, 24))}…</span>
-              <div class="chip-row">
-                <span class="badge info">${esc(g.count)} copies</span>
-                <span class="badge muted">${esc(formatBytes(g.extraBytes))} extra</span>
-                ${g.hasConflict ? `<span class="badge err">Conflict — review</span>` : ""}
-              </div>
-            </div>
-            <div class="chip-row">
-              ${(g.fileIds || [])
-                .map((id) => `<button class="secondary mono" style="font-size:0.75rem;padding:0.28rem 0.55rem;" data-dup-file="${esc(id)}">${esc(id)}</button>`)
-                .join("")}
-            </div>
-          </div>`
-        )
-        .join("")}</div>`;
+      state.library.checkedIds.clear();
+      showScanNotice(`<span>Queued ${selected.length} quarantine operation(s) (approve in Review → Operations).</span>`, "ok");
+      drawLibraryView();
+    });
 
-      container.querySelectorAll("[data-dup-file]").forEach((btn) => {
-        btn.addEventListener("click", () => showFileDetail(btn.dataset.dupFile));
+    hydrateThumbPlaceholders(viewContent);
+    document.getElementById("loadMoreFiles")?.addEventListener("click", () => loadFilesPage(true));
+  }
+
+  async function renderLibrary() {
+    viewContent.innerHTML = `<p class="muted">Loading library…</p>`;
+    const [folders, roots] = await Promise.all([
+      state.folders.length ? Promise.resolve(state.folders) : catalog.fetchFolders(),
+      state.roots.length ? Promise.resolve(state.roots) : catalog.fetchScanRoots().catch(() => []),
+    ]);
+    state.folders = folders;
+    state.roots = roots;
+    syncRootSelector();
+    await loadFilesPage(false);
+  }
+
+  // --- Tab 2: Folders ---
+
+  async function renderFolders() {
+    viewContent.innerHTML = `<p class="muted">Loading folders…</p>`;
+    if (!state.folders.length) {
+      state.folders = await catalog.fetchFolders();
+    }
+    if (!state.folders.length) {
+      viewContent.innerHTML = `<div class="panel muted">No folders indexed yet. Use <strong>Update Counts</strong> above to scan the folder tree.</div>`;
+      return;
+    }
+    const rows = state.folders
+      .map(
+        (f) => `
+        <tr>
+          <td>${roleBadge(f.rootRole)}</td>
+          <td><button class="link-btn mono" data-open-folder="${esc(f.folderId || f.id)}">${esc(f.relPath || "(root)")}</button></td>
+          <td>${(f.directFileCount ?? 0).toLocaleString()}</td>
+          <td>${(f.totalFileCount ?? 0).toLocaleString()}</td>
+          <td>${esc(formatBytes(f.totalBytes))}</td>
+        </tr>`
+      )
+      .join("");
+
+    viewContent.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Zone</th><th>Path</th><th>Direct Files</th><th>Total Files</th><th>Total Size</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+
+    viewContent.querySelectorAll("[data-open-folder]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.files.filterParent = btn.dataset.openFolder;
+        state.files.filterYear = "";
+        state.files.filterRole = "";
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        state.files.items = [];
+        state.files.cursor = null;
+        switchTab("library");
       });
+    });
+  }
+
+  // --- Tab 3: Review (Duplicates / Bursts & Proposals / Quarantine / Tombstones / Findings / Operations) ---
+
+  function reviewSubtabsHtml() {
+    const dupCount = state.stats?.duplicateGroupCount ?? 0;
+    const qCount = state.stats?.quarantinedFiles ?? 0;
+    const tombCount = state.stats?.tombstoneCount ?? 0;
+    const findCount = state.stats?.findingsCount ?? 0;
+    return `
+      <div class="subtabs" role="tablist" aria-label="Review sections">
+        <button class="subtab-btn ${state.reviewSubTab === "duplicates" ? "active" : ""}" type="button" data-review-tab="duplicates">Duplicates${dupCount ? ` (${dupCount})` : ""}</button>
+        <button class="subtab-btn ${state.reviewSubTab === "bursts" ? "active" : ""}" type="button" data-review-tab="bursts">Bursts &amp; Stacks</button>
+        <button class="subtab-btn ${state.reviewSubTab === "quarantine" ? "active" : ""}" type="button" data-review-tab="quarantine">Quarantine${qCount ? ` (${qCount})` : ""}</button>
+        <button class="subtab-btn ${state.reviewSubTab === "tombstones" ? "active" : ""}" type="button" data-review-tab="tombstones">Tombstones${tombCount ? ` (${tombCount})` : ""}</button>
+        <button class="subtab-btn ${state.reviewSubTab === "findings" ? "active" : ""}" type="button" data-review-tab="findings">Findings${findCount ? ` (${findCount})` : ""}</button>
+        <button class="subtab-btn ${state.reviewSubTab === "operations" ? "active" : ""}" type="button" data-review-tab="operations">Operations</button>
+      </div>
+      <div id="reviewBody"></div>`;
+  }
+
+  async function renderDuplicatesInto(container) {
+    container.innerHTML = `<p class="muted">Loading duplicate groups…</p>`;
+    const res = await catalog.fetchDuplicates({ pageSize: 40 });
+    state.duplicates.items = res.items;
+
+    const sz = state.review.thumbSize;
+    const headerBar = `
+      <div class="toolbar" style="justify-content:space-between;">
+        <div class="chip-row" style="align-items:center;">
+          <button type="button" class="icon-btn" id="btnRunCurationAnalyze">Analyze Duplicates &amp; Bursts</button>
+          <span class="muted" style="font-size:0.8rem;">Curated copies are preferred automatically; extra copies queue to Quarantine (never deleted directly).</span>
+        </div>
+        <div class="chip-row" style="align-items:center;">
+          <span class="muted" style="font-size:0.76rem;">Preview size:</span>
+          ${[120, 180, 260]
+            .map(
+              (w) =>
+                `<button type="button" class="${sz === w ? "" : "secondary"} icon-btn" data-dup-size="${w}">${w}px</button>`
+            )
+            .join("")}
+        </div>
+      </div>`;
+
+    if (!res.items.length) {
+      container.innerHTML = `${headerBar}<div class="panel muted">No exact SHA-256 duplicates detected. Click <strong>Analyze Duplicates &amp; Bursts</strong> after scanning folders.</div>`;
+      document.getElementById("btnRunCurationAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
+      return;
     }
 
-    async function renderFindingsInto(container) {
-      container.innerHTML = `<p class="muted">Loading findings…</p>`;
-      const res = await catalog.fetchFindings({ state: state.findings.filterState, pageSize: 50 });
-      if (!res.items.length) {
-        container.innerHTML = `<div class="panel muted">No unclassified findings recorded.</div>`;
-        return;
-      }
-      container.innerHTML = `<div class="list-stack">${res.items
-        .map(
-          (f) => `
-          <div class="item-card">
-            <div class="item-row">
-              <strong class="mono">${esc(f.relPath || f.name)}</strong>
-              <div class="chip-row">${stateBadge(f.state)} <span class="badge warn">${esc(f.classification)}</span></div>
-            </div>
-            <div class="muted" style="font-size:0.78rem;">${esc(f.mimeType)} &middot; ${esc(formatBytes(f.sizeBytes))}</div>
-          </div>`
-        )
-        .join("")}</div>`;
-    }
+    // Hydrate file metadata for groups created before v1.1.0 if `filesMeta` is absent.
+    const cardsHtml = [];
+    for (const g of res.items) {
+      const copies = Array.isArray(g.filesMeta) && g.filesMeta.length
+        ? g.filesMeta
+        : (g.fileIds || []).map((id) => ({ driveFileId: id, relPath: id, rootRole: "staging" }));
+      const kept = copies[0];
+      const boxH = Math.round(sz * 0.75);
 
-    async function renderOperationsInto(container) {
-      container.innerHTML = `<p class="muted">Loading operations queue…</p>`;
-      const res = await catalog.fetchOperations({
-        status: state.operations.filterStatus,
-        pageSize: 50,
-      });
-      state.operations.items = res.items;
-
-      const statuses = ["all", "pending", "approved", "completed", "failed", "cancelled"];
-      const opts = statuses
-        .map((s) => `<option value="${esc(s)}" ${state.operations.filterStatus === s ? "selected" : ""}>${s === "all" ? "All statuses" : s}</option>`)
-        .join("");
-
-      const cards = state.operations.items
-        .map((op) => {
-          const actions = [];
-          if (op.status === "pending") {
-            actions.push(`<button class="ok-btn" style="font-size:0.75rem;padding:0.28rem 0.6rem;" data-op-approve="${esc(op.id)}">Approve</button>`);
-            actions.push(`<button class="secondary" style="font-size:0.75rem;padding:0.28rem 0.6rem;" data-op-cancel="${esc(op.id)}">Cancel</button>`);
-          } else if (op.status === "approved") {
-            actions.push(`<button class="secondary" style="font-size:0.75rem;padding:0.28rem 0.6rem;" data-op-cancel="${esc(op.id)}">Cancel</button>`);
-          } else if (op.status === "completed" && (op.previousParentId || op.previousName)) {
-            actions.push(`<button class="warn-btn" style="font-size:0.75rem;padding:0.28rem 0.6rem;" data-op-revert="${esc(op.id)}">Queue Revert</button>`);
-          }
+      const copyCards = copies
+        .map((c, idx) => {
+          const isKept = idx === 0;
+          const thumbHtml =
+            c.thumbStatus === "ready" && c.thumbPath
+              ? `<span data-thumb-path="${esc(c.thumbPath)}">${esc(c.driveFileId.slice(0, 6))}</span>`
+              : `<span>${esc((c.name || c.driveFileId).slice(0, 8))}</span>`;
           return `
-            <div class="item-card">
-              <div class="item-row">
-                <div class="chip-row">
-                  <span class="badge info">${esc(op.type)}</span>
-                  ${stateBadge(op.status)}
-                  ${op.verified ? `<span class="badge ok">SHA-256 verified</span>` : ""}
-                </div>
-                <span class="muted" style="font-size:0.75rem;">${esc(formatTimestamp(op.createdAt))}</span>
+            <div class="dup-copy-card ${isKept ? "is-kept" : ""}" style="width:${sz + 22}px;">
+              <div class="dup-thumb-box" style="width:${sz}px;height:${boxH}px;" data-dup-file="${esc(c.driveFileId)}">${thumbHtml}</div>
+              <div class="chip-row">
+                ${isKept ? `<span class="badge ok">✓ Keep</span>` : `<span class="badge warn">Candidate</span>`}
+                ${roleBadge(c.rootRole)}
               </div>
-              <div class="mono" style="font-size:0.8rem;">
-                <button class="link-btn mono" data-op-file="${esc(op.driveFileId)}">${esc(op.fromRelPath || op.driveFileId)}</button>
-                ${op.targetRelPath ? ` &rarr; ${esc(op.targetRelPath)}` : ""}
+              <div class="mono" style="font-size:0.73rem;overflow-wrap:anywhere;">${esc(c.relPath || c.driveFileId)}</div>
+              <div class="muted" style="font-size:0.7rem;">
+                ${c.width && c.height ? `${c.width}×${c.height} · ` : ""}${c.sizeBytes ? esc(formatBytes(c.sizeBytes)) : ""}
               </div>
-              ${op.error ? `<div class="muted" style="color:var(--err);font-size:0.78rem;">${esc(op.error)}</div>` : ""}
-              ${actions.length ? `<div class="chip-row" style="margin-top:0.2rem;">${actions.join("")}</div>` : ""}
+              ${
+                !isKept
+                  ? `<button type="button" class="warn-btn icon-btn" data-queue-dup-q="${esc(c.driveFileId)}" data-kept-id="${esc(kept.driveFileId)}" data-kept-rel="${esc(kept.relPath || "")}" data-cand-rel="${esc(c.relPath || "")}" data-cand-parent="${esc(c.parentId || "")}" data-kept-parent="${esc(kept.parentId || "")}" data-sha="${esc(g.sha256)}">Queue Quarantine</button>`
+                  : `<button type="button" class="secondary icon-btn" data-dup-file="${esc(c.driveFileId)}">Inspect</button>`
+              }
             </div>`;
         })
         .join("");
 
-      container.innerHTML = `
-        <div class="panel">
-          <div class="section-heading">Safe Operations Worker</div>
-          <p class="muted" style="font-size:0.82rem;margin-bottom:0.5rem;">
-            Approved operations execute via <code>kreier.sync@gmail.com</code> OAuth2 with pre- and post-flight SHA-256 verification. Permanent deletion is disabled.
-          </p>
-          <pre class="json-box">PYTHONPATH=src .venv/bin/python -m photo_gc apply-ops --root-folder-id &lt;FOLDER_ID&gt; --execute</pre>
-        </div>
-        <div class="toolbar">
+      cardsHtml.push(`
+        <div class="panel" style="margin-bottom:0;">
+          <div class="item-row">
+            <span class="mono" style="font-size:0.78rem;">SHA-256: ${esc((g.sha256 || "").slice(0, 20))}…</span>
+            <div class="chip-row">
+              <span class="badge info">${esc(g.count)} copies</span>
+              <span class="badge muted">${esc(formatBytes(g.extraBytes))} reclaimable</span>
+              ${g.hasConflict ? `<span class="badge err">EXIF time conflict</span>` : ""}
+            </div>
+          </div>
+          <div class="dup-compare-row">${copyCards}</div>
+        </div>`);
+    }
+
+    container.innerHTML = `${headerBar}<div class="list-stack">${cardsHtml.join("")}</div>`;
+    hydrateThumbPlaceholders(container);
+
+    document.getElementById("btnRunCurationAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
+    container.querySelectorAll("[data-dup-size]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.review.thumbSize = Number(btn.dataset.dupSize);
+        renderDuplicatesInto(container);
+      });
+    });
+    container.querySelectorAll("[data-dup-file]").forEach((el) => {
+      el.addEventListener("click", () => showFileDetail(el.dataset.dupFile));
+    });
+    container.querySelectorAll("[data-queue-dup-q]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const op = await catalog.queueOperation({
+            type: "quarantine",
+            status: "pending",
+            driveFileId: btn.dataset.queueDupQ,
+            fromParentId: btn.dataset.candParent || "",
+            fromRelPath: btn.dataset.candRel || "",
+            expectedSha256: btn.dataset.sha || null,
+            keptDriveFileId: btn.dataset.keptId || null,
+            keptParentId: btn.dataset.keptParent || "",
+            keptRelPath: btn.dataset.keptRel || "",
+            reason: `Exact SHA-256 duplicate of ${btn.dataset.keptRel || btn.dataset.keptId}`,
+          });
+          btn.textContent = "Queued ✓";
+          showScanNotice(
+            `<span>Queued duplicate quarantine op <strong>${esc(op.id)}</strong> (you can Swap kept/quarantined or Approve in Review → Operations).</span>`,
+            "ok"
+          );
+        } catch (err) {
+          btn.disabled = false;
+          showScanNotice(`<span>Queue failed: ${esc(err.message)}</span>`, "err");
+        }
+      });
+    });
+  }
+
+  async function renderBurstsInto(container) {
+    container.innerHTML = `<p class="muted">Loading burst proposals &amp; active stacks…</p>`;
+    const [proposals, stacks] = await Promise.all([
+      catalog.fetchProposals({ status: "pending", limitCount: 30 }).catch(() => []),
+      catalog.fetchStacks(30).catch(() => []),
+    ]);
+
+    const propCards = [];
+    for (const p of proposals) {
+      const files = await catalog.fetchFilesByIds((p.memberFileIds || []).slice(0, 12));
+      const thumbsHtml = files
+        .map((f) => {
+          const fid = f.driveFileId || f.id;
+          const isRec = (f.photoId || fid) === p.recommendedPrimaryPhotoId;
+          const tHtml =
+            f.thumbStatus === "ready" && f.thumbPath
+              ? `<span data-thumb-path="${esc(f.thumbPath)}">${esc(f.name)}</span>`
+              : `<span>${esc(f.ext || "img")}</span>`;
+          return `
+            <div class="dup-copy-card ${isRec ? "is-kept" : ""}" style="width:152px;">
+              <div class="dup-thumb-box" style="width:134px;height:100px;" data-dup-file="${esc(fid)}">${tHtml}</div>
+              <label style="font-size:0.72rem;display:flex;align-items:center;gap:0.3rem;cursor:pointer;">
+                <input type="radio" name="win_${esc(p.id)}" value="${esc(fid)}" ${isRec ? "checked" : ""} />
+                ${isRec ? "★ Suggested Pick" : "Pick this shot"}
+              </label>
+              <div class="mono muted" style="font-size:0.68rem;">${esc(f.name)}</div>
+            </div>`;
+        })
+        .join("");
+
+      propCards.push(`
+        <div class="panel" data-prop-card="${esc(p.id)}">
+          <div class="item-row">
+            <strong>${esc(p.label || "Burst Proposal")}</strong>
+            <div class="chip-row">
+              <button type="button" class="ok-btn icon-btn" data-accept-prop="${esc(p.id)}">Accept Burst Stack</button>
+              <button type="button" class="secondary icon-btn" data-dismiss-prop="${esc(p.id)}">Dismiss (Remember)</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size:0.8rem;margin-top:0.2rem;">${esc(p.reason || "")}</div>
+          <div class="dup-compare-row">${thumbsHtml}</div>
+        </div>`);
+    }
+
+    const stackRows = stacks
+      .map(
+        (s) => `
+        <div class="item-card">
+          <div class="item-row">
+            <strong>⧉ ${esc(s.label || s.stackId)}</strong>
+            <div class="chip-row">
+              <span class="badge info">${(s.memberFileIds || []).length} shots</span>
+              <button type="button" class="secondary icon-btn" data-open-stack="${esc(s.stackId || s.id)}">Compare &amp; Pick Winner</button>
+              <button type="button" class="secondary icon-btn" data-dissolve-stack="${esc(s.stackId || s.id)}">Ungroup</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size:0.76rem;">${esc(s.cameraModel || "")} · Primary file: <span class="mono">${esc(s.primaryFileId || s.primaryPhotoId || "—")}</span></div>
+        </div>`
+      )
+      .join("");
+
+    container.innerHTML = `
+      <div class="toolbar" style="justify-content:space-between;">
+        <span class="muted" style="font-size:0.82rem;">All frames of a Burst Stack stay preserved in your canonical archive; only the ★ Pick frame exports to iCloud &amp; Google Photos.</span>
+        <button type="button" class="icon-btn" id="btnBurstAnalyze">Detect Rapid Bursts</button>
+      </div>
+      <div class="section-heading">Pending Burst Proposals (${proposals.length})</div>
+      ${propCards.join("") || `<div class="panel muted">No pending burst proposals. Click <strong>Detect Rapid Bursts</strong> or multi-select photos in Library → <strong>Group Burst</strong>.</div>`}
+      <div class="section-heading" style="margin-top:1rem;">Active Burst &amp; Series Stacks (${stacks.length})</div>
+      <div class="list-stack">${stackRows || `<div class="panel muted">No active stacks yet.</div>`}</div>`;
+
+    hydrateThumbPlaceholders(container);
+    document.getElementById("btnBurstAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
+    container.querySelectorAll("[data-dup-file]").forEach((el) => {
+      el.addEventListener("click", () => showFileDetail(el.dataset.dupFile));
+    });
+
+    container.querySelectorAll("[data-accept-prop]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.dataset.acceptProp;
+        const prop = proposals.find((x) => x.id === pid);
+        if (!prop) return;
+        const card = container.querySelector(`[data-prop-card="${CSS.escape(pid)}"]`);
+        const chosenRadio = card?.querySelector(`input[name="win_${CSS.escape(pid)}"]:checked`);
+        const files = await catalog.fetchFilesByIds(prop.memberFileIds || []);
+        await catalog.createBurstStack({
+          fileItems: files,
+          primaryFileId: chosenRadio?.value || "",
+          type: "burst",
+          label: prop.label,
+          proposalId: prop.id,
+        });
+        showScanNotice(`<span>Accepted burst stack <strong>${esc(prop.label)}</strong>.</span>`, "ok");
+        renderBurstsInto(container);
+      });
+    });
+
+    container.querySelectorAll("[data-dismiss-prop]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await catalog.dismissProposal(btn.dataset.dismissProp);
+        showScanNotice(`<span>Dismissed proposal (dedupeKey remembered — won't suggest again).</span>`, "ok");
+        renderBurstsInto(container);
+      });
+    });
+
+    container.querySelectorAll("[data-open-stack]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const members = await catalog.fetchStackMembers(btn.dataset.openStack);
+        if (members.length) {
+          const primary = members.find((m) => m.isStackPrimary || m.pickStatus === "pick") || members[0];
+          lightbox.open(members, primary.driveFileId || primary.id);
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-dissolve-stack]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await catalog.dissolveStack(btn.dataset.dissolveStack);
+        showScanNotice(`<span>Ungrouped stack (all photos kept intact).</span>`, "ok");
+        renderBurstsInto(container);
+      });
+    });
+  }
+
+  async function renderQuarantineInto(container) {
+    container.innerHTML = `<p class="muted">Loading quarantine inventory…</p>`;
+    const [qItemsRes, qFilesRes] = await Promise.all([
+      catalog.fetchQuarantineItems({ state: "quarantined", pageSize: 50 }).catch(() => ({ items: [] })),
+      catalog.fetchFiles({ state: "quarantined", pageSize: 50 }).catch(() => ({ items: [] })),
+    ]);
+
+    const byFileId = new Map();
+    for (const qi of qItemsRes.items) {
+      byFileId.set(qi.driveFileId, qi);
+    }
+    for (const qf of qFilesRes.items) {
+      const fid = qf.driveFileId || qf.id;
+      if (!byFileId.has(fid)) {
+        byFileId.set(fid, {
+          quarantineItemId: null,
+          driveFileId: fid,
+          originalRelPath: qf.relPath,
+          originalName: qf.name,
+          quarantineRelPath: qf.relPath,
+          sha256: qf.sha256,
+          thumbPath: qf.thumbPath,
+          sizeBytes: qf.sizeBytes,
+          quarantinedAt: qf.lastSeenAt,
+          state: "quarantined",
+        });
+      }
+    }
+
+    const items = Array.from(byFileId.values());
+    const reasonOpts = DELETE_REASONS.map(
+      (r) => `<option value="${esc(r.code)}">${esc(r.label)}</option>`
+    ).join("");
+
+    const cards = items
+      .map((q) => {
+        const thumbHtml = q.thumbPath
+          ? `<span class="thumb-placeholder" data-thumb-path="${esc(q.thumbPath)}" data-thumb-cls="thumb-mini">…</span>`
+          : `<span class="thumb-placeholder">QUAR</span>`;
+        return `
+          <div class="item-card" data-q-card="${esc(q.driveFileId)}">
+            <div class="item-row">
+              <div class="file-cell">
+                ${thumbHtml}
+                <div>
+                  <button type="button" class="link-btn mono" data-q-file="${esc(q.driveFileId)}">${esc(q.originalRelPath || q.originalName || q.driveFileId)}</button>
+                  <div class="muted" style="font-size:0.75rem;">
+                    In <code>${esc(q.quarantineRelPath || "_quarantine")}</code> · ${esc(formatBytes(q.sizeBytes))} · SHA-256: <span class="mono">${esc((q.sha256 || "").slice(0, 14))}…</span>
+                    ${q.keptRelPath ? ` · Kept duplicate: <code>${esc(q.keptRelPath)}</code>` : ""}
+                  </div>
+                </div>
+              </div>
+              ${stateBadge("quarantined")}
+            </div>
+            <div class="chip-row" style="margin-top:0.35rem;align-items:center;">
+              ${
+                q.originalParentId
+                  ? `<button type="button" class="secondary icon-btn" data-q-restore="${esc(q.driveFileId)}" data-orig-parent="${esc(q.originalParentId)}" data-orig-name="${esc(q.originalName || "")}" data-orig-rel="${esc(q.originalRelPath || "")}" data-q-id="${esc(q.quarantineItemId || "")}" data-sha="${esc(q.sha256 || "")}">Queue Restore</button>`
+                  : ""
+              }
+              <select class="q-reason-sel" style="padding:0.28rem 0.5rem;font-size:0.76rem;">
+                ${reasonOpts}
+              </select>
+              <input type="text" class="q-reason-note" placeholder="Optional deletion note…" style="width:180px;padding:0.28rem 0.5rem;font-size:0.76rem;" />
+              <button type="button" class="err-btn icon-btn" data-q-purge="${esc(q.driveFileId)}" data-orig-rel="${esc(q.originalRelPath || "")}" data-orig-name="${esc(q.originalName || "")}" data-q-id="${esc(q.quarantineItemId || "")}" data-sha="${esc(q.sha256 || "")}">Move to _to_purge + Tombstone</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="panel">
+        <div class="section-heading">Two-Stage Quarantine &amp; _to_purge Workflow (ADR-0008)</div>
+        <p class="muted" style="font-size:0.82rem;">
+          Quarantined files stay safely isolated outside DS216+II sync. Choosing <strong>Move to _to_purge + Tombstone</strong> queues a verified <code>purge_quarantined</code> operation that records an eternal Firestore tombstone (remembering path, SHA-256, retained thumbnail, timestamp, and reason) and moves the file into <code>_quarantine/_to_purge/</code>.
+        </p>
+      </div>
+      <div class="list-stack">${cards || `<div class="panel muted">Quarantine is empty.</div>`}</div>`;
+
+    hydrateThumbPlaceholders(container);
+    container.querySelectorAll("[data-q-file]").forEach((b) => {
+      b.addEventListener("click", () => showFileDetail(b.dataset.qFile));
+    });
+    container.querySelectorAll("[data-q-restore]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        await catalog.queueOperation({
+          type: "revert",
+          status: "pending",
+          driveFileId: btn.dataset.qRestore,
+          targetParentId: btn.dataset.origParent,
+          targetName: btn.dataset.origName,
+          targetRelPath: btn.dataset.origRel,
+          quarantineItemId: btn.dataset.qId || null,
+          expectedSha256: btn.dataset.sha || null,
+          restoreState: "present",
+          reason: `Restore quarantined file to ${btn.dataset.origRel}`,
+        });
+        btn.textContent = "Restore Queued ✓";
+        showScanNotice(`<span>Queued restore operation (approve in Review → Operations).</span>`, "ok");
+      });
+    });
+    container.querySelectorAll("[data-q-purge]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const card = btn.closest("[data-q-card]");
+        const reasonCode = card?.querySelector(".q-reason-sel")?.value || "exact_duplicate";
+        const reasonNote = (card?.querySelector(".q-reason-note")?.value || "").trim();
+        btn.disabled = true;
+        await catalog.queueOperation({
+          type: "purge_quarantined",
+          status: "pending",
+          driveFileId: btn.dataset.qPurge,
+          fromState: "quarantined",
+          originalRelPath: btn.dataset.origRel,
+          originalName: btn.dataset.origName,
+          quarantineItemId: btn.dataset.qId || null,
+          expectedSha256: btn.dataset.sha || null,
+          reasonCode,
+          reasonNote: reasonNote || null,
+          reason: reasonNote || `Approved purge (${reasonCode})`,
+          requestedBy: auth.currentUser?.email || null,
+        });
+        btn.textContent = "_to_purge Queued ✓";
+        showScanNotice(
+          `<span>Queued <strong>purge_quarantined</strong> (_to_purge + tombstone: ${esc(reasonCode)}). Approve in Review → Operations.</span>`,
+          "ok"
+        );
+      });
+    });
+  }
+
+  async function renderTombstonesInto(container) {
+    container.innerHTML = `<p class="muted">Loading eternal tombstone ledger…</p>`;
+    const [tombRes, reappearRes] = await Promise.all([
+      catalog.fetchTombstones({ pageSize: 50 }).catch(() => ({ items: [] })),
+      catalog.fetchFiles({ curationFilter: "previously_deleted", pageSize: 20 }).catch(() => ({ items: [] })),
+    ]);
+
+    const reappearBanner = reappearRes.items.length
+      ? `<div class="banner err">
+           <strong>⚠ Previously-Deleted Reappearance Alert (${reappearRes.items.length}):</strong>
+           Active Drive file(s) match a deleted SHA-256 tombstone and are blocked from automatic Curated promotion:
+           <div class="chip-row" style="margin-top:0.4rem;">
+             ${reappearRes.items
+               .map(
+                 (f) =>
+                   `<button type="button" class="secondary icon-btn mono" data-tomb-file="${esc(f.driveFileId || f.id)}">${esc(f.relPath || f.name)}</button>`
+               )
+               .join("")}
+           </div>
+         </div>`
+      : "";
+
+    const rows = tombRes.items
+      .map((t) => {
+        const origins = Array.isArray(t.origins) ? t.origins : [];
+        const pathsText = origins.map((o) => `${o.relPath || o.name} (${o.scanRootId || "root"})`).join(" · ") || "—";
+        const thumbHtml = t.thumbPath
+          ? `<span class="thumb-placeholder" data-thumb-path="${esc(t.thumbPath)}" data-thumb-cls="thumb-mini">…</span>`
+          : `<span class="thumb-placeholder">DEL</span>`;
+        return `
+          <div class="item-card">
+            <div class="item-row">
+              <div class="file-cell">
+                ${thumbHtml}
+                <div>
+                  <div class="chip-row">
+                    <span class="badge err">${esc(t.reasonCode || "deleted")}</span>
+                    <span class="mono" style="font-size:0.78rem;">SHA-256: ${esc((t.sha256 || t.id || "").slice(0, 20))}…</span>
+                  </div>
+                  <div class="mono" style="font-size:0.76rem;margin-top:0.2rem;">Where it was: ${esc(pathsText)}</div>
+                  ${t.reasonNote ? `<div class="muted" style="font-size:0.75rem;">Why: ${esc(t.reasonNote)}</div>` : ""}
+                </div>
+              </div>
+              <div style="text-align:right;font-size:0.74rem;" class="muted">
+                <div>Deleted ${esc(formatTimestamp(t.deletedAt))}</div>
+                <div>${esc(formatBytes(t.sizeBytes))} · ${esc(t.deletedBy || "")}</div>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      ${reappearBanner}
+      <div class="panel">
+        <div class="section-heading">Eternal Deletion Tombstone Ledger (ADR-0008)</div>
+        <p class="muted" style="font-size:0.82rem;">
+          Even after files in <code>_quarantine/_to_purge/</code> are permanently deleted from Google Drive, their SHA-256 fingerprint, retained WebP thumbnail, original folder location, deletion date, and reason remain remembered here forever so future scans recognize them immediately.
+        </p>
+      </div>
+      <div class="list-stack">${rows || `<div class="panel muted">No tombstones recorded yet.</div>`}</div>`;
+
+    hydrateThumbPlaceholders(container);
+    container.querySelectorAll("[data-tomb-file]").forEach((b) => {
+      b.addEventListener("click", () => showFileDetail(b.dataset.tombFile));
+    });
+  }
+
+  async function renderFindingsInto(container) {
+    container.innerHTML = `<p class="muted">Loading findings…</p>`;
+    const res = await catalog.fetchFindings({ state: state.findings.filterState, pageSize: 50 });
+    if (!res.items.length) {
+      container.innerHTML = `<div class="panel muted">No unclassified findings recorded.</div>`;
+      return;
+    }
+    container.innerHTML = `<div class="list-stack">${res.items
+      .map(
+        (f) => `
+        <div class="item-card">
+          <div class="item-row">
+            <strong class="mono">${esc(f.relPath || f.name)}</strong>
+            <div class="chip-row">${stateBadge(f.state)} <span class="badge warn">${esc(f.classification)}</span></div>
+          </div>
+          <div class="muted" style="font-size:0.78rem;">${esc(f.mimeType)} &middot; ${esc(formatBytes(f.sizeBytes))}</div>
+        </div>`
+      )
+      .join("")}</div>`;
+  }
+
+  async function renderOperationsInto(container) {
+    container.innerHTML = `<p class="muted">Loading operations queue…</p>`;
+    const res = await catalog.fetchOperations({
+      status: state.operations.filterStatus,
+      pageSize: 50,
+    });
+    state.operations.items = res.items;
+
+    const pendingOnPage = res.items.filter((o) => o.status === "pending");
+    const statuses = ["all", "pending", "approved", "completed", "failed", "cancelled"];
+    const opts = statuses
+      .map(
+        (s) =>
+          `<option value="${esc(s)}" ${state.operations.filterStatus === s ? "selected" : ""}>${s === "all" ? "All statuses" : s}</option>`
+      )
+      .join("");
+
+    const cards = state.operations.items
+      .map((op) => {
+        const actions = [];
+        const canCheck = op.status === "pending";
+        const isChecked = state.review.checkedOpIds.has(op.id);
+        if (op.status === "pending") {
+          actions.push(
+            `<button class="ok-btn icon-btn" data-op-approve="${esc(op.id)}">Approve</button>`
+          );
+          if (op.type === "quarantine" && op.keptDriveFileId) {
+            actions.push(
+              `<button class="secondary icon-btn" data-op-swap="${esc(op.id)}" title="Swap which duplicate copy is kept vs. quarantined">⇄ Swap Kept/Quarantine</button>`
+            );
+          }
+          actions.push(
+            `<button class="secondary icon-btn" data-op-cancel="${esc(op.id)}">Cancel</button>`
+          );
+        } else if (op.status === "approved") {
+          actions.push(
+            `<button class="secondary icon-btn" data-op-cancel="${esc(op.id)}">Cancel</button>`
+          );
+        } else if (
+          op.status === "completed" &&
+          op.type !== "purge_quarantined" &&
+          op.type !== "mark_deleted" &&
+          (op.previousParentId || op.previousName)
+        ) {
+          actions.push(
+            `<button class="warn-btn icon-btn" data-op-revert="${esc(op.id)}">Queue Revert</button>`
+          );
+        }
+        return `
+          <div class="item-card">
+            <div class="item-row">
+              <div class="chip-row" style="align-items:center;">
+                ${canCheck ? `<input type="checkbox" data-op-check="${esc(op.id)}" ${isChecked ? "checked" : ""} />` : ""}
+                <span class="badge info">${esc(op.type)}</span>
+                ${stateBadge(op.status)}
+                ${op.reasonCode ? `<span class="badge err">${esc(op.reasonCode)}</span>` : ""}
+                ${op.verified ? `<span class="badge ok">SHA-256 verified</span>` : ""}
+              </div>
+              <span class="muted" style="font-size:0.75rem;">${esc(formatTimestamp(op.createdAt))}</span>
+            </div>
+            <div class="mono" style="font-size:0.8rem;">
+              <button class="link-btn mono" data-op-file="${esc(op.driveFileId)}">${esc(op.fromRelPath || op.driveFileId)}</button>
+              ${op.targetRelPath ? ` &rarr; ${esc(op.targetRelPath)}` : op.type === "purge_quarantined" ? ` &rarr; _quarantine/_to_purge/ (+ tombstone)` : op.type === "quarantine" ? ` &rarr; _quarantine/` : ""}
+            </div>
+            ${op.keptRelPath ? `<div class="muted" style="font-size:0.75rem;">Keeping copy: <code class="mono">${esc(op.keptRelPath)}</code></div>` : ""}
+            ${op.reason ? `<div class="muted" style="font-size:0.75rem;">${esc(op.reason)}</div>` : ""}
+            ${op.error ? `<div class="muted" style="color:var(--err);font-size:0.78rem;">${esc(op.error)}</div>` : ""}
+            ${actions.length ? `<div class="chip-row" style="margin-top:0.2rem;">${actions.join("")}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="panel">
+        <div class="section-heading">Approval-Gated Operations Worker (ADR-0008)</div>
+        <p class="muted" style="font-size:0.82rem;margin-bottom:0.5rem;">
+          Approved operations execute via <code>kreier.sync@gmail.com</code> OAuth2 with pre- and post-flight SHA-256 verification. Direct delete is disabled; <code>purge_quarantined</code> commits <code>tombstones/{sha256}</code> first and moves files into <code>_quarantine/_to_purge/</code>.
+        </p>
+        <pre class="json-box">PYTHONPATH=src .venv/bin/python -m photo_gc apply-ops --root-folder-id &lt;FOLDER_ID&gt; --execute</pre>
+      </div>
+      <div class="toolbar" style="justify-content:space-between;">
+        <div class="chip-row" style="align-items:center;">
           <select id="opStatusFilter">${opts}</select>
           <span class="muted" style="font-size:0.8rem;">${state.operations.items.length} operation(s)</span>
         </div>
-        <div class="list-stack">${cards || `<div class="panel muted">No operations queued yet. Open any photo in Library to queue a reversible Quarantine, Move, or Rename.</div>`}</div>`;
+        ${
+          pendingOnPage.length
+            ? `<div class="chip-row">
+                 <button type="button" class="secondary icon-btn" id="btnOpSelectPending">Select Pending (${pendingOnPage.length})</button>
+                 ${
+                   state.review.checkedOpIds.size
+                     ? `<button type="button" class="ok-btn icon-btn" id="btnOpBulkApprove">Approve Selected (${state.review.checkedOpIds.size})</button>
+                        <button type="button" class="secondary icon-btn" id="btnOpBulkCancel">Cancel Selected</button>`
+                     : ""
+                 }
+               </div>`
+            : ""
+        }
+      </div>
+      <div class="list-stack">${cards || `<div class="panel muted">No operations queued yet.</div>`}</div>`;
 
-      document.getElementById("opStatusFilter").addEventListener("change", (e) => {
-        state.operations.filterStatus = e.target.value;
+    document.getElementById("opStatusFilter")?.addEventListener("change", (e) => {
+      state.operations.filterStatus = e.target.value;
+      state.review.checkedOpIds.clear();
+      renderOperationsInto(container);
+    });
+    container.querySelectorAll("[data-op-check]").forEach((chk) => {
+      chk.addEventListener("change", (e) => {
+        if (e.target.checked) state.review.checkedOpIds.add(chk.dataset.opCheck);
+        else state.review.checkedOpIds.delete(chk.dataset.opCheck);
         renderOperationsInto(container);
       });
-      container.querySelectorAll("[data-op-file]").forEach((b) => {
-        b.addEventListener("click", () => showFileDetail(b.dataset.opFile));
-      });
-      container.querySelectorAll("[data-op-approve]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          await catalog.updateOperationStatus(b.dataset.opApprove, "approved");
-          await renderOperationsInto(container);
+    });
+    document.getElementById("btnOpSelectPending")?.addEventListener("click", () => {
+      for (const o of pendingOnPage) state.review.checkedOpIds.add(o.id);
+      renderOperationsInto(container);
+    });
+    document.getElementById("btnOpBulkApprove")?.addEventListener("click", async () => {
+      const ids = Array.from(state.review.checkedOpIds);
+      await catalog.bulkUpdateOperationStatus(ids, "approved", auth.currentUser?.email || null);
+      state.review.checkedOpIds.clear();
+      showScanNotice(`<span>Approved ${ids.length} operation(s).</span>`, "ok");
+      renderOperationsInto(container);
+    });
+    document.getElementById("btnOpBulkCancel")?.addEventListener("click", async () => {
+      const ids = Array.from(state.review.checkedOpIds);
+      await catalog.bulkUpdateOperationStatus(ids, "cancelled");
+      state.review.checkedOpIds.clear();
+      renderOperationsInto(container);
+    });
+    container.querySelectorAll("[data-op-file]").forEach((b) => {
+      b.addEventListener("click", () => showFileDetail(b.dataset.opFile));
+    });
+    container.querySelectorAll("[data-op-approve]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await catalog.updateOperationStatus(b.dataset.opApprove, "approved", {
+          approvedBy: auth.currentUser?.email || null,
         });
+        await renderOperationsInto(container);
       });
-      container.querySelectorAll("[data-op-cancel]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          await catalog.updateOperationStatus(b.dataset.opCancel, "cancelled");
-          await renderOperationsInto(container);
+    });
+    container.querySelectorAll("[data-op-swap]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const orig = state.operations.items.find((x) => x.id === b.dataset.opSwap);
+        if (!orig) return;
+        await catalog.swapDuplicateOperation(orig);
+        showScanNotice(`<span>Swapped kept and quarantine-candidate duplicate paths.</span>`, "ok");
+        await renderOperationsInto(container);
+      });
+    });
+    container.querySelectorAll("[data-op-cancel]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await catalog.updateOperationStatus(b.dataset.opCancel, "cancelled");
+        await renderOperationsInto(container);
+      });
+    });
+    container.querySelectorAll("[data-op-revert]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const orig = state.operations.items.find((x) => x.id === b.dataset.opRevert);
+        if (!orig) return;
+        await catalog.queueOperation({
+          type: "revert",
+          status: "pending",
+          driveFileId: orig.driveFileId,
+          fromParentId: orig.resultParentId || "",
+          fromRelPath: orig.targetRelPath || orig.fromRelPath || "",
+          fromName: orig.resultName || orig.fromName || "",
+          targetParentId: orig.previousParentId || "",
+          targetName: orig.previousName || "",
+          targetRelPath: orig.fromRelPath || "",
+          expectedSha256: orig.verifiedSha256 || orig.expectedSha256 || null,
+          restoreState: "present",
+          reason: `Revert of op ${orig.id}`,
         });
+        await renderOperationsInto(container);
       });
-      container.querySelectorAll("[data-op-revert]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          const orig = state.operations.items.find((x) => x.id === b.dataset.opRevert);
-          if (!orig) return;
-          await catalog.queueOperation({
-            type: "revert",
-            status: "pending",
-            driveFileId: orig.driveFileId,
-            fromParentId: orig.resultParentId || "",
-            fromRelPath: orig.targetRelPath || orig.fromRelPath || "",
-            fromName: orig.resultName || orig.fromName || "",
-            targetParentId: orig.previousParentId || "",
-            targetName: orig.previousName || "",
-            targetRelPath: orig.fromRelPath || "",
-            expectedSha256: orig.verifiedSha256 || orig.expectedSha256 || null,
-            restoreState: "present",
-            reason: `Revert of op ${orig.id}`,
-          });
-          await renderOperationsInto(container);
-        });
+    });
+  }
+
+  async function renderReview() {
+    viewContent.innerHTML = reviewSubtabsHtml();
+    viewContent.querySelectorAll("[data-review-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.reviewSubTab = btn.dataset.reviewTab;
+        renderReview();
       });
-    }
+    });
+    const body = document.getElementById("reviewBody");
+    if (state.reviewSubTab === "bursts") await renderBurstsInto(body);
+    else if (state.reviewSubTab === "quarantine") await renderQuarantineInto(body);
+    else if (state.reviewSubTab === "tombstones") await renderTombstonesInto(body);
+    else if (state.reviewSubTab === "findings") await renderFindingsInto(body);
+    else if (state.reviewSubTab === "operations") await renderOperationsInto(body);
+    else await renderDuplicatesInto(body);
+  }
 
-    async function renderReview() {
-      viewContent.innerHTML = reviewSubtabsHtml();
-      wireReviewSubtabs();
-      const body = document.getElementById("reviewBody");
-      if (state.reviewSubTab === "findings") await renderFindingsInto(body);
-      else if (state.reviewSubTab === "operations") await renderOperationsInto(body);
-      else await renderDuplicatesInto(body);
-    }
+  // --- Tab 4: Exports (ADR-0009 Selective Cloud Export Subset & Burst Collapsing) ---
 
-    // --- Tab 4: Places (Leaflet + MarkerCluster map + ~1 km clusters) ---
+  async function renderExports() {
+    viewContent.innerHTML = `<p class="muted">Evaluating export profile…</p>`;
+    const ev = state.exportsView;
+    const sample = await catalog.fetchSampleForExport({
+      includeStaging: !ev.requireCanonical,
+      maxDocs: 600,
+    });
+    ev.loadedSample = sample;
 
-    function destroyLocationsMap() {
-      if (state.locations.map) {
-        try {
-          state.locations.map.remove();
-        } catch (_err) {}
-        state.locations.map = null;
-        state.locations.cluster = null;
-      }
-    }
+    const result = evaluateExportSubset(sample.files, {
+      stacksById: sample.stacksById,
+      profileId: ev.profileId,
+      target: ev.profileId,
+      requireCanonical: ev.requireCanonical,
+      minRating: ev.minRating,
+      includeTags: parseTagList(ev.includeTagsRaw),
+      collapseStacks: ev.collapseStacks,
+    });
+    const s = result.summary;
 
-    async function loadLocationsPage(append = false) {
-      if (!append) {
-        state.locations.items = [];
-        state.locations.cursor = null;
-      }
-      const res = await catalog.fetchGeotaggedFiles({
-        cursor: append ? state.locations.cursor : null,
-        pageSize: 100,
-      });
-      state.locations.items = append ? state.locations.items.concat(res.items) : res.items;
-      state.locations.cursor = res.nextCursor;
-      drawPlacesView();
-    }
-
-    function drawPlacesView() {
-      destroyLocationsMap();
-
-      const clusters = new Map();
-      const geoFiles = [];
-      for (const f of state.locations.items) {
-        if (!f.gps || typeof f.gps.lat !== "number" || typeof f.gps.lng !== "number") continue;
-        geoFiles.push(f);
-        const rLat = (Math.round(f.gps.lat * 100) / 100).toFixed(2);
-        const rLng = (Math.round(f.gps.lng * 100) / 100).toFixed(2);
-        const key = `${rLat},${rLng}`;
-        if (!clusters.has(key)) {
-          clusters.set(key, { key, lat: Number(rLat), lng: Number(rLng), files: [] });
-        }
-        clusters.get(key).files.push(f);
-      }
-      const ordered = Array.from(clusters.values()).sort((a, b) => b.files.length - a.files.length);
-
-      const cards = ordered
-        .map((c) => {
-          const gmap = `https://www.google.com/maps?q=${encodeURIComponent(c.key)}`;
-          const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(c.lat)}&mlon=${encodeURIComponent(c.lng)}#map=13/${encodeURIComponent(c.lat)}/${encodeURIComponent(c.lng)}`;
-          const sampleChips = c.files
-            .slice(0, 8)
-            .map((f) => `<button class="secondary" style="font-size:0.74rem;padding:0.22rem 0.5rem;" data-loc-file="${esc(f.driveFileId || f.id)}">${esc(f.name)}</button>`)
-            .join("");
-          return `
-            <div class="panel" style="margin-bottom:0;">
-              <div class="item-row" style="margin-bottom:0.45rem;">
-                <div>
-                  <span class="mono" style="font-weight:600;">${esc(c.key)}</span>
-                  <span class="badge info" style="margin-left:0.4rem;">${c.files.length} photo${c.files.length === 1 ? "" : "s"}</span>
-                </div>
-                <div style="font-size:0.8rem;">
-                  <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a> &middot;
-                  <a href="${osm}" target="_blank" rel="noopener">OSM</a>
-                </div>
+    const previewTiles = result.items
+      .slice(0, 24)
+      .map((it) => {
+        const thumbInner =
+          it.thumbStatus === "ready" && it.thumbPath
+            ? `<span class="photo-tile-fallback" data-thumb-path="${esc(it.thumbPath)}">${esc(it.ext)}</span>`
+            : `<span class="photo-tile-fallback">${esc(it.ext || "img")}</span>`;
+        return `
+          <article class="photo-tile">
+            <div class="photo-tile-media" data-exp-file="${esc(it.selectedDriveFileId)}">
+              ${thumbInner}
+              <div class="tile-overlay-top">
+                <span class="tile-pill pick">✓ Export</span>
+                <span class="tile-pill">${esc((it.ext || "").toUpperCase())}</span>
               </div>
-              <div class="chip-row">${sampleChips}${c.files.length > 8 ? `<span class="muted" style="font-size:0.76rem;align-self:center;">+${c.files.length - 8} more</span>` : ""}</div>
-            </div>`;
-        })
-        .join("");
+              <div class="tile-overlay-bottom">
+                <span>${it.rating > 0 ? `<span class="tile-pill" style="color:#fbbf24;">${"★".repeat(it.rating)}</span>` : ""}</span>
+                ${it.stackId ? `<span class="tile-pill stack">★ Burst Winner</span>` : ""}
+              </div>
+            </div>
+            <div class="photo-tile-body">
+              <strong class="truncate" title="${esc(it.relPath)}">${esc(it.name)}</strong>
+              <div class="muted" style="font-size:0.72rem;">${esc((it.takenAt || "").slice(0, 10) || "Undated")} · ${esc(formatBytes(it.sizeBytes))}</div>
+            </div>
+          </article>`;
+      })
+      .join("");
 
-      const hasLeaflet = typeof window.L !== "undefined";
-      const mapHtml = hasLeaflet
-        ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
-        : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
-
-      viewContent.innerHTML = `
-        <div class="stats-meta">
-          <span class="muted">${geoFiles.length} geotagged photo${geoFiles.length === 1 ? "" : "s"} loaded (of ${(state.stats?.hasGpsCount ?? 0).toLocaleString()} total)</span>
+    viewContent.innerHTML = `
+      <div class="panel">
+        <div class="item-row" style="margin-bottom:0.5rem;">
+          <div>
+            <strong>Selective Downstream Cloud Export (ADR-0009)</strong>
+            <div class="muted" style="font-size:0.8rem;">
+              Your canonical archive (Curated Drive &harr; Synology DS216+II) keeps 100% of preserved photos &amp; all burst frames; iCloud Photos and Google Photos receive only picked winners &amp; consumer JPEG/HEIC representations.
+            </div>
+          </div>
+          <button type="button" id="btnDownloadExportManifest">Download Export Manifest (.json)</button>
         </div>
-        ${mapHtml}
-        <div class="list-stack">${cards || `<div class="panel muted">No geotagged photos loaded.</div>`}</div>
-        ${state.locations.cursor ? `<div class="pager"><button id="loadMoreLocations" class="secondary">Load next 100 geotagged files</button></div>` : ""}`;
 
-      if (hasLeaflet) {
-        const mapEl = document.getElementById("locationsMap");
-        const map = window.L.map(mapEl, { worldCopyJump: true }).setView([20, 0], 2);
-        window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-          attribution: "&copy; OpenStreetMap contributors",
-          maxZoom: 19,
-        }).addTo(map);
+        <div class="toolbar" style="margin-bottom:0;">
+          <select id="expProfileSel">
+            <option value="icloud" ${ev.profileId === "icloud" ? "selected" : ""}>Target: iCloud Photos (PhotoKit Bridge / Folder)</option>
+            <option value="google-photos" ${ev.profileId === "google-photos" ? "selected" : ""}>Target: Google Photos (Album Sync / Folder)</option>
+          </select>
+          <select id="expMinRatingSel">
+            ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${ev.minRating === n ? "selected" : ""}>Min Rating: ≥ ${n}★</option>`).join("")}
+          </select>
+          <input type="text" id="expTagsInput" value="${esc(ev.includeTagsRaw)}" placeholder="Qualifying tags…" style="width:230px;" />
+          <label style="font-size:0.78rem;display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+            <input type="checkbox" id="chkExpCollapse" ${ev.collapseStacks ? "checked" : ""} />
+            Collapse bursts to 1 Pick
+          </label>
+          <label style="font-size:0.78rem;display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+            <input type="checkbox" id="chkExpCanonicalOnly" ${ev.requireCanonical ? "checked" : ""} />
+            Curated zone only
+          </label>
+          <button type="button" class="secondary icon-btn" id="btnExpApply">Evaluate</button>
+        </div>
+      </div>
 
-        const clusterLayer = typeof window.L.markerClusterGroup === "function"
+      ${
+        ev.requireCanonical && s.candidatePhotos === 0
+          ? `<div class="banner warn">
+               No files are in the <strong>Curated (canonical)</strong> zone yet. Uncheck <em>Curated zone only</em> above to preview how your current <code>RAW</code> photos will filter, or bootstrap your <code>Curated</code> root in <strong>System → Roots</strong>.
+             </div>`
+          : ""
+      }
+
+      <section class="kpi-grid">
+        <div class="card">
+          <div class="card-label">Candidate Photos</div>
+          <div class="card-value">${s.candidatePhotos.toLocaleString()}${sample.truncated ? "+" : ""}</div>
+          <div class="card-sub">${ev.requireCanonical ? "In Curated archive" : "Previewing Curated + RAW"}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Exported Subset</div>
+          <div class="card-value">${s.exportedPhotos.toLocaleString()}</div>
+          <div class="card-sub">${esc(formatBytes(s.exportedBytes))} delivery size</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Burst Frames Kept Archive-Only</div>
+          <div class="card-value">${s.suppressedBurstFrames.toLocaleString()}</div>
+          <div class="card-sub">Collapsed to winning shot</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Excluded (Unpicked / Reject)</div>
+          <div class="card-value">${(s.unpickedSkipped + s.rejectedPhotos).toLocaleString()}</div>
+          <div class="card-sub">${s.rejectedPhotos} rejected · ${s.rawOnlySkipped} RAW-only</div>
+        </div>
+      </section>
+
+      <div class="section-heading">
+        <span>Winning Export Preview (showing ${Math.min(24, result.items.length)} of ${result.items.length})</span>
+        <span class="muted mono" style="font-size:0.75rem;">CLI full export: python -m photo_gc export-manifest --profile ${esc(ev.profileId)} --output manifest.json</span>
+      </div>
+      ${previewTiles ? `<div class="photo-grid">${previewTiles}</div>` : `<div class="panel muted">No photos match the current export filter yet. Mark photos with <strong>✓ Pick (P)</strong>, rate <strong>≥ ${ev.minRating}★</strong>, or add tag <code>#export</code> in Library.</div>`}`;
+
+    hydrateThumbPlaceholders(viewContent);
+    const applyControls = () => {
+      ev.profileId = document.getElementById("expProfileSel").value;
+      ev.minRating = Number(document.getElementById("expMinRatingSel").value);
+      ev.includeTagsRaw = document.getElementById("expTagsInput").value;
+      ev.collapseStacks = document.getElementById("chkExpCollapse").checked;
+      ev.requireCanonical = document.getElementById("chkExpCanonicalOnly").checked;
+      renderExports();
+    };
+    document.getElementById("btnExpApply")?.addEventListener("click", applyControls);
+    document.getElementById("expProfileSel")?.addEventListener("change", applyControls);
+    document.getElementById("chkExpCollapse")?.addEventListener("change", applyControls);
+    document.getElementById("chkExpCanonicalOnly")?.addEventListener("change", applyControls);
+    document.getElementById("btnDownloadExportManifest")?.addEventListener("click", () => {
+      downloadJsonFile(`photo-gc-${ev.profileId}-manifest.json`, result);
+    });
+    viewContent.querySelectorAll("[data-exp-file]").forEach((el) => {
+      el.addEventListener("click", () => showFileDetail(el.dataset.expFile));
+    });
+  }
+
+  // --- Tab 5: Places (Leaflet + MarkerCluster map) ---
+
+  function destroyLocationsMap() {
+    if (state.locations.map) {
+      try {
+        state.locations.map.remove();
+      } catch (_err) {}
+      state.locations.map = null;
+      state.locations.cluster = null;
+    }
+  }
+
+  async function loadLocationsPage(append = false) {
+    if (!append) {
+      state.locations.items = [];
+      state.locations.cursor = null;
+    }
+    const res = await catalog.fetchGeotaggedFiles({
+      cursor: append ? state.locations.cursor : null,
+      pageSize: 100,
+    });
+    state.locations.items = append ? state.locations.items.concat(res.items) : res.items;
+    state.locations.cursor = res.nextCursor;
+    drawPlacesView();
+  }
+
+  function drawPlacesView() {
+    destroyLocationsMap();
+
+    const clusters = new Map();
+    const geoFiles = [];
+    for (const f of state.locations.items) {
+      if (!f.gps || typeof f.gps.lat !== "number" || typeof f.gps.lng !== "number") continue;
+      geoFiles.push(f);
+      const rLat = (Math.round(f.gps.lat * 100) / 100).toFixed(2);
+      const rLng = (Math.round(f.gps.lng * 100) / 100).toFixed(2);
+      const key = `${rLat},${rLng}`;
+      if (!clusters.has(key)) {
+        clusters.set(key, { key, lat: Number(rLat), lng: Number(rLng), files: [] });
+      }
+      clusters.get(key).files.push(f);
+    }
+    const ordered = Array.from(clusters.values()).sort((a, b) => b.files.length - a.files.length);
+
+    const cards = ordered
+      .map((c) => {
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(c.key)}`;
+        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(c.lat)}&mlon=${encodeURIComponent(c.lng)}#map=13/${encodeURIComponent(c.lat)}/${encodeURIComponent(c.lng)}`;
+        const sampleChips = c.files
+          .slice(0, 8)
+          .map(
+            (f) =>
+              `<button class="secondary" style="font-size:0.74rem;padding:0.22rem 0.5rem;" data-loc-file="${esc(f.driveFileId || f.id)}">${esc(f.name)}</button>`
+          )
+          .join("");
+        return `
+          <div class="panel" style="margin-bottom:0;">
+            <div class="item-row" style="margin-bottom:0.45rem;">
+              <div>
+                <span class="mono" style="font-weight:600;">${esc(c.key)}</span>
+                <span class="badge info" style="margin-left:0.4rem;">${c.files.length} photo${c.files.length === 1 ? "" : "s"}</span>
+              </div>
+              <div style="font-size:0.8rem;">
+                <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a> &middot;
+                <a href="${osm}" target="_blank" rel="noopener">OSM</a>
+              </div>
+            </div>
+            <div class="chip-row">${sampleChips}${c.files.length > 8 ? `<span class="muted" style="font-size:0.76rem;align-self:center;">+${c.files.length - 8} more</span>` : ""}</div>
+          </div>`;
+      })
+      .join("");
+
+    const hasLeaflet = typeof window.L !== "undefined";
+    const mapHtml = hasLeaflet
+      ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
+      : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
+
+    viewContent.innerHTML = `
+      <div class="stats-meta">
+        <span class="muted">${geoFiles.length} geotagged photo${geoFiles.length === 1 ? "" : "s"} loaded (of ${(state.stats?.hasGpsCount ?? 0).toLocaleString()} total)</span>
+      </div>
+      ${mapHtml}
+      <div class="list-stack">${cards || `<div class="panel muted">No geotagged photos loaded.</div>`}</div>
+      ${state.locations.cursor ? `<div class="pager"><button id="loadMoreLocations" class="secondary">Load next 100 geotagged files</button></div>` : ""}`;
+
+    if (hasLeaflet) {
+      const mapEl = document.getElementById("locationsMap");
+      const map = window.L.map(mapEl, { worldCopyJump: true }).setView([20, 0], 2);
+      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap contributors",
+        maxZoom: 19,
+      }).addTo(map);
+
+      const clusterLayer =
+        typeof window.L.markerClusterGroup === "function"
           ? window.L.markerClusterGroup({
               showCoverageOnHover: false,
               maxClusterRadius: 56,
@@ -1513,548 +2746,737 @@
             })
           : window.L.layerGroup();
 
-        const bounds = [];
-        for (const f of geoFiles) {
-          const fid = f.driveFileId || f.id;
-          const lat = f.gps.lat;
-          const lng = f.gps.lng;
-          bounds.push([lat, lng]);
+      const bounds = [];
+      for (const f of geoFiles) {
+        const fid = f.driveFileId || f.id;
+        const lat = f.gps.lat;
+        const lng = f.gps.lng;
+        bounds.push([lat, lng]);
 
-          const extLabel = esc((f.ext || "img").slice(0, 4));
-          const makePinIcon = (thumbUrl) =>
-            window.L.divIcon({
-              className: "map-pin-icon",
-              html: thumbUrl
-                ? `<div class="map-thumb-pin"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /></div>`
-                : `<div class="map-thumb-pin">${extLabel}</div>`,
-              iconSize: [42, 42],
-              iconAnchor: [21, 21],
-              popupAnchor: [0, -22],
-            });
-
-          const marker = window.L.marker([lat, lng], { icon: makePinIcon(null) });
-          const coordText = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-          const dateText = (f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—";
-          const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
-
-          const buildPopupHtml = (thumbUrl) => `
-            <div class="map-popup">
-              ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
-              <strong>${esc(f.manual?.title || f.name || fid)}</strong>
-              <div>${esc(dateText)} &middot; <span class="mono">${esc(coordText)}</span></div>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
-                <button type="button" data-map-detail="${esc(fid)}" style="padding:0.2rem 0.5rem;font-size:0.74rem;">Details</button>
-                <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a>
-              </div>
-            </div>`;
-
-          marker.bindPopup(buildPopupHtml(null));
-          marker.on("popupopen", (ev) => {
-            const container = ev.popup.getElement();
-            if (!container) return;
-            const btn = container.querySelector("[data-map-detail]");
-            if (btn) btn.addEventListener("click", () => showFileDetail(btn.dataset.mapDetail));
+        const extLabel = esc((f.ext || "img").slice(0, 4));
+        const makePinIcon = (thumbUrl) =>
+          window.L.divIcon({
+            className: "map-pin-icon",
+            html: thumbUrl
+              ? `<div class="map-thumb-pin"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /></div>`
+              : `<div class="map-thumb-pin">${extLabel}</div>`,
+            iconSize: [42, 42],
+            iconAnchor: [21, 21],
+            popupAnchor: [0, -22],
           });
 
-          if (f.thumbStatus === "ready" && f.thumbPath) {
-            catalog
-              .getThumbnailUrl({
-                driveFileId: fid,
-                thumbPath: f.thumbPath,
-                thumbStatus: "ready",
-                mimeType: f.mimeType || "image/webp",
-              })
-              .then((res) => {
-                if (!res || !res.url || state.locations.map !== map) return;
-                marker._photoThumbUrl = res.url;
-                marker.setIcon(makePinIcon(res.url));
-                marker.setPopupContent(buildPopupHtml(res.url));
-                if (typeof clusterLayer.refreshClusters === "function") {
-                  clusterLayer.refreshClusters(marker);
-                }
-              })
-              .catch(() => {});
-          }
+        const marker = window.L.marker([lat, lng], { icon: makePinIcon(null) });
+        const coordText = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        const dateText = (f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—";
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
 
-          clusterLayer.addLayer(marker);
-        }
+        const buildPopupHtml = (thumbUrl) => `
+          <div class="map-popup">
+            ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
+            <strong>${esc(f.manual?.title || f.name || fid)}</strong>
+            <div>${esc(dateText)} &middot; <span class="mono">${esc(coordText)}</span></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+              <button type="button" data-map-detail="${esc(fid)}" style="padding:0.2rem 0.5rem;font-size:0.74rem;">Details</button>
+              <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a>
+            </div>
+          </div>`;
 
-        map.addLayer(clusterLayer);
-        if (bounds.length === 1) map.setView(bounds[0], 13);
-        else if (bounds.length > 1) map.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 });
-
-        state.locations.map = map;
-        state.locations.cluster = clusterLayer;
-      }
-
-      viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
-        btn.addEventListener("click", () => showFileDetail(btn.dataset.locFile));
-      });
-      const more = document.getElementById("loadMoreLocations");
-      if (more) more.addEventListener("click", () => loadLocationsPage(true));
-    }
-
-    async function renderPlaces() {
-      viewContent.innerHTML = `<p class="muted">Loading geotagged photos…</p>`;
-      await loadLocationsPage(false);
-    }
-
-    // --- Tab 5: Stats ---
-
-    async function renderStats() {
-      const data = state.stats;
-      if (!data) {
-        viewContent.innerHTML = `<div class="panel muted">No stats/library document yet. Run a scan to populate library metrics.</div>`;
-        return;
-      }
-      const gpsPct = data.totalFiles ? Math.round(((data.hasGpsCount ?? 0) / data.totalFiles) * 100) : 0;
-      const syncParts = [`Last sync: ${formatTimestamp(data.lastSyncedAt)}`];
-      if (data.lastScanMode) syncParts.push(`(${data.lastScanMode})`);
-      if (data.lastFullScanAt && data.lastCountsScanAt && data.lastFullScanAt !== data.lastCountsScanAt) {
-        syncParts.push(`· Full metadata: ${formatTimestamp(data.lastFullScanAt)}`);
-      }
-
-      const cam = normalizeCameraMap(data.byCamera);
-
-      viewContent.innerHTML = `
-        <div class="stats-meta">
-          <span class="muted">${esc(syncParts.join(" "))}</span>
-          <div class="chip-row">
-            <button class="secondary icon-btn" type="button" data-trigger-scan="counts">Update Counts</button>
-            <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
-          </div>
-        </div>
-        <section class="kpi-grid">
-          <div class="card">
-            <div class="card-label">Total Photos</div>
-            <div class="card-value">${(data.totalPhotos ?? 0).toLocaleString()}</div>
-            <div class="card-sub">${(data.totalFiles ?? 0).toLocaleString()} files</div>
-          </div>
-          <div class="card">
-            <div class="card-label">Storage Size</div>
-            <div class="card-value">${esc(formatBytes(data.totalBytes ?? 0))}</div>
-            <div class="card-sub">Google Drive</div>
-          </div>
-          <div class="card">
-            <div class="card-label">Folders</div>
-            <div class="card-value">${(data.totalFolders ?? 0).toLocaleString()}</div>
-            <div class="card-sub">Indexed tree</div>
-          </div>
-          <div class="card">
-            <div class="card-label">Duplicates</div>
-            <div class="card-value">${(data.duplicateGroupCount ?? 0).toLocaleString()}</div>
-            <div class="card-sub">${esc(formatBytes(data.duplicateExtraBytes ?? 0))} extra</div>
-          </div>
-          <div class="card">
-            <div class="card-label">With GPS</div>
-            <div class="card-value">${(data.hasGpsCount ?? 0).toLocaleString()}</div>
-            <div class="card-sub">${gpsPct}% geotagged</div>
-          </div>
-          <div class="card">
-            <div class="card-label">Findings</div>
-            <div class="card-value">${(data.findingsCount ?? 0).toLocaleString()}</div>
-            <div class="card-sub">Unclassified</div>
-          </div>
-        </section>
-        <section class="charts-stack">
-          <div class="card">${renderChartHeadingHtml("By Year", data.byYear)}${renderColumnChartHtml(sortYearAsc(data.byYear), "Run Scan Metadata & Years")}</div>
-          <div class="charts-grid-2">
-            <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
-            <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
-          </div>
-          <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
-        </section>`;
-
-      viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
-        btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
-      });
-    }
-
-    // --- Tab 6: System (Scans / Runs / Events / Diagnostics) ---
-
-    function systemSubtabsHtml() {
-      return `
-        <div class="subtabs" role="tablist" aria-label="System sections">
-          <button class="subtab-btn ${state.systemSubTab === "scans" ? "active" : ""}" type="button" data-sys-tab="scans">Scans &amp; Queue</button>
-          <button class="subtab-btn ${state.systemSubTab === "events" ? "active" : ""}" type="button" data-sys-tab="events">Events</button>
-          <button class="subtab-btn ${state.systemSubTab === "roots" ? "active" : ""}" type="button" data-sys-tab="roots">Roots &amp; Config</button>
-        </div>
-        <div id="systemBody"></div>`;
-    }
-
-    function wireSystemSubtabs() {
-      viewContent.querySelectorAll("[data-sys-tab]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.systemSubTab = btn.dataset.sysTab;
-          renderSystem();
+        marker.bindPopup(buildPopupHtml(null));
+        marker.on("popupopen", (ev) => {
+          const container = ev.popup.getElement();
+          container
+            ?.querySelector("[data-map-detail]")
+            ?.addEventListener("click", (e) => showFileDetail(e.currentTarget.dataset.mapDetail));
         });
-      });
-    }
 
-    function renderDbStatsPanelHtml(dbStats) {
-      if (!dbStats) {
-        return `
-        <div class="panel">
-          <div class="section-heading">
-            <span>Firebase Database &amp; Storage</span>
-            <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Measure DB &amp; Storage</button>
-          </div>
-          <p class="muted" style="font-size:0.82rem;">
-            No database size snapshot yet. Click <strong>Measure DB &amp; Storage</strong> to run lightweight Firestore <code>count()</code> aggregations and measure Cloud Storage <code>thumbs/</code> usage (cached in <code>stats/database</code> for 1 read per visit).
-          </p>
-        </div>`;
+        if (f.thumbStatus === "ready" && f.thumbPath) {
+          catalog
+            .getThumbnailUrl({
+              driveFileId: fid,
+              thumbPath: f.thumbPath,
+              thumbStatus: "ready",
+              mimeType: f.mimeType || "image/webp",
+            })
+            .then((res) => {
+              if (!res || !res.url || state.locations.map !== map) return;
+              marker._photoThumbUrl = res.url;
+              marker.setIcon(makePinIcon(res.url));
+              marker.setPopupContent(buildPopupHtml(res.url));
+              if (typeof clusterLayer.refreshClusters === "function") {
+                clusterLayer.refreshClusters(marker);
+              }
+            })
+            .catch(() => {});
+        }
+        clusterLayer.addLayer(marker);
       }
 
-      const fs = dbStats.firestore || {};
-      const cols = fs.collections || {};
-      const fb = fs.filesBreakdown || {};
-      const th = (dbStats.storage && dbStats.storage.thumbs) || {};
-      const bf = dbStats.backfill || {};
-      const presentCount = typeof fb.present === "number" ? fb.present : null;
-      const readyCount = typeof fb.thumbsReady === "number" ? fb.thumbsReady : null;
-      const errCount = typeof fb.thumbsError === "number" ? fb.thumbsError : null;
-      const remainingEst =
-        presentCount !== null && readyCount !== null && errCount !== null
-          ? Math.max(0, presentCount - readyCount - errCount)
-          : null;
+      map.addLayer(clusterLayer);
+      if (bounds.length === 1) map.setView(bounds[0], 13);
+      else if (bounds.length > 1) map.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 });
 
-      const colRows = Object.entries(cols)
-        .filter(([, v]) => typeof v === "number")
-        .sort((a, b) => b[1] - a[1])
-        .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td style="text-align:right;" class="mono">${v.toLocaleString()}</td></tr>`)
-        .join("");
-
-      const measuredLabel = `${formatTimestamp(dbStats.measuredAt)}${dbStats.elapsedMs ? ` (${(dbStats.elapsedMs / 1000).toFixed(1)}s)` : ""}`;
-      const avgThumbLabel = th.avgBytes ? formatBytes(th.avgBytes) : "—";
-      const cursorStatus = bf.cursorId ? `In progress (cursor ${String(bf.cursorId).slice(0, 12)}…)` : "Idle / complete";
-
-      return `
-        <div class="panel">
-          <div class="section-heading">
-            <span>Firebase Database &amp; Storage</span>
-            <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Refresh DB Stats</button>
-          </div>
-          <div class="muted" style="font-size:0.76rem;margin-bottom:0.7rem;">Measured ${esc(measuredLabel)} · cached in <code>stats/database</code></div>
-          <div class="kpi-grid" style="margin-bottom:0.85rem;">
-            <div class="card" style="padding:0.75rem;">
-              <div class="card-label">Firestore Docs</div>
-              <div class="card-value" style="font-size:1.25rem;">${Number(fs.totalDocs || 0).toLocaleString()}</div>
-              <div class="card-sub">~${esc(formatBytes(fs.estimatedBytes || 0))} est. payload</div>
-            </div>
-            <div class="card" style="padding:0.75rem;">
-              <div class="card-label">Thumbs Storage</div>
-              <div class="card-value" style="font-size:1.25rem;">${esc(formatBytes(th.totalBytes || 0))}</div>
-              <div class="card-sub">${Number(th.objectCount || 0).toLocaleString()} files · avg ${esc(avgThumbLabel)}</div>
-            </div>
-            <div class="card" style="padding:0.75rem;">
-              <div class="card-label">Thumbs Ready</div>
-              <div class="card-value" style="font-size:1.25rem;">${readyCount !== null ? readyCount.toLocaleString() : "—"}</div>
-              <div class="card-sub">${errCount !== null ? `${errCount.toLocaleString()} errors` : "—"}</div>
-            </div>
-            <div class="card" style="padding:0.75rem;">
-              <div class="card-label">Not Yet Thumbed</div>
-              <div class="card-value" style="font-size:1.25rem;">${remainingEst !== null ? remainingEst.toLocaleString() : "—"}</div>
-              <div class="card-sub">${esc(presentCount !== null ? `of ${presentCount.toLocaleString()} present` : "")}</div>
-            </div>
-          </div>
-          <div class="kv-grid" style="margin-bottom:0.7rem;">
-            <div class="kv-key">Storage Bucket</div><div class="kv-val mono">${esc((dbStats.storage && dbStats.storage.bucket) || "—")}</div>
-            <div class="kv-key">Backfill Cursor</div><div class="kv-val mono">${esc(cursorStatus)}</div>
-            <div class="kv-key">Files w/ GPS</div><div class="kv-val mono">${typeof fb.hasGps === "number" ? fb.hasGps.toLocaleString() : "—"}</div>
-            <div class="kv-key">Missing Files</div><div class="kv-val mono">${typeof fb.missing === "number" ? fb.missing.toLocaleString() : "—"}</div>
-            <div class="kv-key">stats/library Size</div><div class="kv-val mono">${esc(formatBytes(fs.libraryStatsBytes || 0))}</div>
-          </div>
-          <details>
-            <summary class="muted" style="font-size:0.78rem;cursor:pointer;">Firestore document counts by collection</summary>
-            <div class="table-wrap" style="margin-top:0.5rem;">
-              <table>
-                <thead><tr><th>Collection</th><th style="text-align:right;">Documents</th></tr></thead>
-                <tbody>${colRows}</tbody>
-              </table>
-            </div>
-          </details>
-        </div>`;
+      state.locations.map = map;
+      state.locations.cluster = clusterLayer;
     }
 
-    async function renderSystemScansInto(container) {
-      container.innerHTML = `<p class="muted">Loading scan history…</p>`;
-      const [roots, runs, reqs, dbStats] = await Promise.all([
-        state.roots.length ? state.roots : catalog.fetchScanRoots(),
-        catalog.fetchScanRuns(20),
-        catalog.fetchScanRequests(10).catch(() => []),
-        state.dbStats ? Promise.resolve(state.dbStats) : catalog.fetchDatabaseStats().catch(() => null),
-      ]);
-      state.roots = roots;
-      state.runs = runs;
-      if (dbStats) state.dbStats = dbStats;
-      const stalePending = reqs.filter((q) => q.status === "pending");
+    viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
+      btn.addEventListener("click", () => showFileDetail(btn.dataset.locFile));
+    });
+    document.getElementById("loadMoreLocations")?.addEventListener("click", () => loadLocationsPage(true));
+  }
 
-      const staleHtml = stalePending.length
-        ? `
-          <div class="banner warn" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
-            <span>${stalePending.length} old queued request${stalePending.length === 1 ? "" : "s"} left over from before native Cloud Function scanning.</span>
-            <button id="btnClearStaleReqs" class="secondary" type="button" style="font-size:0.75rem;padding:0.25rem 0.6rem;">Clear stale queue</button>
-          </div>`
+  async function renderPlaces() {
+    viewContent.innerHTML = `<p class="muted">Loading geotagged photos…</p>`;
+    await loadLocationsPage(false);
+  }
+
+  // --- Tab 6: Stats ---
+
+  async function renderStats() {
+    const data = state.stats;
+    if (!data) {
+      viewContent.innerHTML = `<div class="panel muted">No stats/library document yet. Run a scan to populate library metrics.</div>`;
+      return;
+    }
+    const gpsPct = data.totalFiles ? Math.round(((data.hasGpsCount ?? 0) / data.totalFiles) * 100) : 0;
+    const syncParts = [`Last sync: ${formatTimestamp(data.lastSyncedAt)}`];
+    if (data.lastScanMode) syncParts.push(`(${data.lastScanMode})`);
+
+    const cam = normalizeCameraMap(data.byCamera);
+    const zoneHtml =
+      data.canonicalFiles !== undefined || data.stagingFiles !== undefined
+        ? `<div class="panel" style="padding:0.75rem 1rem;">
+             <div class="chip-row" style="justify-content:space-between;align-items:center;">
+               <span style="font-size:0.82rem;font-weight:600;">Multi-Zone Archive Lifecycle (ADR-0008):</span>
+               <div class="chip-row">
+                 <span class="badge ok">Curated: ${(data.canonicalFiles ?? 0).toLocaleString()}</span>
+                 <span class="badge info">RAW Staging: ${(data.stagingFiles ?? 0).toLocaleString()}</span>
+                 <span class="badge warn">Quarantined: ${(data.quarantinedFiles ?? 0).toLocaleString()}</span>
+                 <span class="badge err">Tombstones: ${(data.tombstoneCount ?? 0).toLocaleString()}</span>
+               </div>
+             </div>
+           </div>`
         : "";
 
-      const runsHtml = runs
-        .map((r) => {
-          const prog = r.status === "running" && r.progress
+    viewContent.innerHTML = `
+      <div class="stats-meta">
+        <span class="muted">${esc(syncParts.join(" "))}</span>
+        <div class="chip-row">
+          <button class="secondary icon-btn" type="button" data-trigger-scan="counts">Update Counts</button>
+          <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
+        </div>
+      </div>
+      ${zoneHtml}
+      <section class="kpi-grid">
+        <div class="card">
+          <div class="card-label">Total Photos</div>
+          <div class="card-value">${(data.totalPhotos ?? 0).toLocaleString()}</div>
+          <div class="card-sub">${(data.totalFiles ?? 0).toLocaleString()} files</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Storage Size</div>
+          <div class="card-value">${esc(formatBytes(data.totalBytes ?? 0))}</div>
+          <div class="card-sub">Google Drive</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Folders</div>
+          <div class="card-value">${(data.totalFolders ?? 0).toLocaleString()}</div>
+          <div class="card-sub">Indexed tree</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Duplicates</div>
+          <div class="card-value">${(data.duplicateGroupCount ?? 0).toLocaleString()}</div>
+          <div class="card-sub">${esc(formatBytes(data.duplicateExtraBytes ?? 0))} extra</div>
+        </div>
+        <div class="card">
+          <div class="card-label">With GPS</div>
+          <div class="card-value">${(data.hasGpsCount ?? 0).toLocaleString()}</div>
+          <div class="card-sub">${gpsPct}% geotagged</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Findings</div>
+          <div class="card-value">${(data.findingsCount ?? 0).toLocaleString()}</div>
+          <div class="card-sub">Unclassified</div>
+        </div>
+      </section>
+      <section class="charts-stack">
+        <div class="card">${renderChartHeadingHtml("By Year (click any bar to browse)", data.byYear)}${renderColumnChartHtml(sortYearAsc(data.byYear), "Run Scan Metadata & Years", { clickable: true })}</div>
+        <div class="charts-grid-2">
+          <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
+          <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
+        </div>
+        <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
+      </section>`;
+
+    viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
+      btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
+    });
+    viewContent.querySelectorAll("[data-jump-year]").forEach((col) => {
+      col.addEventListener("click", () => {
+        state.files.filterYear = col.dataset.jumpYear;
+        state.files.filterParent = "";
+        state.files.filterRole = "";
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        switchTab("library");
+      });
+    });
+  }
+
+  // --- Tab 7: System (Scans / Roots & Bootstrap / Backup & Curation JSON / Events) ---
+
+  function systemSubtabsHtml() {
+    return `
+      <div class="subtabs" role="tablist" aria-label="System sections">
+        <button class="subtab-btn ${state.systemSubTab === "scans" ? "active" : ""}" type="button" data-sys-tab="scans">Scans &amp; Storage</button>
+        <button class="subtab-btn ${state.systemSubTab === "roots" ? "active" : ""}" type="button" data-sys-tab="roots">Roots &amp; Curated Bootstrap</button>
+        <button class="subtab-btn ${state.systemSubTab === "backup" ? "active" : ""}" type="button" data-sys-tab="backup">Curation &amp; Tombstone Backup</button>
+        <button class="subtab-btn ${state.systemSubTab === "events" ? "active" : ""}" type="button" data-sys-tab="events">Events</button>
+      </div>
+      <div id="systemBody"></div>`;
+  }
+
+  function renderDbStatsPanelHtml(dbStats) {
+    if (!dbStats) {
+      return `
+      <div class="panel">
+        <div class="section-heading">
+          <span>Firebase Database &amp; Storage</span>
+          <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Measure DB &amp; Storage</button>
+        </div>
+        <p class="muted" style="font-size:0.82rem;">
+          Click <strong>Measure DB &amp; Storage</strong> to run Firestore <code>count()</code> aggregations and measure Cloud Storage <code>thumbs/</code> usage (cached in <code>stats/database</code>).
+        </p>
+      </div>`;
+    }
+
+    const fs = dbStats.firestore || {};
+    const cols = fs.collections || {};
+    const fb = fs.filesBreakdown || {};
+    const th = (dbStats.storage && dbStats.storage.thumbs) || {};
+    const bf = dbStats.backfill || {};
+    const presentCount = typeof fb.present === "number" ? fb.present : null;
+    const readyCount = typeof fb.thumbsReady === "number" ? fb.thumbsReady : null;
+    const errCount = typeof fb.thumbsError === "number" ? fb.thumbsError : null;
+    const remainingEst =
+      presentCount !== null && readyCount !== null && errCount !== null
+        ? Math.max(0, presentCount - readyCount - errCount)
+        : null;
+
+    const colRows = Object.entries(cols)
+      .filter(([, v]) => typeof v === "number")
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td style="text-align:right;" class="mono">${v.toLocaleString()}</td></tr>`)
+      .join("");
+
+    const measuredLabel = `${formatTimestamp(dbStats.measuredAt)}${dbStats.elapsedMs ? ` (${(dbStats.elapsedMs / 1000).toFixed(1)}s)` : ""}`;
+    const avgThumbLabel = th.avgBytes ? formatBytes(th.avgBytes) : "—";
+    const cursorStatus = bf.cursorId ? `In progress (cursor ${String(bf.cursorId).slice(0, 12)}…)` : "Idle / complete";
+
+    return `
+      <div class="panel">
+        <div class="section-heading">
+          <span>Firebase Database &amp; Storage</span>
+          <button id="btnMeasureDbStats" class="secondary icon-btn" type="button">Refresh DB Stats</button>
+        </div>
+        <div class="muted" style="font-size:0.76rem;margin-bottom:0.7rem;">Measured ${esc(measuredLabel)} · cached in <code>stats/database</code></div>
+        <div class="kpi-grid" style="margin-bottom:0.85rem;">
+          <div class="card" style="padding:0.75rem;">
+            <div class="card-label">Firestore Docs</div>
+            <div class="card-value" style="font-size:1.25rem;">${Number(fs.totalDocs || 0).toLocaleString()}</div>
+            <div class="card-sub">~${esc(formatBytes(fs.estimatedBytes || 0))} est. payload</div>
+          </div>
+          <div class="card" style="padding:0.75rem;">
+            <div class="card-label">Thumbs Storage</div>
+            <div class="card-value" style="font-size:1.25rem;">${esc(formatBytes(th.totalBytes || 0))}</div>
+            <div class="card-sub">${Number(th.objectCount || 0).toLocaleString()} files · avg ${esc(avgThumbLabel)}</div>
+          </div>
+          <div class="card" style="padding:0.75rem;">
+            <div class="card-label">Thumbs Ready</div>
+            <div class="card-value" style="font-size:1.25rem;">${readyCount !== null ? readyCount.toLocaleString() : "—"}</div>
+            <div class="card-sub">${errCount !== null ? `${errCount.toLocaleString()} errors` : "—"}</div>
+          </div>
+          <div class="card" style="padding:0.75rem;">
+            <div class="card-label">Not Yet Thumbed</div>
+            <div class="card-value" style="font-size:1.25rem;">${remainingEst !== null ? remainingEst.toLocaleString() : "—"}</div>
+            <div class="card-sub">${esc(presentCount !== null ? `of ${presentCount.toLocaleString()} present` : "")}</div>
+          </div>
+        </div>
+        <div class="kv-grid" style="margin-bottom:0.7rem;">
+          <div class="kv-key">Storage Bucket</div><div class="kv-val mono">${esc((dbStats.storage && dbStats.storage.bucket) || "—")}</div>
+          <div class="kv-key">Backfill Cursor</div><div class="kv-val mono">${esc(cursorStatus)}</div>
+          <div class="kv-key">Files w/ GPS</div><div class="kv-val mono">${typeof fb.hasGps === "number" ? fb.hasGps.toLocaleString() : "—"}</div>
+          <div class="kv-key">Quarantined / Purged</div><div class="kv-val mono">${typeof fb.quarantined === "number" ? fb.quarantined.toLocaleString() : "—"} / ${typeof fb.purged === "number" ? fb.purged.toLocaleString() : "—"}</div>
+        </div>
+        <details>
+          <summary class="muted" style="font-size:0.78rem;cursor:pointer;">Firestore document counts by collection</summary>
+          <div class="table-wrap" style="margin-top:0.5rem;">
+            <table>
+              <thead><tr><th>Collection</th><th style="text-align:right;">Documents</th></tr></thead>
+              <tbody>${colRows}</tbody>
+            </table>
+          </div>
+        </details>
+      </div>`;
+  }
+
+  async function renderSystemScansInto(container) {
+    container.innerHTML = `<p class="muted">Loading scan history…</p>`;
+    const [roots, runs, reqs, dbStats] = await Promise.all([
+      state.roots.length ? state.roots : catalog.fetchScanRoots(),
+      catalog.fetchScanRuns(20),
+      catalog.fetchScanRequests(10).catch(() => []),
+      state.dbStats ? Promise.resolve(state.dbStats) : catalog.fetchDatabaseStats().catch(() => null),
+    ]);
+    state.roots = roots;
+    state.runs = runs;
+    if (dbStats) state.dbStats = dbStats;
+    syncRootSelector();
+
+    const stalePending = reqs.filter((q) => q.status === "pending");
+    const staleHtml = stalePending.length
+      ? `<div class="banner warn" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
+           <span>${stalePending.length} old queued request${stalePending.length === 1 ? "" : "s"} left over from v0.7.0.</span>
+           <button id="btnClearStaleReqs" class="secondary icon-btn" type="button">Clear stale queue</button>
+         </div>`
+      : "";
+
+    const runsHtml = runs
+      .map((r) => {
+        const prog =
+          r.status === "running" && r.progress
             ? `<div class="progress-track" style="margin-top:0.35rem;"><div class="progress-fill" style="width:${Math.max(2, Math.min(100, Number(r.progress.percent) || 0))}%;"></div></div>
                <div class="muted" style="font-size:0.74rem;">${esc(r.progress.message || "")} (${esc(r.progress.percent ?? 0)}%)</div>`
             : "";
-          return `
-          <div class="item-card">
-            <div class="item-row">
-              <span class="mono">${esc(r.runId)}</span>
-              <div class="chip-row"><span class="badge info">${esc(r.mode)}</span> ${stateBadge(r.status)}</div>
-            </div>
-            <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)}</div>
-            ${prog}
-            ${r.summary ? renderSummaryChipsHtml(r.summary) : ""}
-          </div>`;
-        })
-        .join("");
-
-      container.innerHTML = `
-        <div class="panel">
-          <div class="section-heading">Session &amp; Architecture</div>
-          <div class="kv-grid">
-            <div class="kv-key">Session Usage</div><div id="sysSessionUsage" class="kv-val mono">${usage.reads} read${usage.reads === 1 ? "" : "s"} · ${usage.writes} write${usage.writes === 1 ? "" : "s"}</div>
-            <div class="kv-key">Signed in as</div><div class="kv-val">${esc(auth.currentUser?.email || "—")}</div>
-            <div class="kv-key">Runtime</div><div class="kv-val">Firebase Blaze · Cloud Functions 2nd gen (Node.js 24, us-west1)</div>
-            <div class="kv-key">Drive OAuth</div><div class="kv-val muted">None in browser; server-side Service Account only</div>
+        return `
+        <div class="item-card">
+          <div class="item-row">
+            <span class="mono">${esc(r.runId)} <span class="muted">(${esc(r.rootId || "primary")})</span></span>
+            <div class="chip-row"><span class="badge info">${esc(r.mode)}</span> ${stateBadge(r.status)}</div>
           </div>
+          <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)}</div>
+          ${prog}
+          ${r.summary ? renderSummaryChipsHtml(r.summary) : ""}
+        </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="panel">
+        <div class="section-heading">Session &amp; Architecture</div>
+        <div class="kv-grid">
+          <div class="kv-key">Session Usage</div><div id="sysSessionUsage" class="kv-val mono">${usage.reads} read${usage.reads === 1 ? "" : "s"} · ${usage.writes} write${usage.writes === 1 ? "" : "s"}</div>
+          <div class="kv-key">Signed in as</div><div class="kv-val">${esc(auth.currentUser?.email || "—")}</div>
+          <div class="kv-key">Active Scan Root</div><div class="kv-val mono">${esc(state.activeScanRootId)}</div>
+          <div class="kv-key">Frontend</div><div class="kv-val">Zero-build ES Modules · Light/Dark Theme · Firebase Blaze</div>
         </div>
+      </div>
 
-        ${renderDbStatsPanelHtml(state.dbStats)}
+      ${renderDbStatsPanelHtml(state.dbStats)}
 
-        <div class="panel">
-          <div class="section-heading">Native Drive Scanner (Cloud Functions)</div>
-          <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
-            <strong>Update Counts</strong> refreshes files, folders, and sizes in ~1–3 seconds. <strong>Scan Metadata</strong> extracts years taken, cameras, GPS, SHA-256 duplicates, and findings with live progress above. <strong>Generate All Remaining (Auto)</strong> chains 500-photo thumbnail batches automatically until complete or stopped.
-          </p>
-          <div class="chip-row" style="margin-bottom:0.65rem;">
-            <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
-            <button type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
-            <button class="secondary" type="button" data-trigger-scan="thumbnails">Generate Thumbnails (500)</button>
-            <button type="button" data-trigger-scan="thumbnails-auto">Generate All Remaining (Auto)</button>
-          </div>
-          <details>
-            <summary class="muted" style="font-size:0.78rem;cursor:pointer;">CLI commands for 100k+ bulk offline imports</summary>
-            <pre class="json-box" style="margin-top:0.45rem;">PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode counts --root-folder-id &lt;FOLDER_ID&gt; --write-firestore
-PYTHONPATH=src .venv/bin/python -m photo_gc scan --mode full --root-folder-id &lt;FOLDER_ID&gt; --write-firestore --no-initial-discovery-events
-GOOGLE_APPLICATION_CREDENTIALS=./service-account.json node functions/backfill_thumbs.js --concurrency 8</pre>
-          </details>
+      <div class="panel">
+        <div class="section-heading">Native Drive Scanner &amp; Curation Analyzer (Cloud Functions)</div>
+        <div class="chip-row" style="margin-bottom:0.65rem;">
+          <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
+          <button type="button" data-trigger-scan="full">Scan Metadata &amp; Tombstones</button>
+          <button class="secondary" type="button" data-trigger-scan="curation">Analyze Duplicates &amp; Bursts</button>
+          <button class="secondary" type="button" data-trigger-scan="thumbnails">Generate Thumbnails (500)</button>
+          <button type="button" data-trigger-scan="thumbnails-auto">Generate All Remaining (Auto)</button>
         </div>
+        <details>
+          <summary class="muted" style="font-size:0.78rem;cursor:pointer;">CLI commands for 100k+ bulk offline imports &amp; export manifests</summary>
+          <pre class="json-box" style="margin-top:0.45rem;">PYTHONPATH=src .venv/bin/python -m photo_gc scan --root-id curated --role canonical --root-folder-id &lt;CURATED_ID&gt; --write-firestore
+PYTHONPATH=src .venv/bin/python -m photo_gc apply-ops --root-folder-id &lt;FOLDER_ID&gt; --execute
+PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --output icloud-manifest.json</pre>
+        </details>
+      </div>
 
-        ${staleHtml}
-        <div class="section-heading">Scan Run History</div>
-        <div class="list-stack">${runsHtml || `<div class="panel muted">No scan runs yet.</div>`}</div>`;
+      ${staleHtml}
+      <div class="section-heading">Scan Run History</div>
+      <div class="list-stack">${runsHtml || `<div class="panel muted">No scan runs yet.</div>`}</div>`;
 
-      container.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
-        btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
-      });
-      const measureBtn = document.getElementById("btnMeasureDbStats");
-      if (measureBtn) {
-        measureBtn.addEventListener("click", async () => {
-          measureBtn.disabled = true;
-          measureBtn.textContent = "Measuring…";
-          try {
-            const fresh = await catalog.refreshDatabaseStats();
-            state.dbStats = fresh;
-            showScanNotice(
-              `<span><strong>DB stats updated</strong> · ${Number(fresh.firestore?.totalDocs || 0).toLocaleString()} Firestore docs · ${esc(formatBytes(fresh.storage?.thumbs?.totalBytes || 0))} thumbnails (${Number(fresh.storage?.thumbs?.objectCount || 0).toLocaleString()} files)</span>`,
-              "ok"
-            );
-            await renderSystemScansInto(container);
-          } catch (err) {
-            showScanNotice(`<span>Could not measure DB stats: ${esc(err.message)}</span>`, "err");
-            measureBtn.disabled = false;
-            measureBtn.textContent = "Measure DB & Storage";
-          }
-        });
-      }
-      const clearBtn = document.getElementById("btnClearStaleReqs");
-      if (clearBtn) {
-        clearBtn.addEventListener("click", async () => {
-          clearBtn.disabled = true;
-          const n = await catalog.clearStaleScanRequests();
-          showScanNotice(`<span>Cleared ${n} stale queued request${n === 1 ? "" : "s"}.</span>`, "ok");
-          await renderSystemScansInto(container);
-        });
-      }
-    }
-
-    async function loadEventsInto(container, append = false) {
-      if (!append) {
-        state.events.items = [];
-        state.events.cursor = null;
-      }
-      const res = await catalog.fetchEvents({
-        eventType: state.events.filterType,
-        cursor: append ? state.events.cursor : null,
-        pageSize: 50,
-      });
-      state.events.items = append ? state.events.items.concat(res.items) : res.items;
-      state.events.cursor = res.nextCursor;
-
-      const types = ["all", "file_discovered", "file_moved", "file_modified", "file_missing", "file_restored", "finding_created", "finding_classified", "hash_conflict", "op_move_completed", "op_rename_completed", "op_quarantine_completed", "op_revert_completed", "root_unavailable"];
-      const opts = types
-        .map((t) => `<option value="${esc(t)}" ${state.events.filterType === t ? "selected" : ""}>${t === "all" ? "All event types" : t}</option>`)
-        .join("");
-
-      const itemsHtml = state.events.items
-        .map((e) => {
-          const isFile = e.entityType === "file" && e.eventType !== "hash_conflict";
-          const target = isFile
-            ? `<button class="link-btn mono" data-ev-file="${esc(e.entityId)}">${esc(e.relPath || e.entityId)}</button>`
-            : `<span class="mono">${esc(e.relPath || e.entityId)}</span>`;
-          return `
-            <div class="item-card">
-              <div class="item-row">
-                <div class="chip-row"><span class="badge info">${esc(e.eventType)}</span> <span class="muted mono" style="font-size:0.72rem;">#${esc(e.seq)}</span></div>
-                <span class="muted" style="font-size:0.75rem;">${esc(formatTimestamp(e.occurredAt))}</span>
-              </div>
-              <div>${target}</div>
-            </div>`;
-        })
-        .join("");
-
-      container.innerHTML = `
-        <div class="toolbar">
-          <select id="eventTypeFilter">${opts}</select>
-          <span class="muted" style="font-size:0.8rem;">Showing ${state.events.items.length} loaded</span>
-        </div>
-        <div class="list-stack">${itemsHtml || `<div class="panel muted">No events found.</div>`}</div>
-        ${state.events.cursor ? `<div class="pager"><button id="loadMoreEvents" class="secondary">Load next 50</button></div>` : ""}`;
-
-      document.getElementById("eventTypeFilter").addEventListener("change", (e) => {
-        state.events.filterType = e.target.value;
-        loadEventsInto(container, false);
-      });
-      container.querySelectorAll("[data-ev-file]").forEach((btn) => {
-        btn.addEventListener("click", () => showFileDetail(btn.dataset.evFile));
-      });
-      const more = document.getElementById("loadMoreEvents");
-      if (more) more.addEventListener("click", () => loadEventsInto(container, true));
-    }
-
-    async function renderSystemRootsInto(container) {
-      container.innerHTML = `<p class="muted">Loading scan roots…</p>`;
-      const roots = await catalog.fetchScanRoots();
-      state.roots = roots;
-      container.innerHTML = roots.length
-        ? roots
-            .map(
-              (r) => `
-              <div class="panel">
-                <div class="item-row" style="margin-bottom:0.5rem;">
-                  <strong>${esc(r.label || r.rootId)}</strong>
-                  <span class="badge ${r.enabled ? "ok" : "muted"}">${r.enabled ? "enabled" : "disabled"}</span>
-                </div>
-                <div class="kv-grid" style="margin-bottom:0.6rem;">
-                  <div class="kv-key">Root ID</div><div class="kv-val mono">${esc(r.rootId)}</div>
-                  <div class="kv-key">Config Hash</div><div class="kv-val mono">${esc(r.configHash)}</div>
-                  <div class="kv-key">Config Version</div><div class="kv-val">${esc(r.configVersion)}</div>
-                </div>
-                <pre class="json-box">${esc(JSON.stringify(r.config || {}, null, 2))}</pre>
-              </div>`
-            )
-            .join("")
-        : `<div class="panel muted">No scan roots found.</div>`;
-    }
-
-    async function renderSystem() {
-      viewContent.innerHTML = systemSubtabsHtml();
-      wireSystemSubtabs();
-      const body = document.getElementById("systemBody");
-      if (state.systemSubTab === "events") await loadEventsInto(body, false);
-      else if (state.systemSubTab === "roots") await renderSystemRootsInto(body);
-      else await renderSystemScansInto(body);
-    }
-
-    // --- Tab Routing ---
-
-    const tabRenderers = {
-      library: renderLibrary,
-      folders: renderFolders,
-      review: renderReview,
-      places: renderPlaces,
-      stats: renderStats,
-      system: renderSystem,
-    };
-
-    async function switchTab(tab) {
-      if (state.activeTab === "places" && tab !== "places") {
-        destroyLocationsMap();
-      }
-      state.activeTab = tabRenderers[tab] ? tab : "library";
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.tab === state.activeTab);
-      });
+    container.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
+      btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
+    });
+    document.getElementById("btnMeasureDbStats")?.addEventListener("click", async (e) => {
+      const measureBtn = e.currentTarget;
+      measureBtn.disabled = true;
+      measureBtn.textContent = "Measuring…";
       try {
-        await tabRenderers[state.activeTab]();
+        const fresh = await catalog.refreshDatabaseStats();
+        state.dbStats = fresh;
+        showScanNotice(
+          `<span><strong>DB stats updated</strong> · ${Number(fresh.firestore?.totalDocs || 0).toLocaleString()} Firestore docs · ${esc(formatBytes(fresh.storage?.thumbs?.totalBytes || 0))} thumbnails</span>`,
+          "ok"
+        );
+        await renderSystemScansInto(container);
       } catch (err) {
-        viewContent.innerHTML = `<div class="banner err">Failed to load ${esc(state.activeTab)}: ${esc(err.message)}</div>`;
+        showScanNotice(`<span>Could not measure DB stats: ${esc(err.message)}</span>`, "err");
+        measureBtn.disabled = false;
       }
-    }
+    });
+    document.getElementById("btnClearStaleReqs")?.addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      const n = await catalog.clearStaleScanRequests();
+      showScanNotice(`<span>Cleared ${n} stale queued request${n === 1 ? "" : "s"}.</span>`, "ok");
+      await renderSystemScansInto(container);
+    });
+  }
 
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  async function renderSystemRootsInto(container) {
+    container.innerHTML = `<p class="muted">Loading scan roots…</p>`;
+    const roots = await catalog.fetchScanRoots();
+    state.roots = roots;
+    syncRootSelector();
+
+    const hasCurated = roots.some((r) => r.role === "canonical" || (r.rootId || r.id) === "curated");
+
+    const rootsCards = roots
+      .map((r) => {
+        const rid = r.rootId || r.id;
+        const curRole = r.role || "staging";
+        return `
+          <div class="panel">
+            <div class="item-row" style="margin-bottom:0.5rem;">
+              <div class="chip-row" style="align-items:center;">
+                <strong>${esc(r.label || rid)}</strong>
+                ${roleBadge(curRole)}
+                <span class="badge ${r.enabled !== false ? "ok" : "muted"}">${r.enabled !== false ? "enabled" : "disabled"}</span>
+              </div>
+              <div class="chip-row" style="align-items:center;">
+                <select data-root-role-sel="${esc(rid)}" style="padding:0.25rem 0.5rem;font-size:0.78rem;">
+                  <option value="canonical" ${curRole === "canonical" ? "selected" : ""}>Role: Curated (canonical)</option>
+                  <option value="staging" ${curRole === "staging" ? "selected" : ""}>Role: RAW (staging)</option>
+                  <option value="quarantine" ${curRole === "quarantine" ? "selected" : ""}>Role: Quarantine</option>
+                </select>
+                <button type="button" class="secondary icon-btn" data-scan-this-root="${esc(rid)}">Set Active Scan Target</button>
+              </div>
+            </div>
+            <div class="kv-grid" style="margin-bottom:0.6rem;">
+              <div class="kv-key">Root ID</div><div class="kv-val mono">${esc(rid)}</div>
+              <div class="kv-key">Drive Folder ID</div><div class="kv-val mono">${esc(r.driveFolderId || r.config?.driveFolderId || "—")}</div>
+              <div class="kv-key">Config Hash</div><div class="kv-val mono">${esc(r.configHash || "—")}</div>
+            </div>
+            <details>
+              <summary class="muted" style="font-size:0.76rem;cursor:pointer;">Reproducibility Config</summary>
+              <pre class="json-box" style="margin-top:0.4rem;">${esc(JSON.stringify(r.config || {}, null, 2))}</pre>
+            </details>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="panel">
+        <div class="section-heading">Bootstrap or Update Scan Root (ADR-0008)</div>
+        <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
+          Share your new <strong>Curated (/photo)</strong> Google Drive folder with <code>indexer@photo-gc.iam.gserviceaccount.com</code> (Viewer) and <code>kreier.sync@gmail.com</code> (Editor), then register it below as <code>curated</code> (<code>canonical</code>). Keep your existing <code>RAW</code> root (with frozen <code>raw/ds216</code>) as <code>staging</code>. Synology DS216+II Cloud Sync can be bound to the Curated folder whenever you are ready.
+        </p>
+        <form id="bootstrapRootForm" class="form-stack">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.55rem;">
+            <div class="form-field">
+              <label for="rootIdInput">Root ID</label>
+              <input id="rootIdInput" type="text" value="${hasCurated ? "" : "curated"}" placeholder="curated" required />
+            </div>
+            <div class="form-field">
+              <label for="rootLabelInput">Display Label</label>
+              <input id="rootLabelInput" type="text" value="${hasCurated ? "" : "Curated Photo Archive (/photo)"}" placeholder="Curated Photo Archive" required />
+            </div>
+            <div class="form-field">
+              <label for="rootRoleInput">Preservation Role</label>
+              <select id="rootRoleInput">
+                <option value="canonical">canonical (Curated / DS216+II Origin of Truth)</option>
+                <option value="staging">staging (RAW Intake / Historical)</option>
+                <option value="quarantine">quarantine</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="rootDriveIdInput">Google Drive Folder ID</label>
+            <input id="rootDriveIdInput" type="text" placeholder="Paste Google Drive folder ID from folder URL…" required />
+          </div>
+          <div class="item-row">
+            <button type="submit">Save Scan Root</button>
+            <span id="rootSaveMsg" class="muted" style="font-size:0.78rem;"></span>
+          </div>
+        </form>
+      </div>
+      ${rootsCards || `<div class="panel muted">No scan roots registered yet.</div>`}`;
+
+    document.getElementById("bootstrapRootForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById("rootSaveMsg");
+      msg.textContent = "Saving…";
+      try {
+        const doc = await catalog.upsertScanRoot({
+          rootId: document.getElementById("rootIdInput").value,
+          label: document.getElementById("rootLabelInput").value,
+          role: document.getElementById("rootRoleInput").value,
+          driveFolderId: document.getElementById("rootDriveIdInput").value,
+        });
+        state.activeScanRootId = doc.rootId;
+        showScanNotice(`<span>Saved scan root <strong>${esc(doc.label)}</strong> (${esc(doc.role)}). You can now run Update Counts or Scan Metadata on it.</span>`, "ok");
+        await renderSystemRootsInto(container);
+      } catch (err) {
+        msg.textContent = `Error: ${err.message}`;
+      }
     });
 
-    auth.onAuthStateChanged(async (user) => {
-      if (!user) {
-        state.authorized = false;
-        userEmailEl.textContent = "";
-        authBtn.textContent = "Sign in";
-        authBtn.classList.remove("secondary");
-        authNotice.classList.add("hidden");
-        workspace.classList.add("hidden");
-        publicDashboard.classList.remove("hidden");
-        stopActiveScanListener();
-        destroyLocationsMap();
+    container.querySelectorAll("[data-root-role-sel]").forEach((sel) => {
+      sel.addEventListener("change", async (e) => {
+        const rid = sel.dataset.rootRoleSel;
+        await catalog.setScanRootRole(rid, e.target.value);
+        showScanNotice(`<span>Updated root <strong>${esc(rid)}</strong> role to <strong>${esc(e.target.value)}</strong>.</span>`, "ok");
+        await renderSystemRootsInto(container);
+      });
+    });
+
+    container.querySelectorAll("[data-scan-this-root]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeScanRootId = btn.dataset.scanThisRoot;
+        syncRootSelector();
+        showScanNotice(`<span>Active scan target switched to <strong>${esc(state.activeScanRootId)}</strong>.</span>`, "ok");
+      });
+    });
+  }
+
+  async function renderSystemBackupInto(container) {
+    container.innerHTML = `
+      <div class="panel">
+        <div class="section-heading">Portable Curation &amp; Tombstone Backup (.json)</div>
+        <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
+          Inspired by <code>kreier/bilder</code>: export all human curation decisions (Picks, Rejects, 5-Star Ratings, Tags, Manual Overrides, Burst Stacks, and Deletion Tombstones) as a compact JSON file keyed by <code>sha256</code> and <code>driveFileId</code>. Keep a copy in <code>_photo-gc/</code> on your DS216+II NAS for complete disaster recovery.
+        </p>
+        <div class="chip-row">
+          <button type="button" id="btnExportCurationJson">Download Curation &amp; Tombstones (.json)</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="section-heading">Restore / Import Curation Snapshot</div>
+        <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
+          Restores tombstones, burst stacks, and file curation (matching by <code>driveFileId</code> first, then exact <code>sha256</code> even if files were moved or re-indexed).
+        </p>
+        <div class="chip-row" style="align-items:center;">
+          <input type="file" id="importCurationFile" accept="application/json,.json" />
+          <button type="button" class="secondary" id="btnImportCurationJson">Import JSON</button>
+          <span id="importCurationMsg" class="muted" style="font-size:0.78rem;"></span>
+        </div>
+      </div>`;
+
+    document.getElementById("btnExportCurationJson")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Building snapshot…";
+      try {
+        const snap = await catalog.exportCurationSnapshot({});
+        const stamp = new Date().toISOString().slice(0, 10);
+        downloadJsonFile(`photo-gc-curation-${stamp}.json`, snap);
+        showScanNotice(
+          `<span>Exported ${snap.counts.curatedFiles} curated files, ${snap.counts.stacks} burst stacks, and ${snap.counts.tombstones} tombstones.</span>`,
+          "ok"
+        );
+      } catch (err) {
+        showScanNotice(`<span>Export failed: ${esc(err.message)}</span>`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Download Curation & Tombstones (.json)";
+      }
+    });
+
+    document.getElementById("btnImportCurationJson")?.addEventListener("click", async () => {
+      const fileInput = document.getElementById("importCurationFile");
+      const msg = document.getElementById("importCurationMsg");
+      const file = fileInput?.files?.[0];
+      if (!file) {
+        msg.textContent = "Choose a .json backup file first.";
         return;
       }
-
-      userEmailEl.textContent = user.email || "";
-      authBtn.textContent = "Sign out";
-      authBtn.classList.add("secondary");
-
+      msg.textContent = "Importing…";
       try {
-        await catalog.checkAuthorized();
-        state.authorized = true;
-        authNotice.classList.add("hidden");
-        publicDashboard.classList.add("hidden");
-        workspace.classList.remove("hidden");
-        updateReviewBadge();
-        startActiveScanListener();
-        switchTab(state.activeTab);
-      } catch (_err) {
-        state.authorized = false;
-        workspace.classList.add("hidden");
-        publicDashboard.classList.remove("hidden");
-        authNotice.className = "banner warn";
-        authNotice.textContent =
-          `Signed in as ${user.email}, but this account is not allowlisted to manage the photo library.`;
-        authNotice.classList.remove("hidden");
+        const parsed = JSON.parse(await file.text());
+        const res = await catalog.importCurationSnapshot(parsed);
+        msg.textContent = `Restored ${res.matchedFiles} files, ${res.stacksRestored} stacks, ${res.tombstonesRestored} tombstones.`;
+      } catch (err) {
+        msg.textContent = `Error: ${err.message}`;
       }
     });
+  }
 
-    authBtn.addEventListener("click", () => {
-      if (auth.currentUser) {
-        auth.signOut();
-      } else {
-        const provider = new firebase.auth.GoogleAuthProvider();
-        auth.signInWithPopup(provider).catch((err) => {
-          authNotice.className = "banner err";
-          authNotice.textContent = `Sign-in error: ${err.message}`;
-          authNotice.classList.remove("hidden");
-        });
-      }
+  async function loadEventsInto(container, append = false) {
+    if (!append) {
+      state.events.items = [];
+      state.events.cursor = null;
+    }
+    const res = await catalog.fetchEvents({
+      eventType: state.events.filterType,
+      cursor: append ? state.events.cursor : null,
+      pageSize: 50,
     });
+    state.events.items = append ? state.events.items.concat(res.items) : res.items;
+    state.events.cursor = res.nextCursor;
 
-    loadPublicDashboard();
+    const types = [
+      "all",
+      "previously_deleted_reappearance",
+      "op_promote_completed",
+      "op_quarantine_completed",
+      "op_purge_quarantined_completed",
+      "op_mark_deleted_completed",
+      "op_revert_completed",
+      "op_move_completed",
+      "op_rename_completed",
+      "file_discovered",
+      "file_moved",
+      "file_modified",
+      "file_missing",
+      "file_restored",
+      "finding_created",
+      "hash_conflict",
+    ];
+    const opts = types
+      .map(
+        (t) =>
+          `<option value="${esc(t)}" ${state.events.filterType === t ? "selected" : ""}>${t === "all" ? "All event types" : t}</option>`
+      )
+      .join("");
+
+    const itemsHtml = state.events.items
+      .map((e) => {
+        const isFile = e.entityType === "file" && e.eventType !== "hash_conflict";
+        const target = isFile
+          ? `<button class="link-btn mono" data-ev-file="${esc(e.entityId)}">${esc(e.relPath || e.entityId)}</button>`
+          : `<span class="mono">${esc(e.relPath || e.entityId)}</span>`;
+        const badgeCls =
+          e.eventType === "previously_deleted_reappearance" || e.eventType.includes("purge")
+            ? "err"
+            : "info";
+        return `
+          <div class="item-card">
+            <div class="item-row">
+              <div class="chip-row"><span class="badge ${badgeCls}">${esc(e.eventType)}</span> <span class="muted mono" style="font-size:0.72rem;">#${esc(e.seq)}</span></div>
+              <span class="muted" style="font-size:0.75rem;">${esc(formatTimestamp(e.occurredAt))}</span>
+            </div>
+            <div>${target}</div>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="toolbar">
+        <select id="eventTypeFilter">${opts}</select>
+        <span class="muted" style="font-size:0.8rem;">Showing ${state.events.items.length} loaded</span>
+      </div>
+      <div class="list-stack">${itemsHtml || `<div class="panel muted">No events found.</div>`}</div>
+      ${state.events.cursor ? `<div class="pager"><button id="loadMoreEvents" class="secondary">Load next 50</button></div>` : ""}`;
+
+    document.getElementById("eventTypeFilter")?.addEventListener("change", (e) => {
+      state.events.filterType = e.target.value;
+      loadEventsInto(container, false);
+    });
+    container.querySelectorAll("[data-ev-file]").forEach((btn) => {
+      btn.addEventListener("click", () => showFileDetail(btn.dataset.evFile));
+    });
+    document.getElementById("loadMoreEvents")?.addEventListener("click", () => loadEventsInto(container, true));
+  }
+
+  async function renderSystem() {
+    viewContent.innerHTML = systemSubtabsHtml();
+    viewContent.querySelectorAll("[data-sys-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.systemSubTab = btn.dataset.sysTab;
+        renderSystem();
+      });
+    });
+    const body = document.getElementById("systemBody");
+    if (state.systemSubTab === "events") await loadEventsInto(body, false);
+    else if (state.systemSubTab === "roots") await renderSystemRootsInto(body);
+    else if (state.systemSubTab === "backup") await renderSystemBackupInto(body);
+    else await renderSystemScansInto(body);
+  }
+
+  // --- Tab Routing ---
+
+  const tabRenderers = {
+    library: renderLibrary,
+    folders: renderFolders,
+    review: renderReview,
+    exports: renderExports,
+    places: renderPlaces,
+    stats: renderStats,
+    system: renderSystem,
+  };
+
+  async function switchTab(tab) {
+    if (state.activeTab === "places" && tab !== "places") {
+      destroyLocationsMap();
+    }
+    state.activeTab = tabRenderers[tab] ? tab : "library";
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === state.activeTab);
+    });
+    try {
+      await tabRenderers[state.activeTab]();
+    } catch (err) {
+      viewContent.innerHTML = `<div class="banner err">Failed to load ${esc(state.activeTab)}: ${esc(err.message)}</div>`;
+    }
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
-})();
+
+  auth.onAuthStateChanged(async (user) => {
+    if (!user) {
+      state.authorized = false;
+      userEmailEl.textContent = "";
+      authBtn.textContent = "Sign in";
+      authBtn.classList.remove("secondary");
+      authNotice.classList.add("hidden");
+      workspace.classList.add("hidden");
+      publicDashboard.classList.remove("hidden");
+      lightbox.close();
+      stopActiveScanListener();
+      destroyLocationsMap();
+      return;
+    }
+
+    userEmailEl.textContent = user.email || "";
+    authBtn.textContent = "Sign out";
+    authBtn.classList.add("secondary");
+
+    try {
+      await catalog.checkAuthorized();
+      state.authorized = true;
+      state.roots = await catalog.fetchScanRoots().catch(() => []);
+      syncRootSelector();
+      authNotice.classList.add("hidden");
+      publicDashboard.classList.add("hidden");
+      workspace.classList.remove("hidden");
+      updateReviewBadge();
+      startActiveScanListener();
+      switchTab(state.activeTab);
+    } catch (_err) {
+      state.authorized = false;
+      workspace.classList.add("hidden");
+      publicDashboard.classList.remove("hidden");
+      authNotice.className = "banner warn";
+      authNotice.textContent = `Signed in as ${user.email}, but this account is not allowlisted to manage the photo library.`;
+      authNotice.classList.remove("hidden");
+    }
+  });
+
+  authBtn.addEventListener("click", () => {
+    if (auth.currentUser) {
+      auth.signOut();
+    } else {
+      const provider = new firebase.auth.GoogleAuthProvider();
+      auth.signInWithPopup(provider).catch((err) => {
+        authNotice.className = "banner err";
+        authNotice.textContent = `Sign-in error: ${err.message}`;
+        authNotice.classList.remove("hidden");
+      });
+    }
+  });
+
+  loadPublicDashboard();
+});

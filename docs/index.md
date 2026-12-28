@@ -27,6 +27,8 @@ All key architectural choices are documented as Architecture Decision Records (A
 - [ADR-0005: Lazy Photo-File-Version Firestore Data Model](adr/0005-photo-file-version-firestore-model.md)
 - [ADR-0006: Google Drive Metadata Indexing, Exact GPS Storage, and Browser Previews](adr/0006-drive-metadata-and-preview-access.md)
 - [ADR-0007: Firebase Blaze Plan, Cloud Storage, and Thumbnail Pipeline](adr/0007-firebase-blaze-plan-and-thumbnail-pipeline.md)
+- [ADR-0008: Multi-Zone Canonical Archive, DS216+II Sync, Quarantine, and Deletion Tombstone Ledger](adr/0008-canonical-archive-quarantine-and-tombstone-ledger.md)
+- [ADR-0009: Burst Stacks, Curation Picks, and Selective Export to iCloud & Google Photos](adr/0009-burst-stacks-curation-and-cloud-photo-export.md)
 
 ## Roadmap
 

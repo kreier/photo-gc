@@ -9,15 +9,19 @@ const crypto = require("crypto");
 const {
   GOOGLE_FOLDER_MIME,
   DEFAULT_EXCLUDE_PATTERNS,
+  VALID_ROOT_ROLES,
   COUNTS_FILE_FIELDS,
   FULL_FILE_FIELDS,
   classifyDriveItem,
   extractTechnicalMetadata,
   computeFolderMap,
   computeCountsFromBulkListing,
+  computeDuplicateGroups,
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
+  resolveTombstoneMatch,
+  detectBurstProposalsFromRecords,
   recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
@@ -286,7 +290,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "0.11.0-fn";
+const FUNCTION_SCANNER_VERSION = "1.1.0-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 
 function makeRunId(prefix) {
@@ -327,8 +331,11 @@ async function resolveScanRoot(requestedRootId) {
       `scanRoots/${snap.id} is missing driveFolderId.`
     );
   }
+  const role = VALID_ROOT_ROLES.has(data.role) ? data.role : "staging";
   return {
     rootId: data.rootId || snap.id,
+    label: data.label || data.rootId || snap.id,
+    role,
     driveFolderId: String(driveFolderId),
     config: data.config || {},
     configHash: data.configHash || "",
@@ -497,8 +504,21 @@ exports.refreshFolderCounts = onCall(
     const now = new Date().toISOString();
 
     const drive = await getDriveClient();
-    const statsSnap = await db.collection("stats").doc("library").get();
+    const [statsSnap, existingFoldersSnap] = await Promise.all([
+      db.collection("stats").doc("library").get(),
+      db
+        .collection("folders")
+        .select("scanRootId", "rootRole", "directFileCount", "directBytes")
+        .get(),
+    ]);
     const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
+    const otherRootFolders = {};
+    for (const fDoc of existingFoldersSnap.docs) {
+      const fd = fDoc.data() || {};
+      if (fd.scanRootId && fd.scanRootId !== root.rootId) {
+        otherRootFolders[fDoc.id] = fd;
+      }
+    }
 
     // Bulk-list folders (~2 calls) and non-folders (~70 calls) in parallel.
     const [allFolders, allFiles] = await Promise.all([
@@ -520,6 +540,9 @@ exports.refreshFolderCounts = onCall(
 
     const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
       rootFolderId: root.driveFolderId,
+      scanRootId: root.rootId,
+      rootRole: root.role,
+      otherRootFolders,
       allFolders,
       allFiles,
       excludePatterns,
@@ -646,12 +669,22 @@ exports.runMetadataScan = onCall(
         },
       });
 
-      const [drive, foldersSnap, syncSnap, statsSnap] = await Promise.all([
+      const [drive, foldersSnap, syncSnap, statsSnap, tombstonesSnap] = await Promise.all([
         getDriveClient(),
         db.collection("folders").get(),
         syncRef.get(),
         db.collection("stats").doc("library").get(),
+        db
+          .collection("tombstones")
+          .select("deletedAt", "reasonCode", "reasonNote", "origins", "originalRelPath")
+          .limit(5000)
+          .get(),
       ]);
+
+      const tombstonesMap = {};
+      for (const tDoc of tombstonesSnap.docs) {
+        tombstonesMap[tDoc.id.toLowerCase()] = tDoc.data() || {};
+      }
 
       const folderMap = {};
       for (const doc of foldersSnap.docs) {
@@ -661,6 +694,8 @@ exports.runMetadataScan = onCall(
       if (!folderMap[root.driveFolderId]) {
         folderMap[root.driveFolderId] = {
           folderId: root.driveFolderId,
+          scanRootId: root.rootId,
+          rootRole: root.role,
           name: "root",
           parentId: "",
           relPath: "",
@@ -669,10 +704,14 @@ exports.runMetadataScan = onCall(
           totalFileCount: 0,
           totalBytes: 0,
         };
+      } else {
+        folderMap[root.driveFolderId].scanRootId = root.rootId;
+        folderMap[root.driveFolderId].rootRole = root.role;
       }
 
       const syncData = syncSnap.exists ? syncSnap.data() || {} : {};
       let existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
+      existingStats.tombstoneCount = tombstonesSnap.size;
 
       // Resume from persisted queue when present (unless resetQueue requested).
       let queue = [];
@@ -708,6 +747,7 @@ exports.runMetadataScan = onCall(
       let missing = 0;
       let excluded = 0;
       let findingsNew = 0;
+      let previouslyDeletedMatches = 0;
       let totalWrites = 0;
       let totalFileReads = 0;
       let paused = false;
@@ -761,6 +801,8 @@ exports.runMetadataScan = onCall(
             if (!folderMap[item.id]) {
               folderMap[item.id] = {
                 folderId: item.id,
+                scanRootId: root.rootId,
+                rootRole: root.role,
                 name,
                 parentId: current.id,
                 relPath,
@@ -770,6 +812,8 @@ exports.runMetadataScan = onCall(
                 totalBytes: 0,
               };
             } else {
+              folderMap[item.id].scanRootId = root.rootId;
+              folderMap[item.id].rootRole = root.role;
               folderMap[item.id].name = name;
               folderMap[item.id].parentId = current.id;
               folderMap[item.id].relPath = relPath;
@@ -871,6 +915,8 @@ exports.runMetadataScan = onCall(
           const meta = extractTechnicalMetadata(item, cls.ext);
           const sizeBytes = Number(item.size) || 0;
           const prev = existingFiles[item.id];
+          const tombMatch = resolveTombstoneMatch(item.sha256Checksum, tombstonesMap);
+          if (tombMatch) previouslyDeletedMatches += 1;
 
           if (!prev) {
             const newDoc = Object.assign(
@@ -878,6 +924,7 @@ exports.runMetadataScan = onCall(
                 driveFileId: item.id,
                 photoId: item.id, // Lazy 1:1 logical Photo ID; never derived from SHA-256
                 scanRootId: root.rootId,
+                rootRole: root.role,
                 parentId: current.id,
                 relPath: item.relPath,
                 name: item.name,
@@ -895,6 +942,13 @@ exports.runMetadataScan = onCall(
                 versions: [],
                 categories: [],
                 tags: [],
+                pickStatus: "neutral",
+                rating: 0,
+                stackId: null,
+                isStackPrimary: false,
+                exportTargets: [],
+                previouslyDeleted: Boolean(tombMatch),
+                tombstoneMatch: tombMatch,
                 manual: {},
                 firstSeenAt: folderNow,
                 lastSeenAt: folderNow,
@@ -908,6 +962,9 @@ exports.runMetadataScan = onCall(
           } else {
             const needsUpdate =
               prev.state !== "present" ||
+              prev.scanRootId !== root.rootId ||
+              prev.rootRole !== root.role ||
+              Boolean(prev.previouslyDeleted) !== Boolean(tombMatch) ||
               prev.relPath !== item.relPath ||
               prev.name !== item.name ||
               prev.parentId !== current.id ||
@@ -921,6 +978,8 @@ exports.runMetadataScan = onCall(
               {},
               prev,
               {
+                scanRootId: root.rootId,
+                rootRole: root.role,
                 parentId: current.id,
                 relPath: item.relPath,
                 name: item.name,
@@ -932,6 +991,8 @@ exports.runMetadataScan = onCall(
                 md5: item.md5Checksum || prev.md5 || null,
                 headRevisionId: item.headRevisionId || null,
                 modifiedTime: item.modifiedTime || null,
+                previouslyDeleted: Boolean(tombMatch),
+                tombstoneMatch: tombMatch,
                 lastSeenAt: folderNow,
                 lastScanRunId: runId,
               },
@@ -963,6 +1024,8 @@ exports.runMetadataScan = onCall(
         const directSummary = buildFolderDirectSummary(folderFileRecords, folderFindingsCount);
         const folderDoc = Object.assign({}, existingFolder, {
           folderId: current.id,
+          scanRootId: root.rootId,
+          rootRole: root.role,
           name: current.name || existingFolder.name || "",
           parentId: current.parentId || existingFolder.parentId || "",
           relPath: current.relPath || existingFolder.relPath || "",
@@ -1027,9 +1090,10 @@ exports.runMetadataScan = onCall(
       const finalNow = new Date().toISOString();
       recomputeRecursiveFolderCounts(folderMap);
 
-      // Update recursive totals on folders and persist final checkpoint.
+      // Update recursive totals on folders belonging to this root and persist final checkpoint.
       const finalOps = [];
       for (const fDoc of Object.values(folderMap)) {
+        if (fDoc.scanRootId && fDoc.scanRootId !== root.rootId) continue;
         finalOps.push({
           path: `folders/${fDoc.folderId}`,
           data: {
@@ -1093,6 +1157,7 @@ exports.runMetadataScan = onCall(
         missing,
         excluded,
         findings: findingsNew,
+        previouslyDeletedMatches,
         totalFiles: existingStats.totalFiles || 0,
         totalFolders: Object.keys(folderMap).length,
         totalBytes: existingStats.totalBytes || 0,
@@ -1499,6 +1564,13 @@ exports.getDatabaseStats = onCall(
       "findings",
       "duplicateGroups",
       "operations",
+      "quarantineItems",
+      "tombstones",
+      "stacks",
+      "proposals",
+      "collections",
+      "exportProfiles",
+      "exportItems",
       "scanRuns",
       "scanEvents",
       "scanRoots",
@@ -1513,6 +1585,8 @@ exports.getDatabaseStats = onCall(
       collectionEntries,
       filesPresent,
       filesMissing,
+      filesQuarantined,
+      filesPurged,
       filesWithGps,
       thumbsReady,
       thumbsError,
@@ -1525,6 +1599,8 @@ exports.getDatabaseStats = onCall(
       ),
       safeCount(filesCol.where("state", "==", "present")),
       safeCount(filesCol.where("state", "==", "missing")),
+      safeCount(filesCol.where("state", "==", "quarantined")),
+      safeCount(filesCol.where("state", "==", "purged")),
       safeCount(filesCol.where("hasGps", "==", true)),
       safeCount(filesCol.where("thumbStatus", "==", "ready")),
       safeCount(filesCol.where("thumbStatus", "==", "error")),
@@ -1572,6 +1648,8 @@ exports.getDatabaseStats = onCall(
         filesBreakdown: {
           present: filesPresent,
           missing: filesMissing,
+          quarantined: filesQuarantined,
+          purged: filesPurged,
           hasGps: filesWithGps,
           thumbsReady,
           thumbsError,
@@ -1591,5 +1669,173 @@ exports.getDatabaseStats = onCall(
 
     await db.collection("stats").doc("database").set(payload);
     return payload;
+  }
+);
+
+/**
+ * Recomputes exact SHA-256 duplicate groups (preferring canonical copies as kept),
+ * detects rapid same-camera burst stack proposals (ADR-0009, respecting dismissed
+ * proposal dedupeKeys), and refreshes lifecycle counters on `stats/library`.
+ */
+exports.analyzeLibraryCuration = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "1GiB",
+    timeoutSeconds: 300,
+    maxInstances: 1,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const startedMs = Date.now();
+    const reqData = request.data || {};
+    const burstWindowSeconds = Math.min(Math.max(1, Number(reqData.burstWindowSeconds) || 3), 15);
+    const burstMinSize = Math.min(Math.max(2, Number(reqData.burstMinSize) || 3), 20);
+    const now = new Date().toISOString();
+
+    const [
+      filesSnap,
+      existingDupSnap,
+      existingPropSnap,
+      tombstonesCount,
+      stacksCount,
+      statsSnap,
+    ] = await Promise.all([
+      db
+        .collection("files")
+        .select(
+          "driveFileId",
+          "photoId",
+          "scanRootId",
+          "rootRole",
+          "parentId",
+          "relPath",
+          "name",
+          "ext",
+          "mimeType",
+          "sizeBytes",
+          "state",
+          "sha256",
+          "takenAt",
+          "takenAtSource",
+          "cameraModel",
+          "rating",
+          "pickStatus",
+          "stackId",
+          "isStackPrimary",
+          "tags",
+          "categories",
+          "exportTargets",
+          "previouslyDeleted",
+          "thumbPath",
+          "thumbStatus",
+          "width",
+          "height",
+          "manual"
+        )
+        .get(),
+      db.collection("duplicateGroups").select("sha256").get(),
+      db.collection("proposals").select("dedupeKey", "status").get(),
+      safeCount(db.collection("tombstones")),
+      safeCount(db.collection("stacks")),
+      db.collection("stats").doc("library").get(),
+    ]);
+
+    const fileRecords = {};
+    let canonicalFiles = 0;
+    let stagingFiles = 0;
+    let quarantinedFiles = 0;
+    let purgedFiles = 0;
+    let previouslyDeletedFiles = 0;
+
+    for (const doc of filesSnap.docs) {
+      const d = Object.assign({ driveFileId: doc.id }, doc.data() || {});
+      fileRecords[doc.id] = d;
+      if (d.state === "quarantined") quarantinedFiles += 1;
+      else if (d.state === "purged") purgedFiles += 1;
+      else if (d.state === "present") {
+        if (d.rootRole === "canonical") canonicalFiles += 1;
+        else if (d.rootRole === "quarantine") quarantinedFiles += 1;
+        else stagingFiles += 1;
+        if (d.previouslyDeleted) previouslyDeletedFiles += 1;
+      }
+    }
+
+    const dupGroups = computeDuplicateGroups(fileRecords, now);
+    const dupExtraBytes = Object.values(dupGroups).reduce(
+      (sum, g) => sum + Number(g.extraBytes || 0),
+      0
+    );
+
+    const dismissedKeys = new Set();
+    const existingPropIds = new Set();
+    for (const pDoc of existingPropSnap.docs) {
+      existingPropIds.add(pDoc.id);
+      const pd = pDoc.data() || {};
+      if (pd.dedupeKey && (pd.status === "dismissed" || pd.status === "accepted")) {
+        dismissedKeys.add(String(pd.dedupeKey));
+      }
+    }
+
+    const burstProposals = detectBurstProposalsFromRecords(fileRecords, {
+      windowSeconds: burstWindowSeconds,
+      minSize: burstMinSize,
+      dismissedKeys,
+      now,
+    });
+
+    const ops = [];
+    const nextDupIds = new Set(Object.keys(dupGroups));
+    for (const [sha, gDoc] of Object.entries(dupGroups)) {
+      ops.push({ path: `duplicateGroups/${sha}`, data: gDoc });
+    }
+    for (const oldDoc of existingDupSnap.docs) {
+      if (!nextDupIds.has(oldDoc.id)) {
+        ops.push({ path: `duplicateGroups/${oldDoc.id}`, data: null });
+      }
+    }
+
+    let newProposalsCount = 0;
+    for (const prop of burstProposals) {
+      if (!existingPropIds.has(prop.proposalId)) {
+        ops.push({ path: `proposals/${prop.proposalId}`, data: prop });
+        newProposalsCount += 1;
+      }
+    }
+
+    if (statsSnap.exists) {
+      ops.push({
+        path: "stats/library",
+        data: {
+          duplicateGroupCount: nextDupIds.size,
+          duplicateExtraBytes: dupExtraBytes,
+          canonicalFiles,
+          stagingFiles,
+          quarantinedFiles,
+          purgedFiles,
+          tombstoneCount: Number(tombstonesCount || 0),
+          stackCount: Number(stacksCount || 0),
+          lastSyncedAt: now,
+        },
+        merge: true,
+      });
+    }
+
+    const writes = ops.length ? await commitBatchedWrites(ops) : 0;
+    return {
+      duplicateGroupCount: nextDupIds.size,
+      duplicateExtraBytes: dupExtraBytes,
+      burstProposalsDetected: burstProposals.length,
+      newProposalsWritten: newProposalsCount,
+      canonicalFiles,
+      stagingFiles,
+      quarantinedFiles,
+      purgedFiles,
+      previouslyDeletedFiles,
+      tombstoneCount: Number(tombstonesCount || 0),
+      stackCount: Number(stacksCount || 0),
+      writes,
+      elapsedMs: Date.now() - startedMs,
+    };
   }
 );

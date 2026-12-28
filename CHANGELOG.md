@@ -5,6 +5,24 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-27
+
+### Added
+- **Accepted ADRs for Multi-Zone Canonical Archive & Selective Cloud Export** (`docs/adr/`):
+  - [ADR-0008](docs/adr/0008-canonical-archive-quarantine-and-tombstone-ledger.md): Multi-Zone Canonical Archive (`canonical` Curated folder ↔ Synology DS216+II `/photo`, untouched `staging` `RAW` with frozen `raw/ds216`, and `_quarantine/`), two-stage `_quarantine/_to_purge/` permanent removal, and eternal `tombstones/{sha256}` ledger (retaining private `thumbs/{sha256}.webp` thumbnails for visual audit).
+  - [ADR-0009](docs/adr/0009-burst-stacks-curation-and-cloud-photo-export.md): `Stack → Photo → File → FileVersion` burst hierarchy, reversible 5-star ratings and Pick/Reject flags, and hub-and-spoke export manifests for iCloud Photos and Google Photos.
+- **Multi-Zone Roots, Tombstone Reappearance Guard & Two-Stage Purge** (`src/photo_gc/`, `functions/`, `firestore.rules`, `firestore.indexes.json`):
+  - Added `role` (`canonical` | `staging` | `quarantine`) to `ScanRootConfig` and `scanRoots/{rootId}`, Synology exclusions (`@eaDir/**`, `#recycle/**`, `SYNOPHOTO_*`, `_exports/**`), canonical-scoped `stats/library` rollups, and `tombstones/{sha256}` reappearance detection (`previouslyDeleted`) across both Python (`planner.py`) and Cloud Functions (`functions/scanner.js`, `functions/index.js`).
+  - Extended `ops_worker.py` and `photo-gc apply-ops` with `promote` (`RAW → Curated` refined folder creation), `swap_duplicate_operation`, `mark_deleted`, and two-stage `purge_quarantined` (committing `tombstones/{sha256}` first and moving files to `_quarantine/_to_purge/YYYY-MM-DD`).
+  - Added `analyzeLibraryCuration` Cloud Function (`us-west1`, Node.js 24) computing canonical-first `duplicateGroups/{sha256}` and non-authoritative `burst_stack` `proposals/{proposalId}` (with `dedupeKey` dismissal memory).
+  - Added `src/photo_gc/curation.py` and `python -m photo_gc export-manifest` CLI command.
+- **Zero-Build ES Module `kreier/bilder`-Inspired Web UI (`v1.1.0`)** (`public/`):
+  - Modularized frontend into zero-build native ES modules (`public/js/curation.js`, `public/js/catalog.js`, `public/js/lightbox.js`, `public/js/app.js`) with a **Light / Dark Mode (`☀ / ☾`)** theme switch.
+  - Upgraded **Library** with a **Visual `4:3` Gallery Grid / Table** toggle, **Full-Screen Keyboard Lightbox** (`←`/`→`/`Esc`, `1`–`5★` ratings, `P` Pick / `X` Reject, `S` Stack Winner, inline tags, and **Burst Stack Filmstrip**), collapsible *Rediscover Highlights* strip, burst collapse toggle, and multi-select bulk toolbar (Pick/Reject, Stars, Tags, Group Burst Stack, Promote to Curated, Quarantine).
+  - Expanded **Review** into `Duplicates` (resizable `120px/180px/260px` side-by-side thumbnails), `Bursts & Stacks`, `Quarantine` (`_to_purge` + deletion reason selector), `Tombstones` (with retained WebP thumbnails and reappearance alerts), `Findings`, and `Operations` (**Swap Kept ↔ Quarantine** + Bulk Approve/Cancel).
+  - Added **Exports** tab previewing iCloud Photos & Google Photos subsets (collapsing 8-shot bursts to 1 winning pick and preferring JPEG/HEIC over RAW) with 1-click JSON manifest download, plus **System → Roots & Curated Bootstrap** and **Portable Curation & Tombstone JSON Backup / Restore**.
+- Added synthetic unit tests in `tests/test_preservation_curation.py` and `functions/scanner.test.js`.
+
 ## [1.0.17] - 2026-12-24
 
 ### Changed

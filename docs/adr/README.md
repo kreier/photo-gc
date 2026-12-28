@@ -12,3 +12,5 @@ This directory contains the Architecture Decision Records for `photo-gc`.
 | [0005](0005-photo-file-version-firestore-model.md) | Lazy Photo-File-Version Firestore Data Model | Accepted |
 | [0006](0006-drive-metadata-and-preview-access.md) | Google Drive Metadata Indexing, Exact GPS Storage, and Browser Previews | Accepted *(preview note updated by [0007](0007-firebase-blaze-plan-and-thumbnail-pipeline.md))* |
 | [0007](0007-firebase-blaze-plan-and-thumbnail-pipeline.md) | Firebase Blaze Plan, Cloud Storage, and Thumbnail Pipeline | Accepted |
+| [0008](0008-canonical-archive-quarantine-and-tombstone-ledger.md) | Multi-Zone Canonical Archive, DS216+II Sync, Quarantine, and Deletion Tombstone Ledger | Accepted |
+| [0009](0009-burst-stacks-curation-and-cloud-photo-export.md) | Burst Stacks, Curation Picks, and Selective Export to iCloud & Google Photos | Accepted |

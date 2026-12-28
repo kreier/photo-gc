@@ -12,7 +12,13 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-SCANNER_VERSION = "0.1.0"
+SCANNER_VERSION = "1.1.0"
+
+VALID_ROOT_ROLES: tuple[str, ...] = (
+    "canonical",
+    "staging",
+    "quarantine",
+)
 
 DEFAULT_IMAGE_EXTENSIONS: tuple[str, ...] = (
     "jpg",
@@ -64,8 +70,12 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".DS_Store",
     "Thumbs.db",
     "desktop.ini",
+    "@eaDir/**",
+    "#recycle/**",
+    "SYNOPHOTO_*",
     "_photo-gc/**",
     "_quarantine/**",
+    "_exports/**",
 )
 
 GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
@@ -89,6 +99,7 @@ class ScanRootConfig:
     root_id: str
     drive_folder_id: str
     label: str = "Google Drive Photo Library"
+    role: str = "staging"
     enabled: bool = True
     recursive: bool = True
     follow_shortcuts: bool = False
@@ -104,6 +115,12 @@ class ScanRootConfig:
             raise ValueError("root_id must not be empty")
         if not self.drive_folder_id.strip():
             raise ValueError("drive_folder_id must not be empty")
+        cleaned_role = self.role.strip().lower()
+        if cleaned_role not in VALID_ROOT_ROLES:
+            raise ValueError(
+                f"role must be one of {VALID_ROOT_ROLES}, got '{self.role}'"
+            )
+        object.__setattr__(self, "role", cleaned_role)
         object.__setattr__(
             self,
             "supported_extensions",
@@ -149,6 +166,7 @@ class ScanRootConfig:
             "rootId": self.root_id,
             "driveFolderId": self.drive_folder_id,
             "label": self.label,
+            "role": self.role,
             "enabled": self.enabled,
             "config": self.reproducibility_snapshot(),
             "configVersion": self.config_version,
