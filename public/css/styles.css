@@ -91,6 +91,13 @@ a:hover { text-decoration: underline; }
   gap: 0.75rem;
 }
 
+@media (min-width: 1600px) {
+  .header-inner,
+  main {
+    max-width: min(1760px, 96vw);
+  }
+}
+
 .brand-wrap {
   display: flex;
   align-items: center;
@@ -253,20 +260,25 @@ main {
 }
 
 /* Vertical column chart (By Year) */
+.col-chart-wrap {
+  container-type: inline-size;
+  width: 100%;
+}
+
 .col-chart {
   display: flex;
   align-items: flex-end;
-  gap: 0.25rem;
-  overflow-x: auto;
-  padding: 1.5rem 0.25rem 0.25rem;
+  gap: 2px;
+  padding: 1.5rem 0.65rem 0.25rem;
   min-height: 225px;
-  scrollbar-width: thin;
+  width: 100%;
+  overflow: visible;
 }
 
 .col-item {
   position: relative;
   flex: 1 1 0;
-  min-width: 14px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -275,16 +287,24 @@ main {
 }
 
 .col-item.has-gap {
-  margin-right: 0.75rem;
+  margin-right: 0.5rem;
+}
+
+.col-count,
+.col-label {
+  width: 0;
+  overflow: visible;
+  display: flex;
+  justify-content: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  min-height: 0.95rem;
+  line-height: 0.95rem;
 }
 
 .col-count {
-  font-size: 0.64rem;
+  font-size: 0.6rem;
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  min-height: 0.95rem;
-  line-height: 0.95rem;
 }
 
 .col-track {
@@ -312,12 +332,34 @@ main {
 }
 
 .col-label {
-  font-size: 0.66rem;
+  font-size: 0.64rem;
   color: var(--text);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  min-height: 0.95rem;
-  line-height: 0.95rem;
+}
+
+/* Below ~1600px viewport (container < 1480px), hide odd-year labels from 1958+ so nothing overlaps */
+.col-item.is-odd-year .col-count,
+.col-item.is-odd-year .col-label {
+  visibility: hidden;
+}
+
+@container (min-width: 1480px) {
+  .col-item.is-odd-year .col-count,
+  .col-item.is-odd-year .col-label {
+    visibility: visible;
+  }
+  .col-track {
+    max-width: 34px;
+  }
+}
+
+@media (max-width: 640px) {
+  .col-chart {
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .col-item {
+    min-width: 12px;
+  }
 }
 
 .col-tooltip {

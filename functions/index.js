@@ -1,11 +1,25 @@
 "use strict";
 
 const admin = require("firebase-admin");
-const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onCall, onRequest, HttpsError } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
 const { google } = require("googleapis");
 const sharp = require("sharp");
 const crypto = require("crypto");
+const {
+  verifyBearerToken,
+  parseIndexQuery,
+  mapFileDocToEntry,
+  encodeCursor,
+  emptyByStatus,
+  computeSummaryDigest,
+  buildSummaryResponse,
+  buildFullResponse,
+  toUtcIso,
+} = require("./index_api");
+
+const PHOTO_GC_API_TOKEN = defineSecret("PHOTO_GC_API_TOKEN");
 const {
   GOOGLE_FOLDER_MIME,
   DEFAULT_EXCLUDE_PATTERNS,
@@ -464,9 +478,10 @@ async function supersedeStaleRequests(modes, runId, now) {
   }
 }
 
-async function listAllByQuery(drive, query, fields) {
+async function listAllByQuery(drive, query, fields, { onPage } = {}) {
   const results = [];
   let pageToken = null;
+  let pages = 0;
   do {
     const resp = await drive.files.list({
       q: query,
@@ -478,6 +493,10 @@ async function listAllByQuery(drive, query, fields) {
     });
     const batch = (resp && resp.data && resp.data.files) || [];
     results.push(...batch);
+    pages += 1;
+    if (onPage) {
+      await onPage({ pages, count: results.length, batchSize: batch.length });
+    }
     pageToken = (resp && resp.data && resp.data.nextPageToken) || null;
   } while (pageToken);
   return results;
@@ -487,6 +506,7 @@ async function listAllByQuery(drive, query, fields) {
  * Fast native folder & file count scan using bulk paged Drive queries:
  * ~ceil(folders/1000) + ceil(files/1000) API calls (~72 calls for 1,458 folders / 67k files)
  * instead of 1,458+ sequential per-folder calls, while still strictly scoped to `rootFolderId`.
+ * Streams throttled live progress updates to `scanRuns/{runId}` so the UI progress bar moves in real time.
  */
 exports.refreshFolderCounts = onCall(
   {
@@ -501,102 +521,207 @@ exports.refreshFolderCounts = onCall(
     const startedMs = Date.now();
     const root = await resolveScanRoot(request.data && request.data.rootId);
     const runId = makeRunId("cnt");
-    const now = new Date().toISOString();
+    const startedAt = new Date().toISOString();
+    const runRef = db.collection("scanRuns").doc(runId);
 
-    const drive = await getDriveClient();
-    const [statsSnap, existingFoldersSnap] = await Promise.all([
-      db.collection("stats").doc("library").get(),
-      db
-        .collection("folders")
-        .select("scanRootId", "rootRole", "directFileCount", "directBytes")
-        .get(),
-    ]);
-    const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
-    const otherRootFolders = {};
-    for (const fDoc of existingFoldersSnap.docs) {
-      const fd = fDoc.data() || {};
-      if (fd.scanRootId && fd.scanRootId !== root.rootId) {
-        otherRootFolders[fDoc.id] = fd;
+    const writeRunProgress = async (status, progress, extra = {}) => {
+      await runRef.set(
+        Object.assign(
+          {
+            runId,
+            rootId: root.rootId,
+            mode: "counts",
+            status,
+            scannerVersion: FUNCTION_SCANNER_VERSION,
+            configHash: root.configHash,
+            startedAt,
+            updatedAt: new Date().toISOString(),
+            progress: Object.assign({ updatedAt: new Date().toISOString() }, progress),
+          },
+          extra
+        ),
+        { merge: true }
+      );
+    };
+
+    try {
+      await writeRunProgress("running", {
+        phase: "loading",
+        percent: 3,
+        message: `Starting count scan for root '${root.rootId}'…`,
+      });
+
+      const drive = await getDriveClient();
+      const [statsSnap, existingFoldersSnap] = await Promise.all([
+        db.collection("stats").doc("library").get(),
+        db
+          .collection("folders")
+          .select("scanRootId", "rootRole", "directFileCount", "directBytes")
+          .get(),
+      ]);
+      const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
+      const otherRootFolders = {};
+      for (const fDoc of existingFoldersSnap.docs) {
+        const fd = fDoc.data() || {};
+        if (fd.scanRootId && fd.scanRootId !== root.rootId) {
+          otherRootFolders[fDoc.id] = fd;
+        }
       }
-    }
 
-    // Bulk-list folders (~2 calls) and non-folders (~70 calls) in parallel.
-    const [allFolders, allFiles] = await Promise.all([
-      listAllByQuery(
-        drive,
-        `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
-        "id,name,parents,trashed"
-      ),
-      listAllByQuery(
-        drive,
-        `mimeType != '${GOOGLE_FOLDER_MIME}' and trashed = false`,
-        "id,name,parents,size,trashed"
-      ),
-    ]);
+      const estFolders = Math.max(Number(existingStats.totalFolders) || 1500, 100);
+      const estFiles = Math.max(Number(existingStats.totalFiles) || 10000, 1000);
+      let foldersListed = 0;
+      let filesListed = 0;
+      let folderPages = 0;
+      let filePages = 0;
+      let lastProgressWriteMs = 0;
 
-    const excludePatterns = Array.isArray(root.config.excludePatterns) && root.config.excludePatterns.length
-      ? root.config.excludePatterns
-      : DEFAULT_EXCLUDE_PATTERNS;
+      const emitListingProgress = async (force = false) => {
+        const nowMs = Date.now();
+        if (!force && nowMs - lastProgressWriteMs < 1200) return;
+        lastProgressWriteMs = nowMs;
+        const folderFrac = Math.min(1, foldersListed / estFolders);
+        const fileFrac = Math.min(1, filesListed / estFiles);
+        const pct = Math.min(76, Math.max(6, Math.round(6 + (folderFrac * 0.15 + fileFrac * 0.85) * 70)));
+        await writeRunProgress("running", {
+          phase: "listing",
+          percent: pct,
+          foldersListed,
+          filesListed,
+          pages: folderPages + filePages,
+          message: `Listing Drive… ${foldersListed.toLocaleString()} folders (${folderPages}p) · ${filesListed.toLocaleString()} files (${filePages}p)`,
+        }).catch(() => {});
+      };
 
-    const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
-      rootFolderId: root.driveFolderId,
-      scanRootId: root.rootId,
-      rootRole: root.role,
-      otherRootFolders,
-      allFolders,
-      allFiles,
-      excludePatterns,
-      existingStats,
-      now,
-      scannerVersion: FUNCTION_SCANNER_VERSION,
-    });
+      await emitListingProgress(true);
 
-    const scanStatus = "completed";
-    const fullSummary = Object.assign({}, summary, { errors: 0 });
+      // Bulk-list folders (~2 calls) and non-folders (~70 calls) in parallel.
+      const [allFolders, allFiles] = await Promise.all([
+        listAllByQuery(
+          drive,
+          `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+          "id,name,parents,trashed",
+          {
+            onPage: async ({ pages, count }) => {
+              folderPages = pages;
+              foldersListed = count;
+              await emitListingProgress(false);
+            },
+          }
+        ),
+        listAllByQuery(
+          drive,
+          `mimeType != '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+          "id,name,parents,size,trashed",
+          {
+            onPage: async ({ pages, count }) => {
+              filePages = pages;
+              filesListed = count;
+              await emitListingProgress(false);
+            },
+          }
+        ),
+      ]);
 
-    const ops = [];
-    for (const [folderId, folderDoc] of Object.entries(folderMap)) {
-      ops.push({ path: `folders/${folderId}`, data: folderDoc, merge: true });
-    }
-    ops.push({ path: "stats/library", data: statsLibrary });
-    ops.push({
-      path: `scanRuns/${runId}`,
-      data: {
-        runId,
-        rootId: root.rootId,
-        mode: "counts",
-        status: scanStatus,
+      await writeRunProgress("running", {
+        phase: "aggregating",
+        percent: 79,
+        foldersListed,
+        filesListed,
+        message: `Building folder tree from ${allFolders.length.toLocaleString()} folders & ${allFiles.length.toLocaleString()} files…`,
+      }).catch(() => {});
+
+      const excludePatterns = Array.isArray(root.config.excludePatterns) && root.config.excludePatterns.length
+        ? root.config.excludePatterns
+        : DEFAULT_EXCLUDE_PATTERNS;
+
+      const now = new Date().toISOString();
+      const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
+        rootFolderId: root.driveFolderId,
+        scanRootId: root.rootId,
+        rootRole: root.role,
+        otherRootFolders,
+        allFolders,
+        allFiles,
+        excludePatterns,
+        existingStats,
+        now,
         scannerVersion: FUNCTION_SCANNER_VERSION,
-        configHash: root.configHash,
-        startedAt: now,
-        completedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        progress: {
+      });
+
+      const scanStatus = "completed";
+      const fullSummary = Object.assign({}, summary, { errors: 0 });
+
+      const ops = [];
+      for (const [folderId, folderDoc] of Object.entries(folderMap)) {
+        ops.push({ path: `folders/${folderId}`, data: folderDoc, merge: true });
+      }
+      ops.push({ path: "stats/library", data: statsLibrary });
+
+      const totalOps = ops.length;
+      let written = 0;
+      for (let i = 0; i < totalOps; i += FIRESTORE_BATCH_LIMIT) {
+        const chunk = ops.slice(i, i + FIRESTORE_BATCH_LIMIT);
+        const batch = db.batch();
+        for (const op of chunk) {
+          const ref = db.doc(op.path);
+          if (op.data === null) batch.delete(ref);
+          else if (op.merge) batch.set(ref, op.data, { merge: true });
+          else batch.set(ref, op.data);
+        }
+        await batch.commit();
+        written += chunk.length;
+        const pct = Math.min(98, Math.round(80 + (written / Math.max(totalOps, 1)) * 18));
+        await writeRunProgress("running", {
+          phase: "saving",
+          percent: pct,
+          message: `Saving folder rollups (${written.toLocaleString()}/${totalOps.toLocaleString()})…`,
+        }).catch(() => {});
+      }
+
+      await writeRunProgress(
+        scanStatus,
+        {
           phase: "completed",
           percent: 100,
           message: `${summary.totalFiles.toLocaleString()} files across ${summary.totalFolders.toLocaleString()} folders`,
         },
+        {
+          completedAt: new Date().toISOString(),
+          summary: fullSummary,
+          errors: [],
+        }
+      );
+      await supersedeStaleRequests(["counts"], runId, now);
+
+      const foldersList = Object.values(folderMap).sort((a, b) =>
+        String(a.relPath || "").localeCompare(String(b.relPath || ""))
+      );
+
+      return {
+        runId,
+        status: scanStatus,
         summary: fullSummary,
-        errors: [],
-      },
-    });
-
-    const writes = await commitBatchedWrites(ops);
-    await supersedeStaleRequests(["counts"], runId, now);
-
-    const foldersList = Object.values(folderMap).sort((a, b) =>
-      String(a.relPath || "").localeCompare(String(b.relPath || ""))
-    );
-
-    return {
-      runId,
-      status: scanStatus,
-      summary: fullSummary,
-      stats: statsLibrary,
-      folders: foldersList,
-      writes,
-      elapsedMs: Date.now() - startedMs,
-    };
+        stats: statsLibrary,
+        folders: foldersList,
+        writes: written + 1,
+        elapsedMs: Date.now() - startedMs,
+      };
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      logger.error("refreshFolderCounts failed", { runId, error: msg });
+      await writeRunProgress(
+        "failed",
+        { phase: "failed", percent: 0, message: msg.slice(0, 300) },
+        {
+          completedAt: new Date().toISOString(),
+          errors: [{ error: msg.slice(0, 500) }],
+        }
+      ).catch(() => {});
+      throw err instanceof HttpsError
+        ? err
+        : new HttpsError("internal", `Count scan failed: ${msg.slice(0, 240)}`);
+    }
   }
 );
 
@@ -1747,10 +1872,14 @@ exports.analyzeLibraryCuration = onCall(
     let quarantinedFiles = 0;
     let purgedFiles = 0;
     let previouslyDeletedFiles = 0;
+    const diffByStatus = emptyByStatus();
+    let diffLastModified = null;
+    let hasCanonicalAny = false;
 
     for (const doc of filesSnap.docs) {
       const d = Object.assign({ driveFileId: doc.id }, doc.data() || {});
       fileRecords[doc.id] = d;
+      if (d.rootRole === "canonical") hasCanonicalAny = true;
       if (d.state === "quarantined") quarantinedFiles += 1;
       else if (d.state === "purged") purgedFiles += 1;
       else if (d.state === "present") {
@@ -1758,6 +1887,21 @@ exports.analyzeLibraryCuration = onCall(
         else if (d.rootRole === "quarantine") quarantinedFiles += 1;
         else stagingFiles += 1;
         if (d.previouslyDeleted) previouslyDeletedFiles += 1;
+      }
+    }
+
+    // Build exact cached `stats/diff_summary` for photo-diff's `?summary=true` fast-path.
+    for (const doc of filesSnap.docs) {
+      const d = fileRecords[doc.id];
+      if (hasCanonicalAny && d.rootRole !== "canonical" && d.state !== "quarantined" && d.state !== "purged") {
+        continue;
+      }
+      const entry = mapFileDocToEntry(doc.id, d);
+      if (!entry || !diffByStatus[entry.status]) continue;
+      diffByStatus[entry.status].count += 1;
+      diffByStatus[entry.status].size_bytes += entry.size_bytes;
+      if (entry.updated_at && (!diffLastModified || entry.updated_at > diffLastModified)) {
+        diffLastModified = entry.updated_at;
       }
     }
 
@@ -1821,6 +1965,17 @@ exports.analyzeLibraryCuration = onCall(
       });
     }
 
+    ops.push({
+      path: "stats/diff_summary",
+      data: {
+        scope: hasCanonicalAny ? "canonical" : "all",
+        by_status: diffByStatus,
+        digest_sha256: computeSummaryDigest(diffByStatus),
+        last_modified: diffLastModified,
+        updatedAt: now,
+      },
+    });
+
     const writes = ops.length ? await commitBatchedWrites(ops) : 0;
     return {
       duplicateGroupCount: nextDupIds.size,
@@ -1837,5 +1992,197 @@ exports.analyzeLibraryCuration = onCall(
       writes,
       elapsedMs: Date.now() - startedMs,
     };
+  }
+);
+
+// --- photo-diff Index API: GET /api/v1/index (spec/openapi.yaml v1.0) ---
+
+const INDEX_API_FIELDS = [
+  "driveFileId",
+  "relPath",
+  "name",
+  "originalRelPath",
+  "sizeBytes",
+  "sha256",
+  "state",
+  "rootRole",
+  "deleteReason",
+  "quarantineReason",
+  "tombstoneMatch",
+  "mimeType",
+  "firstSeenAt",
+  "createdTime",
+  "lastSeenAt",
+  "purgedAt",
+  "quarantinedAt",
+  "curationUpdatedAt",
+  "modifiedTime",
+];
+
+/**
+ * HTTP endpoint implementing `kreier/photo-diff` `GET /api/v1/index` (`schema_version: "1.0"`).
+ * Exposed via Firebase Hosting rewrite at `https://photo-gc.web.app/api/v1/index`.
+ *
+ * Authentication: Bearer token validated against Secret Manager secret `PHOTO_GC_API_TOKEN`.
+ * Supports `?summary=true` (1-2 cached Firestore reads), `?since=<ISO8601>`, and `?cursor=<tok>&limit=<n>`.
+ */
+exports.indexApi = onRequest(
+  {
+    region: "us-west1",
+    memory: "512MiB",
+    timeoutSeconds: 120,
+    maxInstances: 4,
+    secrets: [PHOTO_GC_API_TOKEN],
+    cors: false,
+  },
+  async (req, res) => {
+    res.set("Content-Type", "application/json; charset=utf-8");
+    res.set("Cache-Control", "no-store");
+
+    if (req.method !== "GET") {
+      res.set("Allow", "GET");
+      res.status(405).json({
+        error: "method_not_allowed",
+        message: "Only GET is supported on /api/v1/index.",
+      });
+      return;
+    }
+
+    const authCheck = verifyBearerToken(
+      req.headers && req.headers.authorization,
+      PHOTO_GC_API_TOKEN.value()
+    );
+    if (!authCheck.ok) {
+      res.set("WWW-Authenticate", 'Bearer realm="photo-diff-index"');
+      res.status(authCheck.statusCode).json({
+        error: authCheck.error,
+        message: authCheck.message,
+      });
+      return;
+    }
+
+    const parsed = parseIndexQuery(req.query || {});
+    if (!parsed.ok) {
+      res.status(parsed.statusCode).json({
+        error: parsed.error,
+        message: parsed.message,
+      });
+      return;
+    }
+
+    const generatedAt = toUtcIso(new Date());
+
+    try {
+      // Summary fast-path: reads cached `stats/diff_summary` and `stats/library` ONLY (never scans files/).
+      if (parsed.isSummary) {
+        const [diffSnap, libSnap] = await Promise.all([
+          db.collection("stats").doc("diff_summary").get(),
+          db.collection("stats").doc("library").get(),
+        ]);
+        const summary = buildSummaryResponse({
+          diffSummary: diffSnap.exists ? diffSnap.data() || null : null,
+          libraryStats: libSnap.exists ? libSnap.data() || null : null,
+          generatedAt,
+        });
+        res.status(200).json(summary);
+        return;
+      }
+
+      // Determine whether a canonical (`library`) root is active so we compare apples-to-apples with DS216+II `/photo`.
+      const [canonRootSnap, diffSnap, libSnap] = await Promise.all([
+        db.collection("scanRoots").where("role", "==", "canonical").limit(1).get(),
+        db.collection("stats").doc("diff_summary").get(),
+        db.collection("stats").doc("library").get(),
+      ]);
+      const scopeCanonical = !canonRootSnap.empty;
+      const summaryBase = buildSummaryResponse({
+        diffSummary: diffSnap.exists ? diffSnap.data() || null : null,
+        libraryStats: libSnap.exists ? libSnap.data() || null : null,
+        generatedAt,
+      });
+
+      const fetchLimit = parsed.limit + 1;
+      let query = db.collection("files").select(...INDEX_API_FIELDS);
+
+      if (parsed.since) {
+        query = query
+          .where("lastSeenAt", ">=", parsed.since)
+          .orderBy("lastSeenAt", "asc")
+          .orderBy(admin.firestore.FieldPath.documentId(), "asc");
+        if (parsed.cursor && parsed.cursor.u) {
+          query = query.startAfter(parsed.cursor.u, parsed.cursor.id);
+        } else if (parsed.cursor && parsed.cursor.id) {
+          query = query.startAfter(parsed.since, parsed.cursor.id);
+        }
+      } else {
+        if (scopeCanonical) {
+          query = query.where("rootRole", "==", "canonical");
+        }
+        query = query.orderBy(admin.firestore.FieldPath.documentId(), "asc");
+        if (parsed.cursor && parsed.cursor.id) {
+          query = query.startAfter(parsed.cursor.id);
+        }
+      }
+
+      const snap = await query.limit(fetchLimit).get();
+      const docs = snap.docs;
+      const hasMore = docs.length > parsed.limit;
+      const pageDocs = hasMore ? docs.slice(0, parsed.limit) : docs;
+
+      const entries = [];
+      for (const docSnap of pageDocs) {
+        const d = docSnap.data() || {};
+        if (
+          parsed.since &&
+          scopeCanonical &&
+          d.rootRole !== "canonical" &&
+          d.state !== "quarantined" &&
+          d.state !== "purged"
+        ) {
+          continue;
+        }
+        const mapped = mapFileDocToEntry(docSnap.id, d);
+        if (mapped) entries.push(mapped);
+      }
+
+      let nextCursor = null;
+      if (hasMore && pageDocs.length > 0) {
+        const lastDoc = pageDocs[pageDocs.length - 1];
+        const lastData = lastDoc.data() || {};
+        nextCursor = parsed.since
+          ? encodeCursor({ u: String(lastData.lastSeenAt || parsed.since), id: lastDoc.id })
+          : encodeCursor({ id: lastDoc.id });
+      }
+
+      const payload = buildFullResponse({
+        entries,
+        totalFiles: summaryBase.total_files,
+        totalBytes: summaryBase.total_bytes,
+        since: parsed.since,
+        cursorRaw: parsed.cursorRaw,
+        nextCursor,
+        hasMore,
+        limit: parsed.limit,
+        generatedAt,
+      });
+      res.status(200).json(payload);
+    } catch (err) {
+      const code = err && err.code;
+      const msg = err && err.message ? err.message : String(err);
+      if (code === 8 || /RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+        res.set("Retry-After", "60");
+        res.status(429).json({
+          error: "rate_limited",
+          message: "Quota temporarily exceeded; retry after 60 seconds.",
+          retry_after_seconds: 60,
+        });
+        return;
+      }
+      logger.error("indexApi failed", { code, error: msg });
+      res.status(500).json({
+        error: "internal_error",
+        message: "Failed to serve index response.",
+      });
+    }
   }
 );

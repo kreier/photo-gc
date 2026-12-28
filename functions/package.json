@@ -8,8 +8,8 @@
     "node": "24"
   },
   "scripts": {
-    "check": "node --check index.js && node --check scanner.js && node --check backfill_thumbs.js",
-    "test": "node --test scanner.test.js",
+    "check": "node --check index.js && node --check scanner.js && node --check index_api.js && node --check backfill_thumbs.js",
+    "test": "node --test scanner.test.js index_api.test.js",
     "backfill": "node backfill_thumbs.js"
   },
   "dependencies": {

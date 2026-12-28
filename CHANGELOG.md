@@ -5,6 +5,28 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-28
+
+### Added
+- **`kreier/photo-diff` Index API (`GET /api/v1/index`, `schema_version: "1.0"`)** (`functions/index_api.js`, `functions/index.js`, `firebase.json`, `firestore.rules`, `firestore.indexes.json`):
+  - Pure, unit-tested module `functions/index_api.js` implementing constant-time Bearer token auth (`crypto.timingSafeEqual` against Secret Manager `PHOTO_GC_API_TOKEN`), POSIX UTF-8 NFC path normalization with traversal protection, status mapping (`active`, `quarantined`, `deleted`, `missing`), UTC `Z` timestamps, and base64url cursor pagination.
+  - 2nd-gen `indexApi` Cloud Function (`us-west1`) exposed at `https://photo-gc.web.app/api/v1/index` via Firebase Hosting rewrite.
+  - Supports `?summary=true` (reads cached `stats/diff_summary` / `stats/library` — 1–2 reads total, never scanning `files/`), `?since=<ISO8601>` delta fetch, and `?cursor=<tok>&limit=<n>` paginated fetch (`limit` 1..50,000, default 5,000).
+  - Automatically defaults to the `canonical` (`library`) zone when registered so `photo-diff` compares DS216+II `/photo` (`kreier/bilder`) apples-to-apples against Google Drive `library`.
+  - Updates `stats/diff_summary` (with deterministic `digest_sha256` and per-status counts/bytes) inside `analyzeLibraryCuration`.
+  - Added private rule for `stats/diff_summary` in `firestore.rules` and unit tests in `functions/index_api.test.js` (delta `?since=` queries use Firestore's automatic single-field `lastSeenAt` ASC index).
+  - Bumped frontend version and PWA shell cache to `v1.1.2` (`photo-gc-shell-v20`).
+
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- **Live progress bar during `Update Counts` (`refreshFolderCounts`)** (`functions/index.js`, `public/js/app.js`):
+  - Previously `refreshFolderCounts` only wrote `scanRuns/{runId}` when finished, leaving the UI bar frozen at 25% until completion. It now writes throttled live progress (`listing` pages/folders/files → `aggregating` → `saving` folder batches → `completed`/`failed`) directly to `scanRuns/{runId}` so the real-time `onSnapshot` progress bar updates smoothly throughout the scan.
+- **By Year column chart overflow & wide-screen labels** (`public/css/styles.css`, `public/js/app.js`):
+  - Fixed horizontal scrollbar caused by `min-width: 14px` and non-shrinking `white-space: nowrap` year/count labels (`min-width: 0` on `.col-item` and zero-width centered `.col-count`/`.col-label`).
+  - Widened `.header-inner` and `main` to `min(1760px, 96vw)` on viewports `>= 1600px` and used a CSS container query (`@container (min-width: 1480px)`) to reveal **every** year and photo-count label (including odd years from 1958 onward) when enough horizontal room is available.
+- Bumped frontend version and PWA shell cache to `v1.1.1` (`photo-gc-shell-v19`).
+
 ## [1.1.0] - 2026-12-27
 
 ### Added

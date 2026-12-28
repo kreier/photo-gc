@@ -29,6 +29,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private cached photo-diff summary counts (updated by Cloud Functions / indexApi).
+    match /stats/diff_summary {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private sync watermarks and Drive changes.list tokens.
     match /syncState/{rootId} {
       allow read, write: if isAuthorizedUser();

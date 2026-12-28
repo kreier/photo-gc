@@ -97,7 +97,7 @@ function renderColumnChartHtml(mapObj, emptyText = "No data yet", { clickable = 
     return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
   }
   const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
-  return `<div class="col-chart">${entries
+  return `<div class="col-chart-wrap"><div class="col-chart">${entries
     .map(([k, v], idx) => {
       const count = Number(v) || 0;
       const pct = Math.max(2, Math.round((count / maxVal) * 100));
@@ -105,20 +105,22 @@ function renderColumnChartHtml(mapObj, emptyText = "No data yet", { clickable = 
       const nextKey = idx < entries.length - 1 ? entries[idx + 1][0] : null;
       const nextYearNum = nextKey && /^\d{4}$/.test(nextKey) ? Number(nextKey) : null;
 
-      const showLabel = yearNum === null || yearNum < 1958 || yearNum % 2 === 0;
+      const isOddYear = yearNum !== null && yearNum >= 1958 && yearNum % 2 !== 0;
       const hasGap = yearNum !== null && nextYearNum !== null && nextYearNum - yearNum > 1;
-      const cls = hasGap ? "col-item has-gap" : "col-item";
+      const classes = ["col-item"];
+      if (hasGap) classes.push("has-gap");
+      if (isOddYear) classes.push("is-odd-year");
       const jumpAttr = clickable && yearNum !== null ? `data-jump-year="${esc(k)}"` : "";
 
       return `
-        <div class="${cls}" ${jumpAttr} title="${esc(k)}: ${count.toLocaleString()}${clickable && yearNum ? " (click to browse year)" : ""}">
+        <div class="${classes.join(" ")}" ${jumpAttr} title="${esc(k)}: ${count.toLocaleString()}${clickable && yearNum ? " (click to browse year)" : ""}">
           <div class="col-tooltip">${esc(k)}: ${count.toLocaleString()}</div>
-          <div class="col-count">${showLabel ? count.toLocaleString() : ""}</div>
+          <div class="col-count">${count.toLocaleString()}</div>
           <div class="col-track"><div class="col-fill" style="height:${pct}%"></div></div>
-          <div class="col-label">${showLabel ? esc(k) : ""}</div>
+          <div class="col-label">${esc(k)}</div>
         </div>`;
     })
-    .join("")}</div>`;
+    .join("")}</div></div>`;
 }
 
 function renderSummaryChipsHtml(summary) {
@@ -586,7 +588,7 @@ document.addEventListener("DOMContentLoaded", () => {
       hideScanNotice();
       renderProgressCard({
         mode: "counts",
-        progress: { percent: 25, message: `Walking Google Drive folders for root '${rootId}'…` },
+        progress: { percent: 3, message: `Starting count scan for root '${rootId}'…` },
       });
       try {
         const res = await catalog.refreshFolderCounts(rootId);

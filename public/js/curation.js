@@ -6,7 +6,7 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.1.0";
+export const APP_VERSION = "1.1.2";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
