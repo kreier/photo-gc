@@ -347,3 +347,53 @@ test("ADR-0009: burst proposal detector and zero-build ES module export evaluato
   assert.equal(swapped.driveFileId, "cur_1");
   assert.equal(swapped.keptDriveFileId, "raw_1");
 });
+
+test("v1.1.3: buildFolderTree groups LIBRARY/RAW, sums subfolders recursively, and expands 1 layer", async () => {
+  const curation = await import("../public/js/curation.js");
+  const folders = [
+    { folderId: "lib_root", name: "root", parentId: "", relPath: "", scanRootId: "curated", rootRole: "canonical", directFileCount: 0, directBytes: 0 },
+    { folderId: "lib_2024", name: "2024", parentId: "lib_root", relPath: "2024", scanRootId: "curated", rootRole: "canonical", directFileCount: 2, directBytes: 200 },
+    { folderId: "lib_2024_07", name: "2024-07", parentId: "lib_2024", relPath: "2024/2024-07", scanRootId: "curated", rootRole: "canonical", directFileCount: 5, directBytes: 500 },
+    { folderId: "raw_root", name: "root", parentId: "", relPath: "", scanRootId: "primary", rootRole: "staging", directFileCount: 1, directBytes: 100 },
+    { folderId: "raw_ds216", name: "ds216", parentId: "raw_root", relPath: "ds216", scanRootId: "primary", rootRole: "staging", directFileCount: 10, directBytes: 1000 },
+    { folderId: "raw_s24", name: "S24", parentId: "raw_root", relPath: "S24", scanRootId: "primary", rootRole: "staging", directFileCount: 3, directBytes: 300 },
+    { folderId: "raw_ds216_old", name: "2019", parentId: "raw_ds216", relPath: "ds216/2019", scanRootId: "primary", rootRole: "staging", directFileCount: 4, directBytes: 400 },
+  ];
+
+  const tree = curation.buildFolderTree(folders, [
+    { rootId: "curated", role: "canonical", label: "LIBRARY" },
+    { rootId: "primary", role: "staging", label: "RAW" },
+  ]);
+  assert.equal(tree.length, 2);
+  assert.equal(tree[0].name, "LIBRARY");
+  assert.equal(tree[0].sumFileCount, 7);
+  assert.equal(tree[0].sumBytes, 700);
+  assert.equal(tree[0].descendantFolderCount, 2);
+
+  assert.equal(tree[1].name, "RAW");
+  assert.equal(tree[1].sumFileCount, 18); // 1 root + 10 ds216 + 4 ds216/2019 + 3 S24
+  assert.equal(tree[1].sumBytes, 1800);
+  assert.equal(tree[1].descendantFolderCount, 3);
+
+  // Collapsed by default -> ONLY 2 zone rows
+  const collapsed = curation.flattenVisibleFolderTree(tree, new Set());
+  assert.equal(collapsed.length, 2);
+
+  // Expand RAW by 1 layer -> RAW + ds216 + S24 (NOT ds216/2019!)
+  const oneLayer = curation.flattenVisibleFolderTree(tree, new Set(["__zone__:staging"]));
+  assert.deepEqual(
+    oneLayer.map((r) => `${r.depth}:${r.node.name}`),
+    ["0:LIBRARY", "0:RAW", "1:ds216", "1:S24"]
+  );
+  assert.equal(oneLayer[2].node.sumFileCount, 14); // ds216 (10) + 2019 (4)
+
+  // Expand ds216 too -> reveals 2019
+  const twoLayers = curation.flattenVisibleFolderTree(
+    tree,
+    new Set(["__zone__:staging", "raw_ds216"])
+  );
+  assert.deepEqual(
+    twoLayers.map((r) => `${r.depth}:${r.node.name}`),
+    ["0:LIBRARY", "0:RAW", "1:ds216", "2:2019", "1:S24"]
+  );
+});

@@ -1,26 +1,28 @@
 /**
- * photo-gc v1.1.0 Main Zero-Build ES Module Application
+ * photo-gc v1.1.3 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js";
+import { CatalogClient } from "./catalog.js?v=1.1.3";
 import {
   APP_VERSION,
   DEFAULT_EXPORT_TAGS,
   DELETE_REASONS,
+  buildFolderTree,
   collapseBurstStacksForGrid,
   esc,
   evaluateExportSubset,
+  flattenVisibleFolderTree,
   formatBytes,
   formatTimestamp,
   normalizeCameraMap,
   parseTagList,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js";
-import { PhotoLightbox } from "./lightbox.js";
+} from "./curation.js?v=1.1.3";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.3";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -249,7 +251,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const drawerClose = document.getElementById("drawerClose");
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("/sw.js", { updateViaCache: "none" })
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {});
   }
 
   if (typeof firebase === "undefined") {
@@ -292,6 +297,7 @@ document.addEventListener("DOMContentLoaded", () => {
     thumbAutoRunning: false,
     thumbStopRequested: false,
     folders: [],
+    foldersExpanded: new Set(),
     roots: [],
     runs: [],
     activeScanUnsub: null,
@@ -1760,37 +1766,103 @@ document.addEventListener("DOMContentLoaded", () => {
     await loadFilesPage(false);
   }
 
-  // --- Tab 2: Folders ---
+  // --- Tab 2: Folders (Collapsible 1-layer tree grouped by LIBRARY / RAW) ---
 
-  async function renderFolders() {
-    viewContent.innerHTML = `<p class="muted">Loading folders…</p>`;
-    if (!state.folders.length) {
-      state.folders = await catalog.fetchFolders();
-    }
+  function drawFoldersView() {
     if (!state.folders.length) {
       viewContent.innerHTML = `<div class="panel muted">No folders indexed yet. Use <strong>Update Counts</strong> above to scan the folder tree.</div>`;
       return;
     }
-    const rows = state.folders
-      .map(
-        (f) => `
-        <tr>
-          <td>${roleBadge(f.rootRole)}</td>
-          <td><button class="link-btn mono" data-open-folder="${esc(f.folderId || f.id)}">${esc(f.relPath || "(root)")}</button></td>
-          <td>${(f.directFileCount ?? 0).toLocaleString()}</td>
-          <td>${(f.totalFileCount ?? 0).toLocaleString()}</td>
-          <td>${esc(formatBytes(f.totalBytes))}</td>
-        </tr>`
-      )
+
+    const zoneRoots = buildFolderTree(state.folders, state.roots);
+    const visibleRows = flattenVisibleFolderTree(zoneRoots, state.foldersExpanded);
+
+    const rowsHtml = visibleRows
+      .map(({ node, depth, hasChildren, isExpanded }) => {
+        const indentPx = depth * 22;
+        const toggleBtn = hasChildren
+          ? `<button type="button" class="folder-toggle" data-toggle-folder="${esc(node.id)}" aria-expanded="${isExpanded}" aria-label="${isExpanded ? "Collapse" : "Expand"} ${esc(node.name)}" title="${isExpanded ? "Collapse" : "Expand one layer"}">${isExpanded ? "▾" : "▸"}</button>`
+          : `<span class="folder-toggle-spacer"></span>`;
+
+        const zoneCls = node.isZoneRoot ? "folder-zone-row" : "";
+        const subMeta =
+          node.descendantFolderCount > 0
+            ? `<span class="muted folder-submeta">(${node.descendantFolderCount.toLocaleString()} subfolder${node.descendantFolderCount === 1 ? "" : "s"})</span>`
+            : "";
+
+        const displayName = node.isZoneRoot ? node.label || node.name : node.name;
+        const nameHtml = node.folderId
+          ? `<button class="link-btn mono folder-name-btn" data-open-folder="${esc(node.folderId)}" title="Open in Library${node.relPath ? `: ${esc(node.relPath)}` : ""}">${esc(displayName)}</button>`
+          : `<strong class="folder-name-btn">${esc(displayName)}</strong>`;
+
+        const directLabel = node.isZoneRoot && node.directFileCount === 0
+          ? `<span class="muted">—</span>`
+          : Number(node.directFileCount || 0).toLocaleString();
+
+        return `
+        <tr class="${zoneCls}">
+          <td>${roleBadge(node.rootRole)}</td>
+          <td>
+            <div class="folder-tree-cell" style="padding-left:${indentPx}px;">
+              ${toggleBtn}
+              ${nameHtml}
+              ${subMeta}
+            </div>
+          </td>
+          <td style="text-align:right;" class="mono">${directLabel}</td>
+          <td style="text-align:right;" class="mono"><strong>${Number(node.sumFileCount || 0).toLocaleString()}</strong></td>
+          <td style="text-align:right;" class="mono">${esc(formatBytes(node.sumBytes || 0))}</td>
+        </tr>`;
+      })
       .join("");
 
+    const totalIndexed = state.folders.length;
     viewContent.innerHTML = `
+      <div class="toolbar" style="justify-content:space-between;">
+        <span class="muted" style="font-size:0.82rem;">
+          Showing <strong>${visibleRows.length.toLocaleString()}</strong> of ${totalIndexed.toLocaleString()} folders · collapsed rows show recursive totals including subfolders
+        </span>
+        <div class="chip-row">
+          <button type="button" class="secondary icon-btn" id="btnFoldersExpandZones">Expand LIBRARY / RAW</button>
+          <button type="button" class="secondary icon-btn" id="btnFoldersCollapseAll">Collapse All</button>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Zone</th><th>Path</th><th>Direct Files</th><th>Total Files</th><th>Total Size</th></tr></thead>
-          <tbody>${rows}</tbody>
+          <thead>
+            <tr>
+              <th>Zone</th>
+              <th>Folder</th>
+              <th style="text-align:right;">Direct Files</th>
+              <th style="text-align:right;">Total Files</th>
+              <th style="text-align:right;">Total Size</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
         </table>
       </div>`;
+
+    viewContent.querySelectorAll("[data-toggle-folder]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fid = btn.dataset.toggleFolder;
+        if (state.foldersExpanded.has(fid)) {
+          state.foldersExpanded.delete(fid);
+        } else {
+          state.foldersExpanded.add(fid);
+        }
+        drawFoldersView();
+      });
+    });
+
+    document.getElementById("btnFoldersExpandZones")?.addEventListener("click", () => {
+      for (const zr of zoneRoots) state.foldersExpanded.add(zr.id);
+      drawFoldersView();
+    });
+
+    document.getElementById("btnFoldersCollapseAll")?.addEventListener("click", () => {
+      state.foldersExpanded.clear();
+      drawFoldersView();
+    });
 
     viewContent.querySelectorAll("[data-open-folder]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1804,6 +1876,18 @@ document.addEventListener("DOMContentLoaded", () => {
         switchTab("library");
       });
     });
+  }
+
+  async function renderFolders() {
+    viewContent.innerHTML = `<p class="muted">Loading folders…</p>`;
+    const [folders, roots] = await Promise.all([
+      state.folders.length ? Promise.resolve(state.folders) : catalog.fetchFolders(),
+      state.roots.length ? Promise.resolve(state.roots) : catalog.fetchScanRoots().catch(() => []),
+    ]);
+    state.folders = folders;
+    state.roots = roots;
+    syncRootSelector();
+    drawFoldersView();
   }
 
   // --- Tab 3: Review (Duplicates / Bursts & Proposals / Quarantine / Tombstones / Findings / Operations) ---

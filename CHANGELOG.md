@@ -5,6 +5,21 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-28
+
+### Added
+- **Collapsible 1-layer Folder Tree** (`public/js/curation.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Replaced the flat 2,493-row table on **Folders** with a hierarchical tree grouped into **`LIBRARY (Curated)`** and **`RAW (Staging)`** (collapsed by default).
+  - Expanding any row opens **strictly one layer** of direct subfolders; collapsed rows display exact recursive sums (`Total Files`, `Total Size`, and subfolder count) computed bottom-up via `buildFolderTree()`.
+  - Added **Expand LIBRARY / RAW** and **Collapse All** buttons and bumped `CatalogClient.fetchFolders()` default limit from `2,500` to `5,000`.
+  - Added unit test in `functions/scanner.test.js` covering recursive sums and 1-layer expansion.
+
+### Fixed
+- **Version badge flipping back to `v1.1.1`** (`public/js/*.js`, `public/sw.js`, `firebase.json`):
+  - Root cause: internal ES module imports (`./curation.js`, `./catalog.js`, `./lightbox.js`) lacked `?v=` query strings, so cached `curation.js` from `v1.1.1` could overwrite `#appVersion` after `DOMContentLoaded`.
+  - Added `?v=1.1.3` to all internal ES module imports, switched Service Worker registration to `updateViaCache: "none"` + `reg.update()`, used `fetch(url, { cache: "reload" })` during SW install (skipping `/api/`), and added `Cache-Control: no-cache, no-store, must-revalidate` Hosting headers for `/`, `/index.html`, and `/sw.js`.
+- Bumped frontend version and PWA shell cache to `v1.1.3` (`photo-gc-shell-v21`).
+
 ## [1.1.2] - 2026-12-28
 
 ### Added

@@ -6,7 +6,7 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.1.2";
+export const APP_VERSION = "1.1.3";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -476,4 +476,217 @@ export function buildCurationBackupSnapshot({
     stacks,
     tombstones,
   };
+}
+
+/**
+ * Build a hierarchical folder tree grouped by storage zone (`LIBRARY` / `RAW` / `Quarantine`).
+ * Computes exact recursive sums (`sumFileCount`, `sumBytes`, `descendantFolderCount`)
+ * bottom-up so collapsed rows always display totals including all subfolders.
+ */
+export function buildFolderTree(folders = [], roots = []) {
+  const rootById = new Map();
+  for (const r of roots || []) {
+    const rid = r.rootId || r.id;
+    if (rid) rootById.set(String(rid), r);
+  }
+
+  const groups = {
+    canonical: {
+      id: "__zone__:canonical",
+      name: "LIBRARY",
+      label: "LIBRARY (Curated)",
+      relPath: "",
+      rootRole: "canonical",
+      isZoneRoot: true,
+      folderId: null,
+      directFileCount: 0,
+      directBytes: 0,
+      children: [],
+    },
+    staging: {
+      id: "__zone__:staging",
+      name: "RAW",
+      label: "RAW (Staging)",
+      relPath: "",
+      rootRole: "staging",
+      isZoneRoot: true,
+      folderId: null,
+      directFileCount: 0,
+      directBytes: 0,
+      children: [],
+    },
+    quarantine: {
+      id: "__zone__:quarantine",
+      name: "QUARANTINE",
+      label: "Quarantine",
+      relPath: "",
+      rootRole: "quarantine",
+      isZoneRoot: true,
+      folderId: null,
+      directFileCount: 0,
+      directBytes: 0,
+      children: [],
+    },
+  };
+
+  const buckets = { canonical: [], staging: [], quarantine: [] };
+  for (const raw of folders || []) {
+    if (!raw) continue;
+    const id = String(raw.folderId || raw.id || "");
+    if (!id) continue;
+    const rootInfo = raw.scanRootId ? rootById.get(String(raw.scanRootId)) : null;
+    const roleRaw = String(raw.rootRole || (rootInfo && rootInfo.role) || "staging").toLowerCase();
+    const role = VALID_ROOT_ROLES.includes(roleRaw) ? roleRaw : "staging";
+    buckets[role].push({ raw, id, role });
+  }
+
+  const sortNodes = (list) =>
+    list.sort((a, b) =>
+      String(a.name || "").localeCompare(String(b.name || ""), undefined, {
+        sensitivity: "base",
+        numeric: true,
+      })
+    );
+
+  const computeSums = (node, visiting) => {
+    if (visiting.has(node.id)) {
+      return {
+        files: 0,
+        bytes: 0,
+        folders: 0,
+      };
+    }
+    visiting.add(node.id);
+    sortNodes(node.children);
+
+    let sumFiles = Number(node.directFileCount || 0);
+    let sumBytes = Number(node.directBytes || 0);
+    let descFolders = 0;
+
+    for (const child of node.children) {
+      const sub = computeSums(child, visiting);
+      sumFiles += sub.files;
+      sumBytes += sub.bytes;
+      descFolders += 1 + sub.folders;
+    }
+
+    // Legacy fallback if directBytes wasn't stored on a leaf folder document.
+    if (
+      !node.isZoneRoot &&
+      node.children.length === 0 &&
+      node.directBytes === null &&
+      typeof node.legacyTotalBytes === "number"
+    ) {
+      sumBytes = node.legacyTotalBytes;
+    }
+
+    node.sumFileCount = sumFiles;
+    node.sumBytes = sumBytes;
+    node.childFolderCount = node.children.length;
+    node.descendantFolderCount = descFolders;
+    visiting.delete(node.id);
+    return { files: sumFiles, bytes: sumBytes, folders: descFolders };
+  };
+
+  const zoneRoots = [];
+  for (const role of ["canonical", "staging", "quarantine"]) {
+    const entries = buckets[role];
+    const zoneNode = groups[role];
+    if (!entries.length) {
+      // Always show LIBRARY / RAW zone headers when registered in scanRoots even if not yet scanned.
+      if (
+        role === "canonical" &&
+        (roots || []).some((r) => String(r.role || "").toLowerCase() === "canonical")
+      ) {
+        zoneNode.sumFileCount = 0;
+        zoneNode.sumBytes = 0;
+        zoneNode.childFolderCount = 0;
+        zoneNode.descendantFolderCount = 0;
+        zoneRoots.push(zoneNode);
+      }
+      continue;
+    }
+
+    const nodeById = new Map();
+    for (const { raw, id } of entries) {
+      const relPath = String(raw.relPath || "");
+      const isDriveRoot = relPath === "" && (!raw.parentId || raw.name === "root");
+      const rawName = String(raw.name || "").trim();
+      const displayName =
+        rawName && rawName !== "root"
+          ? rawName
+          : relPath
+          ? relPath.split("/").filter(Boolean).pop()
+          : "(root)";
+      nodeById.set(id, {
+        id,
+        folderId: id,
+        name: displayName,
+        relPath,
+        parentId: raw.parentId ? String(raw.parentId) : "",
+        scanRootId: raw.scanRootId || "",
+        rootRole: role,
+        isZoneRoot: false,
+        isDriveRoot,
+        directFileCount: Math.max(0, Number(raw.directFileCount) || 0),
+        directBytes:
+          raw.directBytes !== undefined && raw.directBytes !== null
+            ? Math.max(0, Number(raw.directBytes) || 0)
+            : null,
+        legacyTotalBytes: Math.max(0, Number(raw.totalBytes) || 0),
+        children: [],
+      });
+    }
+
+    const topNodes = [];
+    for (const node of nodeById.values()) {
+      const parent = node.parentId ? nodeById.get(node.parentId) : null;
+      if (parent && parent.id !== node.id) {
+        parent.children.push(node);
+      } else {
+        topNodes.push(node);
+      }
+    }
+
+    // Hoist synthetic Drive `root` folders directly into the zone row so users don't have an extra click.
+    for (const top of topNodes) {
+      if (top.isDriveRoot) {
+        zoneNode.folderId = zoneNode.folderId || top.folderId;
+        zoneNode.directFileCount += top.directFileCount;
+        zoneNode.directBytes = (zoneNode.directBytes || 0) + (top.directBytes || 0);
+        for (const child of top.children) {
+          zoneNode.children.push(child);
+        }
+      } else {
+        zoneNode.children.push(top);
+      }
+    }
+
+    computeSums(zoneNode, new Set());
+    zoneRoots.push(zoneNode);
+  }
+
+  return zoneRoots;
+}
+
+/**
+ * Flatten only the currently visible nodes of a folder tree, expanding strictly
+ * one layer at a time for IDs contained in `expandedIds`.
+ */
+export function flattenVisibleFolderTree(zoneRoots = [], expandedIds = new Set()) {
+  const rows = [];
+  const walk = (node, depth) => {
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    const isExpanded = hasChildren && expandedIds.has(node.id);
+    rows.push({ node, depth, hasChildren, isExpanded });
+    if (isExpanded) {
+      for (const child of node.children) {
+        walk(child, depth + 1);
+      }
+    }
+  };
+  for (const root of zoneRoots || []) {
+    walk(root, 0);
+  }
+  return rows;
 }

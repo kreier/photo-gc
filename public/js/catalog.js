@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js";
+} from "./curation.js?v=1.1.3";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -291,7 +291,7 @@ export class CatalogClient {
     return snap.size;
   }
 
-  async fetchFolders(limitCount = 2500) {
+  async fetchFolders(limitCount = 5000) {
     const snap = await this.db.collection("folders").limit(limitCount).get();
     this._recordReads(snap.size);
     const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));

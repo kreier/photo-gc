@@ -1,21 +1,29 @@
 // Minimal PWA app-shell service worker.
-// Strictly caches static shell assets only — never caches Auth or Firestore responses.
-const CACHE_NAME = "photo-gc-shell-v20";
+// Strictly caches static shell assets only — never caches Auth, API, or Firestore responses.
+const CACHE_NAME = "photo-gc-shell-v21";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=1.1.2",
-  "/js/curation.js?v=1.1.2",
-  "/js/catalog.js?v=1.1.2",
-  "/js/lightbox.js?v=1.1.2",
-  "/js/app.js?v=1.1.2",
+  "/css/styles.css?v=1.1.3",
+  "/js/curation.js?v=1.1.3",
+  "/js/catalog.js?v=1.1.3",
+  "/js/lightbox.js?v=1.1.3",
+  "/js/app.js?v=1.1.3",
   "/manifest.webmanifest",
   "/icon.svg"
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(
+        SHELL_ASSETS.map((url) =>
+          fetch(url, { cache: "reload" })
+            .then((res) => (res.ok ? cache.put(url, res) : null))
+            .catch(() => null)
+        )
+      )
+    )
   );
   self.skipWaiting();
 });
@@ -35,7 +43,7 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/__/")) return;
+  if (url.pathname.startsWith("/__/") || url.pathname.startsWith("/api/")) return;
 
   event.respondWith(
     fetch(req)
