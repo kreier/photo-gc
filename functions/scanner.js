@@ -847,19 +847,15 @@ function detectBurstProposalsFromRecords(
   return proposals;
 }
 
-function computeCountsFromBulkListing({
+function buildScopedFolderTree({
   rootFolderId,
   scanRootId = "",
   rootRole = "staging",
-  otherRootFolders = {},
   allFolders,
-  allFiles,
   excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
-  existingStats = {},
-  now,
-  scannerVersion = "1.1.0-fn",
+  now = "",
 }) {
-  // Index children folders by parentId so we can strictly BFS from rootFolderId.
+  const role = VALID_ROOT_ROLES.has(rootRole) ? rootRole : "staging";
   const childFoldersByParent = new Map();
   for (const f of allFolders || []) {
     if (!f || f.trashed) continue;
@@ -870,11 +866,25 @@ function computeCountsFromBulkListing({
     childFoldersByParent.get(pid).push(f);
   }
 
-  const observedItems = [];
+  const folderMap = {
+    [rootFolderId]: {
+      folderId: rootFolderId,
+      scanRootId,
+      rootRole: role,
+      name: "root",
+      parentId: "",
+      relPath: "",
+      directFileCount: 0,
+      directBytes: 0,
+      totalFileCount: 0,
+      totalBytes: 0,
+      lastSyncedAt: now,
+    },
+  };
   const relPathByFolder = new Map([[rootFolderId, ""]]);
   const descendantIds = new Set([rootFolderId]);
   const queue = [rootFolderId];
-  let excluded = 0;
+  let excludedFolders = 0;
 
   while (queue.length > 0) {
     const pid = queue.shift();
@@ -890,55 +900,215 @@ function computeCountsFromBulkListing({
       const name = String(sub.name || "");
       const relPath = prefix ? `${prefix}/${name}` : name;
       if (isExcluded(relPath, name, excludePatterns)) {
-        excluded += 1;
+        excludedFolders += 1;
         continue;
       }
       descendantIds.add(sub.id);
       relPathByFolder.set(sub.id, relPath);
-      observedItems.push({
-        id: sub.id,
+      folderMap[sub.id] = {
+        folderId: sub.id,
+        scanRootId,
+        rootRole: resolveEffectiveRootRole(relPath, role),
         name,
         parentId: pid,
         relPath,
-        mimeType: GOOGLE_FOLDER_MIME,
-        trashed: false,
-      });
+        directFileCount: 0,
+        directBytes: 0,
+        totalFileCount: 0,
+        totalBytes: 0,
+        lastSyncedAt: now,
+      };
       queue.push(sub.id);
     }
   }
 
-  for (const file of allFiles || []) {
+  return { folderMap, excludedFolders, relPathByFolder, descendantIds };
+}
+
+function buildParentBatchQuery(folderIds) {
+  const clauses = (folderIds || [])
+    .filter(Boolean)
+    .map((id) => `'${String(id).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}' in parents`);
+  if (!clauses.length) return "";
+  return `(${clauses.join(" or ")}) and mimeType != '${GOOGLE_FOLDER_MIME}' and trashed = false`;
+}
+
+function accumulateBatchFileCounts({
+  batchFolderIds,
+  files,
+  folderMap = {},
+  excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
+}) {
+  const batchSet = new Set(batchFolderIds || []);
+  const counts = {};
+  for (const id of batchSet) {
+    counts[id] = { count: 0, bytes: 0 };
+  }
+  let excluded = 0;
+  let fileCount = 0;
+
+  for (const file of files || []) {
     if (!file || file.trashed) continue;
+    if (file.mimeType === GOOGLE_FOLDER_MIME) continue;
     const parents = Array.isArray(file.parents) ? file.parents : file.parentId ? [file.parentId] : [];
-    const pid = parents[0];
-    if (!pid || !descendantIds.has(pid)) continue;
+    const pid = parents.find((p) => batchSet.has(p));
+    if (!pid) continue;
     const name = String(file.name || "");
-    const prefix = relPathByFolder.get(pid) || "";
+    const folder = folderMap[pid];
+    const prefix = folder && folder.relPath ? folder.relPath : "";
     const relPath = prefix ? `${prefix}/${name}` : name;
-    observedItems.push({
-      id: file.id,
-      name,
-      parentId: pid,
-      relPath,
-      mimeType: file.mimeType || "application/octet-stream",
-      size: file.size,
-      trashed: false,
-    });
+    if (isExcluded(relPath, name, excludePatterns)) {
+      excluded += 1;
+      continue;
+    }
+    const size = Math.max(0, Number(file.size) || 0);
+    counts[pid].count += 1;
+    counts[pid].bytes += size;
+    fileCount += 1;
   }
 
-  const res = computeCountsResult({
+  return { counts, excluded, fileCount };
+}
+
+function finalizeCountsFromFolderMap({
+  folderMap,
+  otherRootFolders = {},
+  excluded = 0,
+  existingStats = {},
+  now,
+  scannerVersion = "1.1.5-fn",
+}) {
+  recomputeRecursiveFolderCounts(folderMap);
+  const combinedFolders = Object.assign({}, otherRootFolders || {}, folderMap);
+
+  let canonicalFiles = 0;
+  let canonicalBytes = 0;
+  let canonicalFolders = 0;
+  let stagingFiles = 0;
+  let stagingBytes = 0;
+  let nonQuarantineFolders = 0;
+
+  for (const f of Object.values(combinedFolders)) {
+    const fRole = f.rootRole || "staging";
+    const fDirect = Number(f.directFileCount || 0);
+    const fBytes = Number(f.directBytes != null ? f.directBytes : 0);
+    if (fRole === "canonical") {
+      canonicalFiles += fDirect;
+      canonicalBytes += fBytes;
+      canonicalFolders += 1;
+      nonQuarantineFolders += 1;
+    } else if (fRole !== "quarantine") {
+      stagingFiles += fDirect;
+      stagingBytes += fBytes;
+      nonQuarantineFolders += 1;
+    }
+  }
+
+  let rootTotalFiles = 0;
+  let rootTotalBytes = 0;
+  for (const f of Object.values(folderMap)) {
+    rootTotalFiles += Number(f.directFileCount || 0);
+    rootTotalBytes += Number(f.directBytes != null ? f.directBytes : 0);
+  }
+  const rootTotalFolders = Object.keys(folderMap).length;
+
+  const useCanonical = canonicalFiles > 0;
+  const primaryFiles = useCanonical ? canonicalFiles : canonicalFiles + stagingFiles;
+  const primaryBytes = useCanonical
+    ? canonicalBytes || rootTotalBytes
+    : Object.keys(otherRootFolders || {}).length > 0
+    ? canonicalBytes + stagingBytes
+    : rootTotalBytes;
+  const primaryFolders = useCanonical ? canonicalFolders : nonQuarantineFolders || rootTotalFolders;
+
+  const prev = existingStats || {};
+  const preservePhotoCount = prev.totalFiles === primaryFiles && prev.totalPhotos != null;
+  const statsLibrary = {
+    totalPhotos: preservePhotoCount ? Number(prev.totalPhotos) : primaryFiles,
+    totalFiles: primaryFiles,
+    missingFiles: Number(prev.missingFiles || 0),
+    canonicalFiles,
+    stagingFiles,
+    quarantinedFiles: Number(prev.quarantinedFiles || 0),
+    purgedFiles: Number(prev.purgedFiles || 0),
+    tombstoneCount: Number(prev.tombstoneCount || 0),
+    stackCount: Number(prev.stackCount || 0),
+    exportableCount: Number(prev.exportableCount || 0),
+    totalBytes: primaryBytes,
+    totalFolders: primaryFolders,
+    duplicateGroupCount: Number(prev.duplicateGroupCount || 0),
+    duplicateExtraBytes: Number(prev.duplicateExtraBytes || 0),
+    findingsCount: Number(prev.findingsCount || 0),
+    hasGpsCount: Number(prev.hasGpsCount || 0),
+    byYear: Object.assign({}, prev.byYear || {}),
+    byMimeType: Object.assign({}, prev.byMimeType || {}),
+    byExtension: Object.assign({}, prev.byExtension || {}),
+    byCamera: Object.assign({}, prev.byCamera || {}),
+    byCategory: Object.assign({}, prev.byCategory || {}),
+    lastSyncedAt: now,
+    lastScanMode: "counts",
+    lastCountsScanAt: now,
+    lastFullScanAt: prev.lastFullScanAt || null,
+    scannerVersion,
+  };
+  assertPublicStatsSafe(statsLibrary);
+
+  return {
+    folderMap,
+    statsLibrary,
+    summary: {
+      totalFiles: rootTotalFiles,
+      totalFolders: rootTotalFolders,
+      totalBytes: rootTotalBytes,
+      canonicalFiles,
+      stagingFiles,
+      excluded: Number(excluded || 0),
+    },
+  };
+}
+
+function computeCountsFromBulkListing({
+  rootFolderId,
+  scanRootId = "",
+  rootRole = "staging",
+  otherRootFolders = {},
+  allFolders,
+  allFiles,
+  excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
+  existingStats = {},
+  now,
+  scannerVersion = "1.1.5-fn",
+}) {
+  const { folderMap, excludedFolders, descendantIds } = buildScopedFolderTree({
     rootFolderId,
     scanRootId,
     rootRole,
-    otherRootFolders,
-    observedItems,
+    allFolders,
     excludePatterns,
+    now,
+  });
+
+  const { counts, excluded: excludedFiles } = accumulateBatchFileCounts({
+    batchFolderIds: Array.from(descendantIds),
+    files: allFiles,
+    folderMap,
+    excludePatterns,
+  });
+
+  for (const [fid, stat] of Object.entries(counts)) {
+    if (!folderMap[fid]) continue;
+    folderMap[fid].directFileCount = stat.count;
+    folderMap[fid].directBytes = stat.bytes;
+  }
+
+  return finalizeCountsFromFolderMap({
+    folderMap,
+    otherRootFolders,
+    excluded: excludedFolders + excludedFiles,
     existingStats,
     now,
     scannerVersion,
   });
-  res.summary.excluded += excluded;
-  return res;
 }
 
 function recomputeRecursiveFolderCounts(folderMap) {
@@ -984,6 +1154,10 @@ module.exports = {
   extractTechnicalMetadata,
   assertPublicStatsSafe,
   computeFolderMap,
+  buildScopedFolderTree,
+  buildParentBatchQuery,
+  accumulateBatchFileCounts,
+  finalizeCountsFromFolderMap,
   computeCountsResult,
   computeCountsFromBulkListing,
   computeDuplicateGroups,

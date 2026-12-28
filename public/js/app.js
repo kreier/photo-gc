@@ -1,11 +1,11 @@
 /**
- * photo-gc v1.1.4 Main Zero-Build ES Module Application
+ * photo-gc v1.1.5 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.4";
+import { CatalogClient } from "./catalog.js?v=1.1.5";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -22,8 +22,8 @@ import {
   parseTagList,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.4";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.4";
+} from "./curation.js?v=1.1.5";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.5";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -560,7 +560,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderProgressCard(null);
   }
 
-  async function triggerScanRequest(mode) {
+  async function triggerScanRequest(mode, options = {}) {
     if (!state.authorized || state.scanInFlight) return;
     const rootId = state.activeScanRootId || state.roots[0]?.rootId || "primary";
     state.scanInFlight = true;
@@ -593,25 +593,90 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (mode === "counts") {
       hideScanNotice();
+      let stopRequested = false;
+      let batchNum = 0;
+      let firstBatch = true;
+      let lastRes = null;
+      const countsStartMs = Date.now();
+      const resetFirst = Boolean(options.reset);
+
       renderProgressCard({
         mode: "counts",
-        progress: { percent: 3, message: `Starting count scan for root '${rootId}'…` },
+        progress: { percent: 3, message: `Starting resumable count scan for root '${rootId}'…` },
       });
       try {
-        const res = await catalog.refreshFolderCounts(rootId);
-        if (res.stats) state.stats = res.stats;
-        state.folders = [];
-        updateReviewBadge();
-        const s = res.summary || {};
-        const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
-        showScanNotice(
-          `<span><strong>Counts updated (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.totalFolders || 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes || 0))}</span>`,
-          "ok"
-        );
-        await loadPublicDashboard();
-        await switchTab(state.activeTab);
+        while (!stopRequested) {
+          batchNum += 1;
+          const res = await catalog.refreshFolderCounts(rootId, {
+            reset: firstBatch && resetFirst,
+          });
+          firstBatch = false;
+          lastRes = res;
+
+          if (res.status === "paused" || res.canResume) {
+            const s = res.summary || {};
+            const done = Number(s.foldersDone || 0);
+            const total = Number(s.foldersTotal || 0);
+            const left = Number(s.foldersRemaining || 0);
+            const files = Number(s.totalFiles || 0);
+            showScanNotice(
+              `<span><strong>Count scan continuing</strong> · Batch #${batchNum} saved (${done.toLocaleString()}/${total.toLocaleString()} folders, ${left.toLocaleString()} left, ${files.toLocaleString()} files)</span>` +
+                `<button type="button" id="btnStopCounts" class="secondary icon-btn">Stop after batch</button>`,
+              "warn"
+            );
+            const stopBtn = document.getElementById("btnStopCounts");
+            if (stopBtn) {
+              stopBtn.addEventListener("click", () => {
+                stopRequested = true;
+                stopBtn.disabled = true;
+                stopBtn.textContent = "Stopping…";
+              });
+            }
+            continue;
+          }
+          break;
+        }
+
+        const totalSecs = ((Date.now() - countsStartMs) / 1000).toFixed(1);
+        if (stopRequested && lastRes && (lastRes.status === "paused" || lastRes.canResume)) {
+          const s = lastRes.summary || {};
+          showScanNotice(
+            `<span><strong>Count scan paused &amp; saved</strong> (${esc(totalSecs)}s) · ${Number(s.foldersDone || 0).toLocaleString()}/${Number(s.foldersTotal || 0).toLocaleString()} folders (${Number(s.foldersRemaining || 0).toLocaleString()} left)</span>` +
+              `<button type="button" id="btnResumeCounts" class="icon-btn">Resume Counts</button>` +
+              `<button type="button" id="btnResetCounts" class="secondary icon-btn">Start Fresh</button>`,
+            "warn"
+          );
+          document
+            .getElementById("btnResumeCounts")
+            ?.addEventListener("click", () => triggerScanRequest("counts"));
+          document
+            .getElementById("btnResetCounts")
+            ?.addEventListener("click", () => triggerScanRequest("counts", { reset: true }));
+        } else if (lastRes) {
+          if (lastRes.stats) state.stats = lastRes.stats;
+          state.folders = [];
+          updateReviewBadge();
+          const s = lastRes.summary || {};
+          showScanNotice(
+            `<span><strong>Counts updated (${esc(rootId)})</strong> in ${esc(totalSecs)}s · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.totalFolders || 0).toLocaleString()} folders · ${esc(formatBytes(s.totalBytes || 0))}</span>`,
+            "ok"
+          );
+          await loadPublicDashboard();
+          await switchTab(state.activeTab);
+        }
       } catch (err) {
-        showScanNotice(`<span>Count scan failed: ${esc(err.message)}</span>`, "err");
+        showScanNotice(
+          `<span>Count scan stopped: ${esc(err.message)} — progress was saved if a batch finished.</span>` +
+            `<button type="button" id="btnResumeCounts" class="icon-btn">Resume Counts</button>` +
+            `<button type="button" id="btnResetCounts" class="secondary icon-btn">Start Fresh</button>`,
+          "err"
+        );
+        document
+          .getElementById("btnResumeCounts")
+          ?.addEventListener("click", () => triggerScanRequest("counts"));
+        document
+          .getElementById("btnResetCounts")
+          ?.addEventListener("click", () => triggerScanRequest("counts", { reset: true }));
       } finally {
         state.scanInFlight = false;
         renderProgressCard(null);

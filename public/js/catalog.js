@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.4";
+} from "./curation.js?v=1.1.5";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -211,12 +211,17 @@ export class CatalogClient {
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   }
 
-  async refreshFolderCounts(rootId = "primary") {
+  async refreshFolderCounts(rootId = "primary", options = {}) {
     if (!this.functions) {
       throw new Error("Firebase Functions SDK is not loaded.");
     }
-    const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 300000 });
-    const res = await fn({ rootId });
+    const fn = this.functions.httpsCallable("refreshFolderCounts", { timeout: 540000 });
+    const payload = { rootId };
+    if (options.reset) payload.reset = true;
+    if (options.maxSeconds) payload.maxSeconds = options.maxSeconds;
+    if (options.batchSize) payload.batchSize = options.batchSize;
+    if (options.concurrency) payload.concurrency = options.concurrency;
+    const res = await fn(payload);
     return res && res.data ? res.data : {};
   }
 

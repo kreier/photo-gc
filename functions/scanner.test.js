@@ -8,6 +8,10 @@ const {
   extractTechnicalMetadata,
   assertPublicStatsSafe,
   computeCountsResult,
+  buildScopedFolderTree,
+  buildParentBatchQuery,
+  accumulateBatchFileCounts,
+  finalizeCountsFromFolderMap,
   computeCountsFromBulkListing,
   computeDuplicateGroups,
   computeFullPublicStats,
@@ -430,5 +434,92 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v22");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v23");
+});
+
+test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
+  const allFolders = [
+    { id: "lib", name: "library", parents: ["pgc"] },
+    { id: "lib_2025", name: "2025", parents: ["lib"] },
+    { id: "raw", name: "raw", parents: ["pgc"] },
+    { id: "q", name: "_quarantine", parents: ["pgc"] },
+    { id: "ea", name: "@eaDir", parents: ["pgc"] },
+    { id: "outside", name: "OtherDriveFolder", parents: ["elsewhere"] },
+  ];
+
+  const { folderMap, excludedFolders } = buildScopedFolderTree({
+    rootFolderId: "pgc",
+    scanRootId: "primary",
+    rootRole: "staging",
+    allFolders,
+    now: "2026-12-28T22:40:00.000Z",
+  });
+
+  // Excludes _quarantine and @eaDir, ignores unrelated outside folder
+  assert.equal(excludedFolders, 2);
+  assert.deepEqual(Object.keys(folderMap).sort(), ["lib", "lib_2025", "pgc", "raw"]);
+  assert.equal(folderMap.lib.rootRole, "canonical");
+  assert.equal(folderMap.lib_2025.rootRole, "canonical");
+  assert.equal(folderMap.raw.rootRole, "staging");
+
+  // Parent batch query wraps OR clauses safely and filters out folders + trash
+  const q = buildParentBatchQuery(["lib", "lib_2025"]);
+  assert.equal(
+    q,
+    "('lib' in parents or 'lib_2025' in parents) and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+  );
+
+  // Batch 1 counts canonical folders, handles multi-parent file once, and skips .DS_Store / trashed
+  const batch1 = accumulateBatchFileCounts({
+    batchFolderIds: ["lib", "lib_2025"],
+    files: [
+      { name: "a.jpg", parents: ["outside", "lib_2025"], size: "1500" },
+      { name: "b.jpg", parents: ["lib", "lib_2025"], size: "2500" },
+      { name: ".DS_Store", parents: ["lib_2025"], size: "64" },
+      { name: "trash.jpg", parents: ["lib_2025"], size: "9999", trashed: true },
+      { name: "raw_ignored.jpg", parents: ["raw"], size: "4000" },
+    ],
+    folderMap,
+  });
+  assert.equal(batch1.excluded, 1);
+  assert.equal(batch1.fileCount, 2);
+  assert.deepEqual(batch1.counts.lib, { count: 1, bytes: 2500 });
+  assert.deepEqual(batch1.counts.lib_2025, { count: 1, bytes: 1500 });
+
+  // Simulate resuming in Batch 2 for remaining folders
+  const batch2 = accumulateBatchFileCounts({
+    batchFolderIds: ["pgc", "raw"],
+    files: [{ name: "r1.dng", parents: ["raw"], size: "4000" }],
+    folderMap,
+  });
+
+  // Apply counts idempotently (re-applying batch1 overwrites, never double-counts)
+  for (const [fid, st] of Object.entries(Object.assign({}, batch1.counts, batch1.counts, batch2.counts))) {
+    folderMap[fid].directFileCount = st.count;
+    folderMap[fid].directBytes = st.bytes;
+  }
+
+  const { statsLibrary, summary } = finalizeCountsFromFolderMap({
+    folderMap,
+    excluded: excludedFolders + batch1.excluded + batch2.excluded,
+    existingStats: { byYear: { "2025": 2 }, lastFullScanAt: "2026-12-20T00:00:00.000Z" },
+    now: "2026-12-28T22:45:00.000Z",
+    scannerVersion: "1.1.5-fn",
+  });
+
+  assertPublicStatsSafe(statsLibrary);
+  assert.equal(summary.totalFiles, 3);
+  assert.equal(summary.totalBytes, 8000);
+  assert.equal(summary.excluded, 3);
+  assert.equal(folderMap.lib.totalFileCount, 2);
+  assert.equal(folderMap.pgc.totalFileCount, 3);
+  assert.equal(folderMap.pgc.totalBytes, 8000);
+  // Canonical-first public stats (ADR-0008): primary reflects canonical library/ (2 files, 4000 bytes)
+  assert.equal(statsLibrary.totalFiles, 2);
+  assert.equal(statsLibrary.canonicalFiles, 2);
+  assert.equal(statsLibrary.stagingFiles, 1);
+  assert.equal(statsLibrary.totalBytes, 4000);
+  assert.equal(statsLibrary.totalFolders, 2);
+  assert.equal(statsLibrary.byYear["2025"], 2);
+  assert.equal(statsLibrary.lastFullScanAt, "2026-12-20T00:00:00.000Z");
 });

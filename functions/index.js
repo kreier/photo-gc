@@ -29,7 +29,10 @@ const {
   classifyDriveItem,
   extractTechnicalMetadata,
   computeFolderMap,
-  computeCountsFromBulkListing,
+  buildScopedFolderTree,
+  buildParentBatchQuery,
+  accumulateBatchFileCounts,
+  finalizeCountsFromFolderMap,
   computeDuplicateGroups,
   computeFolderFingerprint,
   buildFolderDirectSummary,
@@ -305,8 +308,10 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "1.1.0-fn";
+const FUNCTION_SCANNER_VERSION = "1.1.5-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
+const COUNT_CHECKPOINT_INLINE_LIMIT = 8000;
+const COUNT_CHECKPOINT_CHUNK_SIZE = 5000;
 
 function makeRunId(prefix) {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
@@ -479,12 +484,63 @@ async function supersedeStaleRequests(modes, runId, now) {
   }
 }
 
-async function listAllByQuery(drive, query, fields, { onPage } = {}) {
+function isRetryableDriveError(err) {
+  const status = Number(
+    (err && (err.code || err.status || (err.response && err.response.status))) || 0
+  );
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String((err && err.message) || "").toLowerCase();
+  if (
+    status === 403 &&
+    (msg.includes("ratelimit") ||
+      msg.includes("rate limit") ||
+      msg.includes("quota") ||
+      msg.includes("user rate"))
+  ) {
+    return true;
+  }
+  return (
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("socket hang up") ||
+    msg.includes("internal error") ||
+    msg.includes("backend error")
+  );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function listDrivePageWithRetry(drive, params, maxRetries = 4) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await drive.files.list(params);
+    } catch (err) {
+      if (attempt >= maxRetries || !isRetryableDriveError(err)) {
+        throw err;
+      }
+      const delayMs = 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+      attempt += 1;
+      await sleep(delayMs);
+    }
+  }
+}
+
+async function listAllByQuery(drive, query, fields, { onPage, abortAtMs } = {}) {
   const results = [];
   let pageToken = null;
   let pages = 0;
   do {
-    const resp = await drive.files.list({
+    if (abortAtMs && Date.now() >= abortAtMs) {
+      const err = new Error("Batch soft-deadline reached");
+      err.code = "BATCH_SOFT_ABORT";
+      throw err;
+    }
+    const resp = await listDrivePageWithRetry(drive, {
       q: query,
       pageSize: 1000,
       fields: `nextPageToken,files(${fields})`,
@@ -503,27 +559,136 @@ async function listAllByQuery(drive, query, fields, { onPage } = {}) {
   return results;
 }
 
+async function readCountPendingIds(checkpointRef, checkpointData) {
+  if (!checkpointData) return [];
+  if (Array.isArray(checkpointData.pendingFolderIds)) {
+    return checkpointData.pendingFolderIds.map(String);
+  }
+  const chunkCount = Number(checkpointData.pendingChunkCount || 0);
+  if (chunkCount <= 0) return [];
+  const ids = [];
+  const snap = await checkpointRef.collection("chunks").get();
+  const docs = snap.docs.slice().sort((a, b) => Number(a.id) - Number(b.id));
+  for (const d of docs) {
+    const arr = (d.data() || {}).ids;
+    if (Array.isArray(arr)) {
+      for (const id of arr) ids.push(String(id));
+    }
+  }
+  return ids;
+}
+
+async function deleteCountCheckpointChunks(checkpointRef) {
+  const snap = await checkpointRef.collection("chunks").get();
+  if (snap.empty) return;
+  const ops = snap.docs.map((d) => ({ path: d.ref.path, data: null }));
+  await commitBatchedWrites(ops);
+}
+
+async function writeCountCheckpoint(checkpointRef, meta, pendingFolderIds) {
+  const ids = Array.isArray(pendingFolderIds) ? pendingFolderIds : [];
+  if (ids.length <= COUNT_CHECKPOINT_INLINE_LIMIT) {
+    const prevChunkCount = Number(meta.prevChunkCount || 0);
+    const payload = Object.assign({}, meta, {
+      pendingFolderIds: ids,
+      pendingChunkCount: 0,
+      pendingCount: ids.length,
+    });
+    delete payload.prevChunkCount;
+    await checkpointRef.set(payload, { merge: true });
+    if (prevChunkCount > 0) {
+      await deleteCountCheckpointChunks(checkpointRef).catch(() => {});
+    }
+    return 0;
+  }
+
+  const chunkOps = [];
+  let chunkCount = 0;
+  for (let i = 0; i < ids.length; i += COUNT_CHECKPOINT_CHUNK_SIZE) {
+    chunkOps.push({
+      path: `${checkpointRef.path}/chunks/${chunkCount}`,
+      data: { ids: ids.slice(i, i + COUNT_CHECKPOINT_CHUNK_SIZE) },
+    });
+    chunkCount += 1;
+  }
+  await commitBatchedWrites(chunkOps);
+  const payload = Object.assign({}, meta, {
+    pendingFolderIds: null,
+    pendingChunkCount: chunkCount,
+    pendingCount: ids.length,
+  });
+  delete payload.prevChunkCount;
+  await checkpointRef.set(payload, { merge: true });
+  return chunkCount;
+}
+
+async function markStaleCountRuns(rootId) {
+  try {
+    const snap = await db.collection("scanRuns").where("status", "==", "running").limit(10).get();
+    if (snap.empty) return;
+    const cutoffMs = Date.now() - 10 * 60 * 1000;
+    const nowIso = new Date().toISOString();
+    const ops = [];
+    for (const d of snap.docs) {
+      const data = d.data() || {};
+      if (data.mode !== "counts" || data.rootId !== rootId) continue;
+      const updatedMs = Date.parse(data.updatedAt || data.startedAt || "");
+      if (Number.isNaN(updatedMs) || updatedMs < cutoffMs) {
+        ops.push({
+          path: `scanRuns/${d.id}`,
+          data: {
+            status: "failed",
+            completedAt: nowIso,
+            updatedAt: nowIso,
+            progress: {
+              phase: "failed",
+              percent: Number(data.progress && data.progress.percent) || 0,
+              message: "Marked stale after unexpected timeout",
+              updatedAt: nowIso,
+            },
+          },
+          merge: true,
+        });
+      }
+    }
+    if (ops.length) await commitBatchedWrites(ops);
+  } catch (err) {
+    logger.warn("Could not clean up stale count runs", { error: err && err.message });
+  }
+}
+
 /**
- * Fast native folder & file count scan using bulk paged Drive queries:
- * ~ceil(folders/1000) + ceil(files/1000) API calls (~72 calls for 1,458 folders / 67k files)
- * instead of 1,458+ sequential per-folder calls, while still strictly scoped to `rootFolderId`.
- * Streams throttled live progress updates to `scanRuns/{runId}` so the UI progress bar moves in real time.
+ * Resumable, parallel folder & file count scan:
+ * - Phase 1 lists all folders (~7 pages for ~2,882 folders), scopes via BFS to `rootFolderId`,
+ *   and saves only new/changed folder skeleton docs + a checkpoint in `syncState/counts_{rootId}`.
+ * - Phase 2 queries files in parallel batches of `batchSize` parent folders (`'id' in parents or ...`)
+ *   using only `parents,name,size` (O(folders) RAM, never holding 100k+ files in memory),
+ *   flushing completed folder counts periodically and pausing cleanly before `maxSeconds`
+ *   (well inside `timeoutSeconds: 540`) so restarts always continue with zero double-counting.
+ * - Phase 3 rolls up recursive folder totals, writes `stats/library`, and clears the checkpoint.
  */
 exports.refreshFolderCounts = onCall(
   {
     region: "us-west1",
     serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
     memory: "512MiB",
-    timeoutSeconds: 300,
+    timeoutSeconds: 540,
     maxInstances: 2,
   },
   async (request) => {
     assertAuthorized(request);
     const startedMs = Date.now();
-    const root = await resolveScanRoot(request.data && request.data.rootId);
+    const reqData = request.data || {};
+    const reset = Boolean(reqData.reset || reqData.resetCheckpoint);
+    const maxSeconds = Math.min(Math.max(30, Number(reqData.maxSeconds) || 240), 480);
+    const batchSize = Math.min(Math.max(1, Number(reqData.batchSize) || 30), 100);
+    const concurrency = Math.min(Math.max(1, Number(reqData.concurrency) || 6), 10);
+
+    const root = await resolveScanRoot(reqData.rootId);
     const runId = makeRunId("cnt");
     const startedAt = new Date().toISOString();
     const runRef = db.collection("scanRuns").doc(runId);
+    const checkpointRef = db.collection("syncState").doc(`counts_${root.rootId}`);
 
     const writeRunProgress = async (status, progress, extra = {}) => {
       await runRef.set(
@@ -546,116 +711,461 @@ exports.refreshFolderCounts = onCall(
     };
 
     try {
+      await markStaleCountRuns(root.rootId);
       await writeRunProgress("running", {
         phase: "loading",
-        percent: 3,
-        message: `Starting count scan for root '${root.rootId}'…`,
+        percent: 2,
+        message: `Starting resumable count scan for root '${root.rootId}'…`,
       });
 
-      const drive = await getDriveClient();
-      const [statsSnap, existingFoldersSnap] = await Promise.all([
+      const excludePatterns =
+        Array.isArray(root.config.excludePatterns) && root.config.excludePatterns.length
+          ? root.config.excludePatterns
+          : DEFAULT_EXCLUDE_PATTERNS;
+
+      const [drive, statsSnap, existingFoldersSnap, checkpointSnap] = await Promise.all([
+        getDriveClient(),
         db.collection("stats").doc("library").get(),
-        db
-          .collection("folders")
-          .select("scanRootId", "rootRole", "directFileCount", "directBytes")
-          .get(),
+        db.collection("folders").get(),
+        checkpointRef.get(),
       ]);
+
       const existingStats = statsSnap.exists ? statsSnap.data() || {} : {};
+      const existingFoldersById = {};
       const otherRootFolders = {};
       for (const fDoc of existingFoldersSnap.docs) {
-        const fd = fDoc.data() || {};
+        const fd = Object.assign({ folderId: fDoc.id }, fDoc.data() || {});
         if (fd.scanRootId && fd.scanRootId !== root.rootId) {
           otherRootFolders[fDoc.id] = fd;
+        } else {
+          existingFoldersById[fDoc.id] = fd;
         }
       }
 
-      const estFolders = Math.max(Number(existingStats.totalFolders) || 1500, 100);
-      const estFiles = Math.max(Number(existingStats.totalFiles) || 10000, 1000);
-      let foldersListed = 0;
-      let filesListed = 0;
+      const cpData = checkpointSnap.exists ? checkpointSnap.data() || {} : null;
+      let folderMap = {};
+      let pendingFolderIds = [];
+      let totalFolders = 0;
+      let excludedFolders = 0;
+      let excludedFiles = 0;
+      let pagesFetched = 0;
       let folderPages = 0;
-      let filePages = 0;
-      let lastProgressWriteMs = 0;
+      let resumed = false;
+      let activeChunkCount = cpData ? Number(cpData.pendingChunkCount || 0) : 0;
 
-      const emitListingProgress = async (force = false) => {
-        const nowMs = Date.now();
-        if (!force && nowMs - lastProgressWriteMs < 1200) return;
-        lastProgressWriteMs = nowMs;
-        const folderFrac = Math.min(1, foldersListed / estFolders);
-        const fileFrac = Math.min(1, filesListed / estFiles);
-        const pct = Math.min(76, Math.max(6, Math.round(6 + (folderFrac * 0.15 + fileFrac * 0.85) * 70)));
-        await writeRunProgress("running", {
-          phase: "listing",
-          percent: pct,
-          foldersListed,
-          filesListed,
-          pages: folderPages + filePages,
-          message: `Listing Drive… ${foldersListed.toLocaleString()} folders (${folderPages}p) · ${filesListed.toLocaleString()} files (${filePages}p)`,
-        }).catch(() => {});
-      };
+      if (
+        !reset &&
+        cpData &&
+        cpData.phase === "files" &&
+        cpData.rootFolderId === root.driveFolderId
+      ) {
+        const savedPending = await readCountPendingIds(checkpointRef, cpData);
+        const missingMeta = savedPending.some((id) => !existingFoldersById[id]);
+        if (savedPending.length > 0 && !missingMeta) {
+          resumed = true;
+          folderMap = existingFoldersById;
+          pendingFolderIds = savedPending;
+          totalFolders = Math.max(Number(cpData.totalFolders) || 0, Object.keys(folderMap).length);
+          excludedFolders = Number(cpData.excludedFolders || 0);
+          excludedFiles = Number(cpData.excludedFiles || 0);
+          pagesFetched = Number(cpData.pagesFetched || 0);
+          folderPages = Number(cpData.folderPages || 0);
+        }
+      }
 
-      await emitListingProgress(true);
-
-      // Bulk-list folders (~2 calls) and non-folders (~70 calls) in parallel.
-      const [allFolders, allFiles] = await Promise.all([
-        listAllByQuery(
+      if (!resumed) {
+        let lastFolderProgressMs = 0;
+        let foldersListed = 0;
+        const allFolders = await listAllByQuery(
           drive,
           `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
-          "id,name,parents,trashed",
+          "id,name,parents",
           {
             onPage: async ({ pages, count }) => {
               folderPages = pages;
               foldersListed = count;
-              await emitListingProgress(false);
+              const nowMs = Date.now();
+              if (nowMs - lastFolderProgressMs >= 1000 || pages === 1) {
+                lastFolderProgressMs = nowMs;
+                const pct = Math.min(10, 3 + pages);
+                await writeRunProgress("running", {
+                  phase: "folders",
+                  percent: pct,
+                  foldersListed,
+                  pages: folderPages,
+                  message: `Listing folders… ${foldersListed.toLocaleString()} (${folderPages}p)`,
+                }).catch(() => {});
+              }
             },
           }
-        ),
-        listAllByQuery(
-          drive,
-          `mimeType != '${GOOGLE_FOLDER_MIME}' and trashed = false`,
-          "id,name,parents,size,trashed",
-          {
-            onPage: async ({ pages, count }) => {
-              filePages = pages;
-              filesListed = count;
-              await emitListingProgress(false);
-            },
-          }
-        ),
-      ]);
+        );
 
+        const nowSkeleton = new Date().toISOString();
+        const built = buildScopedFolderTree({
+          rootFolderId: root.driveFolderId,
+          scanRootId: root.rootId,
+          rootRole: root.role,
+          allFolders,
+          excludePatterns,
+          now: nowSkeleton,
+        });
+        folderMap = built.folderMap;
+        excludedFolders = built.excludedFolders;
+        totalFolders = Object.keys(folderMap).length;
+        pendingFolderIds = Object.keys(folderMap);
+        pagesFetched = folderPages;
+
+        // Persist ONLY new or renamed/moved folder metadata so any future resume has exact relPaths.
+        const skeletonOps = [];
+        for (const [fid, fDoc] of Object.entries(folderMap)) {
+          const prev = existingFoldersById[fid];
+          if (
+            !prev ||
+            prev.scanRootId !== fDoc.scanRootId ||
+            prev.rootRole !== fDoc.rootRole ||
+            prev.name !== fDoc.name ||
+            prev.parentId !== fDoc.parentId ||
+            prev.relPath !== fDoc.relPath
+          ) {
+            skeletonOps.push({
+              path: `folders/${fid}`,
+              data: {
+                folderId: fDoc.folderId,
+                scanRootId: fDoc.scanRootId,
+                rootRole: fDoc.rootRole,
+                name: fDoc.name,
+                parentId: fDoc.parentId,
+                relPath: fDoc.relPath,
+              },
+              merge: true,
+            });
+          }
+        }
+        if (skeletonOps.length) {
+          await commitBatchedWrites(skeletonOps);
+        }
+
+        activeChunkCount = await writeCountCheckpoint(
+          checkpointRef,
+          {
+            rootId: root.rootId,
+            rootFolderId: root.driveFolderId,
+            phase: "files",
+            totalFolders,
+            excludedFolders,
+            excludedFiles: 0,
+            pagesFetched,
+            folderPages,
+            lastRunId: runId,
+            startedAt,
+            updatedAt: nowSkeleton,
+            prevChunkCount: activeChunkCount,
+          },
+          pendingFolderIds
+        );
+      }
+
+      // Compute exact starting counts from already-completed folders (zero double-counting on resume).
+      const pendingSet = new Set(pendingFolderIds);
+      let doneFolderCount = 0;
+      let filesCounted = 0;
+      let bytesCounted = 0;
+      for (const [fid, fDoc] of Object.entries(folderMap)) {
+        if (!pendingSet.has(fid)) {
+          doneFolderCount += 1;
+          filesCounted += Number(fDoc.directFileCount || 0);
+          bytesCounted += Number(fDoc.directBytes || 0);
+        }
+      }
+      totalFolders = Math.max(totalFolders, doneFolderCount + pendingSet.size);
+
+      const dirtyFolderIds = new Set();
+      const pendingCheckpointSet = new Set(pendingFolderIds);
+      let flushChain = Promise.resolve();
+      let lastCheckpointMs = Date.now();
+      let lastProgressWriteMs = 0;
+      let paused = false;
+      let batchError = null;
+      let batchesDoneThisRun = 0;
+
+      const emitFileProgress = async (force = false) => {
+        const nowMs = Date.now();
+        if (!force && nowMs - lastProgressWriteMs < 1200) return;
+        lastProgressWriteMs = nowMs;
+        const frac = totalFolders > 0 ? Math.min(1, doneFolderCount / totalFolders) : 1;
+        const pct = Math.min(84, Math.max(10, Math.round(10 + frac * 74)));
+        const resumeTag = resumed ? " (resumed)" : "";
+        await writeRunProgress("running", {
+          phase: "files",
+          percent: pct,
+          foldersDone: doneFolderCount,
+          foldersTotal: totalFolders,
+          foldersRemaining: pendingSet.size,
+          filesListed: filesCounted,
+          pages: pagesFetched,
+          message: `Counting files${resumeTag}… ${doneFolderCount.toLocaleString()}/${totalFolders.toLocaleString()} folders · ${filesCounted.toLocaleString()} files (${pagesFetched}p)`,
+        }).catch(() => {});
+      };
+
+      const flushCheckpoint = () => {
+        flushChain = flushChain.then(async () => {
+          const idsToWrite = Array.from(dirtyFolderIds);
+          if (!idsToWrite.length) return;
+          const nowFlush = new Date().toISOString();
+          const ops = idsToWrite.map((fid) => {
+            const f = folderMap[fid];
+            return {
+              path: `folders/${fid}`,
+              data: {
+                folderId: fid,
+                scanRootId: f.scanRootId || root.rootId,
+                rootRole: f.rootRole || root.role,
+                name: f.name || "",
+                parentId: f.parentId || "",
+                relPath: f.relPath || "",
+                directFileCount: Number(f.directFileCount || 0),
+                directBytes: Number(f.directBytes || 0),
+                countsRunId: runId,
+              },
+              merge: true,
+            };
+          });
+          // Write folder counts FIRST, then advance pendingCheckpointSet (strict crash-safe order).
+          await commitBatchedWrites(ops);
+          for (const fid of idsToWrite) {
+            dirtyFolderIds.delete(fid);
+            pendingCheckpointSet.delete(fid);
+          }
+          activeChunkCount = await writeCountCheckpoint(
+            checkpointRef,
+            {
+              rootId: root.rootId,
+              rootFolderId: root.driveFolderId,
+              phase: "files",
+              totalFolders,
+              excludedFolders,
+              excludedFiles,
+              pagesFetched,
+              folderPages,
+              lastRunId: runId,
+              updatedAt: nowFlush,
+              prevChunkCount: activeChunkCount,
+            },
+            Array.from(pendingCheckpointSet)
+          );
+          lastCheckpointMs = Date.now();
+        });
+        return flushChain;
+      };
+
+      await emitFileProgress(true);
+
+      // Partition remaining folders into batches and process concurrently.
+      const batches = [];
+      for (let i = 0; i < pendingFolderIds.length; i += batchSize) {
+        batches.push(pendingFolderIds.slice(i, i + batchSize));
+      }
+
+      let nextBatchIdx = 0;
+      const workerCount = Math.min(concurrency, Math.max(1, batches.length));
+      const softAbortMs = startedMs + (maxSeconds + 45) * 1000;
+
+      const workers = Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          if (batchError) return;
+          if ((Date.now() - startedMs) / 1000 >= maxSeconds) {
+            paused = true;
+            return;
+          }
+          const idx = nextBatchIdx++;
+          if (idx >= batches.length) return;
+          const batch = batches[idx];
+          const query = buildParentBatchQuery(batch);
+          if (!query) continue;
+
+          let files;
+          try {
+            let lastBatchPages = 0;
+            files = await listAllByQuery(drive, query, "parents,name,size", {
+              abortAtMs: softAbortMs,
+              onPage: async () => {
+                pagesFetched += 1;
+                lastBatchPages += 1;
+                if (lastBatchPages % 2 === 0) {
+                  await emitFileProgress(false);
+                }
+              },
+            });
+          } catch (err) {
+            if (err && err.code === "BATCH_SOFT_ABORT") {
+              paused = true;
+              return;
+            }
+            batchError = err;
+            return;
+          }
+
+          const { counts, excluded: batchExcluded, fileCount } = accumulateBatchFileCounts({
+            batchFolderIds: batch,
+            files,
+            folderMap,
+            excludePatterns,
+          });
+
+          excludedFiles += batchExcluded;
+          filesCounted += fileCount;
+          batchesDoneThisRun += 1;
+
+          for (const fid of batch) {
+            const stat = counts[fid] || { count: 0, bytes: 0 };
+            if (!folderMap[fid]) continue;
+            folderMap[fid].directFileCount = stat.count;
+            folderMap[fid].directBytes = stat.bytes;
+            bytesCounted += stat.bytes;
+            dirtyFolderIds.add(fid);
+            if (pendingSet.delete(fid)) {
+              doneFolderCount += 1;
+            }
+          }
+
+          await emitFileProgress(false);
+          if (Date.now() - lastCheckpointMs >= 25000) {
+            await flushCheckpoint();
+          }
+        }
+      });
+
+      await Promise.all(workers);
+      await flushCheckpoint();
+
+      if (batchError) {
+        const msg = batchError && batchError.message ? batchError.message : String(batchError);
+        const remaining = pendingSet.size;
+        logger.error("refreshFolderCounts batch failed (checkpoint saved)", {
+          runId,
+          remaining,
+          error: msg,
+        });
+        await writeRunProgress(
+          "failed",
+          {
+            phase: "failed",
+            percent: totalFolders > 0 ? Math.min(84, Math.round(10 + (doneFolderCount / totalFolders) * 74)) : 0,
+            foldersDone: doneFolderCount,
+            foldersTotal: totalFolders,
+            foldersRemaining: remaining,
+            filesListed: filesCounted,
+            message: `Saved ${doneFolderCount.toLocaleString()}/${totalFolders.toLocaleString()} folders (${remaining.toLocaleString()} left) — ${msg.slice(0, 220)}`,
+          },
+          {
+            completedAt: new Date().toISOString(),
+            errors: [{ error: msg.slice(0, 500) }],
+            summary: {
+              resumed,
+              foldersDone: doneFolderCount,
+              foldersTotal: totalFolders,
+              foldersRemaining: remaining,
+              filesCounted,
+              bytesCounted,
+              pagesFetched,
+              batchesDoneThisRun,
+            },
+          }
+        ).catch(() => {});
+        throw new HttpsError(
+          "unavailable",
+          `Count scan interrupted after saving ${doneFolderCount.toLocaleString()}/${totalFolders.toLocaleString()} folders (${remaining.toLocaleString()} left): ${msg.slice(0, 180)}`
+        );
+      }
+
+      if (paused || pendingSet.size > 0) {
+        const remaining = pendingSet.size;
+        const pct = totalFolders > 0 ? Math.min(84, Math.round(10 + (doneFolderCount / totalFolders) * 74)) : 10;
+        const summary = {
+          resumed,
+          paused: true,
+          canResume: true,
+          foldersDone: doneFolderCount,
+          foldersTotal: totalFolders,
+          foldersRemaining: remaining,
+          totalFiles: filesCounted,
+          totalBytes: bytesCounted,
+          excluded: excludedFolders + excludedFiles,
+          pagesFetched,
+          batchesDoneThisRun,
+        };
+        await writeRunProgress(
+          "paused",
+          {
+            phase: "paused",
+            percent: pct,
+            foldersDone: doneFolderCount,
+            foldersTotal: totalFolders,
+            foldersRemaining: remaining,
+            filesListed: filesCounted,
+            pages: pagesFetched,
+            message: `Paused & saved · ${doneFolderCount.toLocaleString()}/${totalFolders.toLocaleString()} folders (${remaining.toLocaleString()} left) · ${filesCounted.toLocaleString()} files counted`,
+          },
+          { summary, errors: [] }
+        );
+        return {
+          runId,
+          status: "paused",
+          canResume: true,
+          summary,
+          elapsedMs: Date.now() - startedMs,
+        };
+      }
+
+      // Phase 3: all folders counted — compute recursive rollups and commit stats/library.
       await writeRunProgress("running", {
         phase: "aggregating",
-        percent: 79,
-        foldersListed,
-        filesListed,
-        message: `Building folder tree from ${allFolders.length.toLocaleString()} folders & ${allFiles.length.toLocaleString()} files…`,
+        percent: 85,
+        foldersDone: totalFolders,
+        foldersTotal: totalFolders,
+        filesListed: filesCounted,
+        pages: pagesFetched,
+        message: `Rolling up ${totalFolders.toLocaleString()} folders & ${filesCounted.toLocaleString()} files…`,
       }).catch(() => {});
 
-      const excludePatterns = Array.isArray(root.config.excludePatterns) && root.config.excludePatterns.length
-        ? root.config.excludePatterns
-        : DEFAULT_EXCLUDE_PATTERNS;
-
+      const freshStatsSnap = await db.collection("stats").doc("library").get();
+      const latestStats = freshStatsSnap.exists ? freshStatsSnap.data() || {} : existingStats;
       const now = new Date().toISOString();
-      const { folderMap, statsLibrary, summary } = computeCountsFromBulkListing({
-        rootFolderId: root.driveFolderId,
-        scanRootId: root.rootId,
-        rootRole: root.role,
+      const { folderMap: finalMap, statsLibrary, summary } = finalizeCountsFromFolderMap({
+        folderMap,
         otherRootFolders,
-        allFolders,
-        allFiles,
-        excludePatterns,
-        existingStats,
+        excluded: excludedFolders + excludedFiles,
+        existingStats: latestStats,
         now,
         scannerVersion: FUNCTION_SCANNER_VERSION,
       });
 
-      const scanStatus = "completed";
-      const fullSummary = Object.assign({}, summary, { errors: 0 });
+      const fullSummary = Object.assign({}, summary, {
+        resumed,
+        pagesFetched,
+        batchesDoneThisRun,
+        errors: 0,
+      });
 
       const ops = [];
-      for (const [folderId, folderDoc] of Object.entries(folderMap)) {
-        ops.push({ path: `folders/${folderId}`, data: folderDoc, merge: true });
+      for (const [folderId, folderDoc] of Object.entries(finalMap)) {
+        ops.push({
+          path: `folders/${folderId}`,
+          data: {
+            folderId: folderDoc.folderId,
+            scanRootId: folderDoc.scanRootId || root.rootId,
+            rootRole: folderDoc.rootRole || root.role,
+            name: folderDoc.name || "",
+            parentId: folderDoc.parentId || "",
+            relPath: folderDoc.relPath || "",
+            directFileCount: Number(folderDoc.directFileCount || 0),
+            directBytes: Number(folderDoc.directBytes || 0),
+            totalFileCount: Number(folderDoc.totalFileCount || 0),
+            totalBytes: Number(folderDoc.totalBytes || 0),
+            lastSyncedAt: now,
+          },
+          merge: true,
+        });
       }
       ops.push({ path: "stats/library", data: statsLibrary });
 
@@ -672,7 +1182,7 @@ exports.refreshFolderCounts = onCall(
         }
         await batch.commit();
         written += chunk.length;
-        const pct = Math.min(98, Math.round(80 + (written / Math.max(totalOps, 1)) * 18));
+        const pct = Math.min(98, Math.round(86 + (written / Math.max(totalOps, 1)) * 12));
         await writeRunProgress("running", {
           phase: "saving",
           percent: pct,
@@ -680,11 +1190,34 @@ exports.refreshFolderCounts = onCall(
         }).catch(() => {});
       }
 
+      // Clear checkpoint only after final rollups + stats/library are committed.
+      if (activeChunkCount > 0) {
+        await deleteCountCheckpointChunks(checkpointRef).catch(() => {});
+      }
+      await checkpointRef.set(
+        {
+          rootId: root.rootId,
+          rootFolderId: root.driveFolderId,
+          phase: "completed",
+          pendingFolderIds: [],
+          pendingChunkCount: 0,
+          pendingCount: 0,
+          lastRunId: runId,
+          completedAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+
       await writeRunProgress(
-        scanStatus,
+        "completed",
         {
           phase: "completed",
           percent: 100,
+          foldersDone: totalFolders,
+          foldersTotal: totalFolders,
+          filesListed: summary.totalFiles,
+          pages: pagesFetched,
           message: `${summary.totalFiles.toLocaleString()} files across ${summary.totalFolders.toLocaleString()} folders`,
         },
         {
@@ -695,30 +1228,33 @@ exports.refreshFolderCounts = onCall(
       );
       await supersedeStaleRequests(["counts"], runId, now);
 
-      const foldersList = Object.values(folderMap).sort((a, b) =>
+      const foldersList = Object.values(finalMap).sort((a, b) =>
         String(a.relPath || "").localeCompare(String(b.relPath || ""))
       );
 
       return {
         runId,
-        status: scanStatus,
+        status: "completed",
+        canResume: false,
         summary: fullSummary,
         stats: statsLibrary,
         folders: foldersList,
-        writes: written + 1,
+        writes: written,
         elapsedMs: Date.now() - startedMs,
       };
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
       logger.error("refreshFolderCounts failed", { runId, error: msg });
-      await writeRunProgress(
-        "failed",
-        { phase: "failed", percent: 0, message: msg.slice(0, 300) },
-        {
-          completedAt: new Date().toISOString(),
-          errors: [{ error: msg.slice(0, 500) }],
-        }
-      ).catch(() => {});
+      if (!(err instanceof HttpsError)) {
+        await writeRunProgress(
+          "failed",
+          { phase: "failed", percent: 0, message: msg.slice(0, 300) },
+          {
+            completedAt: new Date().toISOString(),
+            errors: [{ error: msg.slice(0, 500) }],
+          }
+        ).catch(() => {});
+      }
       throw err instanceof HttpsError
         ? err
         : new HttpsError("internal", `Count scan failed: ${msg.slice(0, 240)}`);

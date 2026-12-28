@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.1.4";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v22";
+export const APP_VERSION = "1.1.5";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v23";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 

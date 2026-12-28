@@ -5,6 +5,20 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-28
+
+### Fixed
+- **Resumable, parallel `Update Counts` (`refreshFolderCounts`) to prevent `deadline-exceeded`** (`functions/scanner.js`, `functions/index.js`, `public/js/catalog.js`, `public/js/app.js`):
+  - Root cause: bulk listing all non-folder files sequentially in a single `timeoutSeconds: 300` call hit Drive API's ~460-item/page ceiling (`128,340` files / `279` pages ≈ 300s) and stored no checkpoint, so every restart began from page 1.
+  - Refactored `refreshFolderCounts` into 3 crash-safe phases using pure helpers (`buildScopedFolderTree`, `buildParentBatchQuery`, `accumulateBatchFileCounts`, `finalizeCountsFromFolderMap`):
+    1. Bulk-lists folders (`id,name,parents`), scopes via BFS, excludes `_quarantine/**`, `@eaDir/**`, `#recycle/**`, and writes only new/changed folder skeleton docs.
+    2. Counts files concurrently (`concurrency: 6`) in parent-folder batches (`batchSize: 30`, minimal `parents,name,size` fields, O(folders) memory) with retry/backoff for transient `429`/`5xx`/`403` rate-limit errors.
+    3. Rolls up recursive totals, commits `stats/library`, and clears the checkpoint in `syncState/counts_{rootId}` (auto-chunking above 8,000 pending folders).
+  - Persists completed folder counts to `folders/{id}` before advancing `pendingCheckpointSet` so crashes or pauses never double-count or lose finished batches; cleans up stale `running` count runs older than 10 minutes.
+  - Raised server `timeoutSeconds` and client callable timeout from `300s` to `540s` (with a `240s` soft pause budget) and updated **Update Counts** in `public/js/app.js` to auto-continue across batches with **Stop after batch**, **Resume Counts**, and **Start Fresh** controls.
+  - Added unit tests for the new count helpers in `functions/scanner.test.js`.
+- Bumped frontend version and PWA shell cache to `v1.1.5` (`photo-gc-shell-v23`).
+
 ## [1.1.4] - 2026-12-28
 
 ### Fixed
