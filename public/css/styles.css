@@ -343,27 +343,39 @@ main {
   color: var(--text);
 }
 
-/* Below ~1700px viewport (and container < 1480px), hide odd-year labels from 1958+ so nothing overlaps */
+/* Below 1300px viewport (and container < 1180px), hide odd-year labels from 1958+ so nothing overlaps */
 .col-item.is-odd-year .col-count,
 .col-item.is-odd-year .col-label {
   visibility: hidden;
 }
 
-@container (min-width: 1480px) {
+@container (min-width: 1180px) {
   .col-item.is-odd-year .col-count,
   .col-item.is-odd-year .col-label {
     visibility: visible;
   }
+}
+
+@media (min-width: 1300px) {
+  .col-item.is-odd-year .col-count,
+  .col-item.is-odd-year .col-label {
+    visibility: visible;
+  }
+  .col-count {
+    font-size: 0.56rem;
+  }
+  .col-label {
+    font-size: 0.58rem;
+  }
+}
+
+@container (min-width: 1480px) {
   .col-track {
     max-width: 34px;
   }
 }
 
 @media (min-width: 1700px) {
-  .col-item.is-odd-year .col-count,
-  .col-item.is-odd-year .col-label {
-    visibility: visible;
-  }
   .col-count {
     font-size: 0.62rem;
   }
@@ -968,11 +980,19 @@ pre.json-box {
 .locations-map {
   width: 100%;
   height: 420px;
+  min-height: 280px;
+  max-height: 1200px;
+  resize: vertical;
+  overflow: hidden;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: #0f172a;
   margin-bottom: 1rem;
   z-index: 1;
+}
+
+.locations-map.is-tall {
+  height: 840px;
 }
 
 .map-pin-icon {

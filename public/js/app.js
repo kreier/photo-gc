@@ -1,11 +1,11 @@
 /**
- * photo-gc v1.1.8 Main Zero-Build ES Module Application
+ * photo-gc v1.1.9 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.8";
+import { CatalogClient } from "./catalog.js?v=1.1.9";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -23,8 +23,8 @@ import {
   resolveEffectiveRootRole,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.8";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.8";
+} from "./curation.js?v=1.1.9";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.9";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -298,11 +298,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let initialZone = "canonical";
   let initialScale = "linear";
+  let initialMapTall = false;
   try {
     const saved = localStorage.getItem("photo-gc-zone");
     if (saved === "canonical" || saved === "staging") initialZone = saved;
     const savedScale = localStorage.getItem("photo-gc-year-scale");
     if (savedScale === "linear" || savedScale === "log") initialScale = savedScale;
+    initialMapTall = localStorage.getItem("photo-gc-map-tall") === "1";
   } catch (_e) {}
 
   const state = {
@@ -354,7 +356,7 @@ document.addEventListener("DOMContentLoaded", () => {
       includeTagsRaw: DEFAULT_EXPORT_TAGS.join(", "),
       loadedSample: null,
     },
-    locations: { items: [], cursor: null, map: null, cluster: null, mode: "clusters" },
+    locations: { items: [], cursor: null, map: null, cluster: null, resizeObserver: null, mode: "clusters", tall: initialMapTall },
     duplicates: { items: [], cursor: null },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
     tombstones: { items: [], cursor: null },
@@ -2973,12 +2975,47 @@ document.addEventListener("DOMContentLoaded", () => {
   // --- Tab 5: Places (Leaflet + MarkerCluster map) ---
 
   function destroyLocationsMap() {
+    if (state.locations.resizeObserver) {
+      try {
+        state.locations.resizeObserver.disconnect();
+      } catch (_err) {}
+      state.locations.resizeObserver = null;
+    }
     if (state.locations.map) {
       try {
         state.locations.map.remove();
       } catch (_err) {}
       state.locations.map = null;
       state.locations.cluster = null;
+    }
+  }
+
+  function bindMapResizeControls(mapEl, map) {
+    if (typeof ResizeObserver === "function" && mapEl && map) {
+      const ro = new ResizeObserver(() => {
+        try {
+          map.invalidateSize({ pan: false });
+        } catch (_err) {}
+      });
+      ro.observe(mapEl);
+      state.locations.resizeObserver = ro;
+    }
+    const toggleBtn = document.getElementById("btnToggleMapHeight");
+    if (toggleBtn && mapEl && map) {
+      toggleBtn.addEventListener("click", () => {
+        state.locations.tall = !state.locations.tall;
+        try {
+          localStorage.setItem("photo-gc-map-tall", state.locations.tall ? "1" : "0");
+        } catch (_err) {}
+        mapEl.style.height = "";
+        mapEl.classList.toggle("is-tall", state.locations.tall);
+        toggleBtn.textContent = state.locations.tall ? "Normal Height" : "Tall Map (2×)";
+        setTimeout(() => {
+          try {
+            map.invalidateSize({ pan: false });
+          } catch (_err) {}
+        }, 60);
+      });
     }
   }
 
@@ -3044,12 +3081,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const hasLeaflet = typeof window.L !== "undefined";
     const mapHtml = hasLeaflet
-      ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
+      ? `<div id="locationsMap" class="locations-map${state.locations.tall ? " is-tall" : ""}" aria-label="Interactive photo locations map" title="Drag bottom-right corner to resize"></div>`
       : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
 
     viewContent.innerHTML = `
       <div class="stats-meta">
         <span class="muted">${geoFiles.length} geotagged photo${geoFiles.length === 1 ? "" : "s"} loaded (of ${(state.stats?.hasGpsCount ?? 0).toLocaleString()} total)</span>
+        <div class="chip-row">
+          <button class="secondary icon-btn" type="button" id="btnToggleMapHeight">${state.locations.tall ? "Normal Height" : "Tall Map (2×)"}</button>
+        </div>
       </div>
       ${mapHtml}
       <div class="list-stack">${cards || `<div class="panel muted">No geotagged photos loaded.</div>`}</div>
@@ -3162,6 +3202,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       state.locations.map = map;
       state.locations.cluster = clusterLayer;
+      bindMapResizeControls(mapEl, map);
     }
 
     viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
@@ -3178,7 +3219,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const hasLeaflet = typeof window.L !== "undefined";
 
     const mapHtml = hasLeaflet
-      ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
+      ? `<div id="locationsMap" class="locations-map${state.locations.tall ? " is-tall" : ""}" aria-label="Interactive photo locations map" title="Drag bottom-right corner to resize"></div>`
       : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
 
     const topCards = clustersRaw
@@ -3212,6 +3253,7 @@ document.addEventListener("DOMContentLoaded", () => {
           ${zoneLoc?.truncated ? `<span class="badge warn">trimmed to fit 1 MiB</span>` : ""}
         </span>
         <div class="chip-row">
+          <button class="secondary icon-btn" type="button" id="btnToggleMapHeight">${state.locations.tall ? "Normal Height" : "Tall Map (2×)"}</button>
           <button class="secondary icon-btn" type="button" id="btnRefreshLocations">Rebuild Locations</button>
           <button class="secondary icon-btn" type="button" id="btnBrowseIndividualGps">Browse Individual Files</button>
         </div>
@@ -3328,6 +3370,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       state.locations.map = map;
       state.locations.cluster = clusterLayer;
+      bindMapResizeControls(mapEl, map);
     }
 
     viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
@@ -3501,7 +3544,6 @@ document.addEventListener("DOMContentLoaded", () => {
           <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
         </div>
       </div>
-      ${coverageHtml}
       <section class="kpi-grid">
         <div class="card">
           <div class="card-label">${esc(zoneLabel)} Photos</div>
@@ -3541,7 +3583,8 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
         </div>
         <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
-      </section>`;
+      </section>
+      ${coverageHtml}`;
 
     viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
       btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
