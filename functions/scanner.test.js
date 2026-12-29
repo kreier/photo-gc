@@ -21,6 +21,7 @@ const {
   resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
+  shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
@@ -434,7 +435,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v23");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v24");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -522,4 +523,77 @@ test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and
   assert.equal(statsLibrary.totalFolders, 2);
   assert.equal(statsLibrary.byYear["2025"], 2);
   assert.equal(statsLibrary.lastFullScanAt, "2026-12-20T00:00:00.000Z");
+});
+
+test("v1.1.6: shouldRunScheduledMetadataScan respects opt-in, lock, queue, and daily cadence", () => {
+  const nowMs = Date.parse("2026-12-29T08:00:00.000Z");
+
+  // Disabled by default (zero surprise background billing)
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({ syncData: { scanQueue: [{ id: "f1" }] }, nowMs }),
+    { run: false, reason: "disabled" }
+  );
+
+  // Skips while another run holds an active lease lock
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({
+      syncData: {
+        autoBackgroundEnabled: true,
+        scanQueue: [{ id: "f1" }],
+        scanLock: { runId: "run_1", owner: "manual", expiresAtMs: nowMs + 60_000 },
+      },
+      nowMs,
+    }),
+    { run: false, reason: "locked", lockedBy: "manual" }
+  );
+
+  // Resumes queued folders once any previous lock has expired
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({
+      syncData: {
+        autoBackgroundEnabled: true,
+        scanQueue: [{ id: "f1" }, { id: "f2" }],
+        scanLock: { runId: "run_old", owner: "scheduler", expiresAtMs: nowMs - 1000 },
+      },
+      nowMs,
+    }),
+    { run: true, mode: "resume", reason: "queued_folders", queueLength: 2 }
+  );
+
+  // Idle when queue is empty and daily pass is off
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({
+      syncData: { autoBackgroundEnabled: true, autoDailyEnabled: false, scanQueue: [] },
+      nowMs,
+    }),
+    { run: false, reason: "idle" }
+  );
+
+  // Idle when daily pass ran recently (< 24h ago)
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({
+      syncData: {
+        autoBackgroundEnabled: true,
+        autoDailyEnabled: true,
+        scanQueue: [],
+        lastFullScanAt: "2026-12-28T20:00:00.000Z",
+      },
+      nowMs,
+    }),
+    { run: false, reason: "idle" }
+  );
+
+  // Triggers daily incremental pass when >= 24h have elapsed
+  assert.deepEqual(
+    shouldRunScheduledMetadataScan({
+      syncData: {
+        autoBackgroundEnabled: true,
+        autoDailyEnabled: true,
+        scanQueue: [],
+        lastFullScanAt: "2026-12-27T20:00:00.000Z",
+      },
+      nowMs,
+    }),
+    { run: true, mode: "daily", reason: "daily_due", queueLength: 0 }
+  );
 });

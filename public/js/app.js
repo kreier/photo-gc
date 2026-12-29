@@ -1,11 +1,11 @@
 /**
- * photo-gc v1.1.5 Main Zero-Build ES Module Application
+ * photo-gc v1.1.6 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.5";
+import { CatalogClient } from "./catalog.js?v=1.1.6";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -22,8 +22,8 @@ import {
   parseTagList,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.5";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.5";
+} from "./curation.js?v=1.1.6";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.6";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -821,6 +821,105 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    if (mode === "full-auto") {
+      hideScanNotice();
+      let stopRequested = false;
+      let batchNum = 0;
+      let totalScanned = 0;
+      let totalSkipped = 0;
+      let lastRes = null;
+      const autoStartMs = Date.now();
+
+      try {
+        while (!stopRequested) {
+          batchNum += 1;
+          renderProgressCard({
+            mode: "full",
+            progress: {
+              percent: Math.min(96, 4 + (batchNum % 10) * 9),
+              message: `Auto metadata batch #${batchNum} running · ${totalScanned.toLocaleString()} scanned, ${totalSkipped.toLocaleString()} unchanged so far`,
+            },
+          });
+          showScanNotice(
+            `<span><strong>Auto-scanning metadata (${esc(rootId)})</strong> · Batch #${batchNum} running · ${totalScanned.toLocaleString()} scanned, ${totalSkipped.toLocaleString()} unchanged</span>` +
+              `<button type="button" id="btnStopAutoScan" class="secondary icon-btn">Stop after batch</button>`,
+            "warn"
+          );
+          const stopBtn = document.getElementById("btnStopAutoScan");
+          if (stopBtn) {
+            stopBtn.addEventListener("click", () => {
+              stopRequested = true;
+              stopBtn.disabled = true;
+              stopBtn.textContent = "Stopping…";
+            });
+          }
+
+          const res = await catalog.runMetadataScan({ rootId });
+          lastRes = res;
+          if (res.stats) state.stats = res.stats;
+          const s = res.summary || {};
+          totalScanned += Number(s.foldersScanned || 0);
+          totalSkipped += Number(s.foldersSkipped || 0);
+
+          if (res.status === "skipped" || (!res.canResume && res.status !== "paused")) {
+            break;
+          }
+        }
+
+        state.folders = [];
+        updateReviewBadge();
+        const totalSecs = ((Date.now() - autoStartMs) / 1000).toFixed(1);
+        const s = (lastRes && lastRes.summary) || {};
+        if (lastRes && lastRes.status === "skipped") {
+          showScanNotice(
+            `<span>A metadata scan for <strong>${esc(rootId)}</strong> is already running (e.g., background scheduler).</span>`,
+            "warn"
+          );
+        } else if (stopRequested && lastRes && (lastRes.canResume || lastRes.status === "paused")) {
+          showScanNotice(
+            `<span><strong>Stopped after batch #${batchNum}</strong> (${esc(totalSecs)}s) · ${totalScanned.toLocaleString()} scanned, ${Number(s.foldersRemaining || 0).toLocaleString()} folders left</span>` +
+              `<button type="button" id="btnResumeAutoScan" class="icon-btn">Resume Auto</button>` +
+              `<button type="button" id="btnEnableBgScan" class="secondary icon-btn">Continue in Background</button>`,
+            "warn"
+          );
+          document
+            .getElementById("btnResumeAutoScan")
+            ?.addEventListener("click", () => triggerScanRequest("full-auto"));
+          document
+            .getElementById("btnEnableBgScan")
+            ?.addEventListener("click", async () => {
+              await catalog.setBackgroundScanConfig(rootId, { autoBackgroundEnabled: true });
+              showScanNotice(
+                `<span><strong>Background auto-scan enabled (${esc(rootId)})</strong> — Cloud Scheduler resumes every 10 min even with this tab closed.</span>`,
+                "ok"
+              );
+            });
+        } else {
+          showScanNotice(
+            `<span><strong>Metadata scan complete (${esc(rootId)})</strong> in ${esc(totalSecs)}s across ${batchNum} batch${batchNum === 1 ? "" : "es"} · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years</span>`,
+            "ok"
+          );
+        }
+        await loadPublicDashboard();
+        await switchTab(state.activeTab);
+      } catch (err) {
+        showScanNotice(
+          `<span>Auto metadata scan stopped: ${esc(err.message)} — already-scanned folders were saved.</span>` +
+            `<button type="button" id="btnResumeAutoScan" class="icon-btn">Resume Auto</button>`,
+          "err"
+        );
+        document
+          .getElementById("btnResumeAutoScan")
+          ?.addEventListener("click", () => triggerScanRequest("full-auto"));
+        await loadPublicDashboard().catch(() => {});
+      } finally {
+        state.scanInFlight = false;
+        renderProgressCard(null);
+        setScanButtonsDisabled(false);
+      }
+      return;
+    }
+
     hideScanNotice();
     renderProgressCard({
       mode: "full",
@@ -839,15 +938,34 @@ document.addEventListener("DOMContentLoaded", () => {
       const tombNote = s.previouslyDeletedMatches
         ? ` · ${s.previouslyDeletedMatches} tombstone match(es)`
         : "";
-      if (res.status === "paused" || res.canResume) {
+      if (res.status === "skipped") {
+        showScanNotice(
+          `<span>A metadata scan for <strong>${esc(rootId)}</strong> is already running (e.g., background scheduler).</span>`,
+          "warn"
+        );
+      } else if (res.status === "paused" || res.canResume) {
         showScanNotice(
           `<span><strong>Paused &amp; saved (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged, ${Number(s.foldersRemaining || 0)} left · ${Number(s.totalFiles || 0).toLocaleString()} files${esc(tombNote)}</span>` +
-            `<button type="button" id="btnResumeScan" class="icon-btn">Resume Scan</button>`,
+            `<button type="button" id="btnResumeScan" class="secondary icon-btn">Next Batch</button>` +
+            `<button type="button" id="btnAutoScan" class="icon-btn">Auto-run All (Tab)</button>` +
+            `<button type="button" id="btnEnableBgScan" class="secondary icon-btn">Continue in Background</button>`,
           "warn"
         );
         document
           .getElementById("btnResumeScan")
           ?.addEventListener("click", () => triggerScanRequest("full"));
+        document
+          .getElementById("btnAutoScan")
+          ?.addEventListener("click", () => triggerScanRequest("full-auto"));
+        document
+          .getElementById("btnEnableBgScan")
+          ?.addEventListener("click", async () => {
+            await catalog.setBackgroundScanConfig(rootId, { autoBackgroundEnabled: true });
+            showScanNotice(
+              `<span><strong>Background auto-scan enabled (${esc(rootId)})</strong> — Cloud Scheduler resumes every 10 min even with this tab closed.</span>`,
+              "ok"
+            );
+          });
       } else {
         showScanNotice(
           `<span><strong>Metadata scan ${esc(res.status || "done")} (${esc(rootId)})</strong> in ${esc(secs)}s · ${Number(s.foldersScanned || 0)} scanned, ${Number(s.foldersSkipped || 0)} unchanged · ${Number(s.totalFiles || 0).toLocaleString()} files · ${Number(s.years || 0)} years${esc(tombNote)}</span>`,
@@ -859,12 +977,16 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) {
       showScanNotice(
         `<span>Metadata scan stopped: ${esc(err.message)} — already-scanned folders were saved.</span>` +
-          `<button type="button" id="btnResumeScan" class="secondary icon-btn">Resume Scan</button>`,
+          `<button type="button" id="btnResumeScan" class="secondary icon-btn">Resume Scan</button>` +
+          `<button type="button" id="btnAutoScan" class="icon-btn">Auto-run All</button>`,
         "err"
       );
       document
         .getElementById("btnResumeScan")
         ?.addEventListener("click", () => triggerScanRequest("full"));
+      document
+        .getElementById("btnAutoScan")
+        ?.addEventListener("click", () => triggerScanRequest("full-auto"));
       await loadPublicDashboard().catch(() => {});
     } finally {
       state.scanInFlight = false;
@@ -3174,16 +3296,34 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function renderSystemScansInto(container) {
     container.innerHTML = `<p class="muted">Loading scan history…</p>`;
-    const [roots, runs, reqs, dbStats] = await Promise.all([
+    const activeRootId = state.activeScanRootId || state.roots[0]?.rootId || "primary";
+    const [roots, runs, reqs, dbStats, syncState] = await Promise.all([
       state.roots.length ? state.roots : catalog.fetchScanRoots(),
       catalog.fetchScanRuns(20),
       catalog.fetchScanRequests(10).catch(() => []),
       state.dbStats ? Promise.resolve(state.dbStats) : catalog.fetchDatabaseStats().catch(() => null),
+      catalog.fetchSyncState(activeRootId).catch(() => ({})),
     ]);
     state.roots = roots;
     state.runs = runs;
     if (dbStats) state.dbStats = dbStats;
     syncRootSelector();
+
+    const bgEnabled = syncState?.autoBackgroundEnabled === true;
+    const dailyEnabled = syncState?.autoDailyEnabled === true;
+    const queueLen = Array.isArray(syncState?.scanQueue) ? syncState.scanQueue.length : 0;
+    const lockActive = Boolean(
+      syncState?.scanLock && Number(syncState.scanLock.expiresAtMs || 0) > Date.now()
+    );
+    const bgStatusBadge = lockActive
+      ? `<span class="badge warn">Running now</span>`
+      : bgEnabled && queueLen > 0
+      ? `<span class="badge info">Queued · ${queueLen.toLocaleString()} folders left</span>`
+      : bgEnabled
+      ? `<span class="badge ok">Enabled · idle</span>`
+      : queueLen > 0
+      ? `<span class="badge warn">Paused · ${queueLen.toLocaleString()} folders left</span>`
+      : `<span class="badge muted">Off</span>`;
 
     const stalePending = reqs.filter((q) => q.status === "pending");
     const staleHtml = stalePending.length
@@ -3204,7 +3344,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="item-card">
           <div class="item-row">
             <span class="mono">${esc(r.runId)} <span class="muted">(${esc(r.rootId || "primary")})</span></span>
-            <div class="chip-row"><span class="badge info">${esc(r.mode)}</span> ${stateBadge(r.status)}</div>
+            <div class="chip-row">${r.trigger === "scheduler" ? `<span class="badge muted">auto</span> ` : ""}<span class="badge info">${esc(r.mode)}</span> ${stateBadge(r.status)}</div>
           </div>
           <div class="muted" style="font-size:0.78rem;">${esc(formatTimestamp(r.startedAt))} &middot; v${esc(r.scannerVersion)}</div>
           ${prog}
@@ -3227,10 +3367,31 @@ document.addEventListener("DOMContentLoaded", () => {
       ${renderDbStatsPanelHtml(state.dbStats)}
 
       <div class="panel">
+        <div class="section-heading" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <span>Background Auto-Scan (Cloud Scheduler)</span>
+          ${bgStatusBadge}
+        </div>
+        <p class="muted" style="font-size:0.82rem;margin:0 0 0.65rem;">
+          When enabled, <code>scheduledMetadataScan</code> checks every 10 minutes and automatically resumes queued metadata batches (up to 12,000 writes / 6 min each) even when your browser is closed. Idle checks cost 1 Firestore read per root.
+        </p>
+        <div class="chip-row" style="gap:1rem;align-items:center;">
+          <label style="display:inline-flex;align-items:center;gap:0.4rem;font-size:0.84rem;cursor:pointer;">
+            <input id="chkBgAutoScan" type="checkbox" ${bgEnabled ? "checked" : ""} />
+            Auto-continue queued scans in background (${esc(activeRootId)})
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:0.4rem;font-size:0.84rem;cursor:pointer;">
+            <input id="chkBgDailyScan" type="checkbox" ${dailyEnabled ? "checked" : ""} ${bgEnabled ? "" : "disabled"} />
+            Daily incremental pass (24h, skips unchanged folders)
+          </label>
+        </div>
+      </div>
+
+      <div class="panel">
         <div class="section-heading">Native Drive Scanner &amp; Curation Analyzer (Cloud Functions)</div>
         <div class="chip-row" style="margin-bottom:0.65rem;">
           <button class="secondary" type="button" data-trigger-scan="counts">Update Counts</button>
           <button type="button" data-trigger-scan="full">Scan Metadata &amp; Tombstones</button>
+          <button class="secondary" type="button" data-trigger-scan="full-auto">Scan Metadata (Auto)</button>
           <button class="secondary" type="button" data-trigger-scan="curation">Analyze Duplicates &amp; Bursts</button>
           <button class="secondary" type="button" data-trigger-scan="thumbnails">Generate Thumbnails (500)</button>
           <button type="button" data-trigger-scan="thumbnails-auto">Generate All Remaining (Auto)</button>
@@ -3250,6 +3411,30 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
     container.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
       btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
     });
+    const chkBgAuto = document.getElementById("chkBgAutoScan");
+    const chkBgDaily = document.getElementById("chkBgDailyScan");
+    const saveBgConfig = async () => {
+      const nextAuto = Boolean(chkBgAuto && chkBgAuto.checked);
+      const nextDaily = Boolean(chkBgDaily && chkBgDaily.checked);
+      if (chkBgDaily) chkBgDaily.disabled = !nextAuto;
+      try {
+        await catalog.setBackgroundScanConfig(activeRootId, {
+          autoBackgroundEnabled: nextAuto,
+          autoDailyEnabled: nextAuto ? nextDaily : false,
+        });
+        showScanNotice(
+          nextAuto
+            ? `<span><strong>Background auto-scan enabled (${esc(activeRootId)})</strong> — Cloud Scheduler resumes every 10 min even when closed.</span>`
+            : `<span>Background auto-scan disabled (${esc(activeRootId)}).</span>`,
+          nextAuto ? "ok" : "warn"
+        );
+        await renderSystemScansInto(container);
+      } catch (err) {
+        showScanNotice(`<span>Could not update background scan setting: ${esc(err.message)}</span>`, "err");
+      }
+    };
+    chkBgAuto?.addEventListener("change", saveBgConfig);
+    chkBgDaily?.addEventListener("change", saveBgConfig);
     document.getElementById("btnMeasureDbStats")?.addEventListener("click", async (e) => {
       const measureBtn = e.currentTarget;
       measureBtn.disabled = true;

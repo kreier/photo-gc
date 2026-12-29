@@ -5,6 +5,17 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.6] - 2026-12-29
+
+### Added
+- **Automated Background Metadata Scan (`scheduledMetadataScan`)** (`functions/scanner.js`, `functions/index.js`, `public/js/catalog.js`, `public/js/app.js`):
+  - Extracted `executeMetadataScan` shared worker with an atomic Firestore lease lock (`syncState/{rootId}.scanLock`, 3-minute TTL renewed on folder commits and every 15 skipped folders) so manual and scheduled runs never overlap.
+  - Raised default per-batch metadata limits from `4,000` writes / `240s` to **`12,000` writes / `360s`** (3× fewer pauses) and skipped rewriting recursive totals across all folders on intermediate paused batches.
+  - Added `scheduledMetadataScan` (`onSchedule("every 10 minutes")`, `us-west1`, `512MiB`, `timeoutSeconds: 540`, `maxInstances: 1`) driven by pure helper `shouldRunScheduledMetadataScan`: resumes queued scans in the background even when the browser is closed (plus optional 24h daily incremental pass that skips unchanged folders via SHA-256 `dirFingerprint`). Opt-in per root (`syncState/{rootId}.autoBackgroundEnabled`); idle ticks perform 1 read per root and exit immediately.
+  - Added **Background Auto-Scan** panel & toggles in **System → Scans & Queue**, **`Scan Metadata (Auto)`** foreground chaining button, and **Continue in Background** / **Auto-run All (Tab)** buttons on pause notices.
+  - Tagged scheduled runs with `trigger: "scheduler"` (`auto` badge in Scan Run History) and added unit tests for `shouldRunScheduledMetadataScan`.
+- Bumped frontend version and PWA shell cache to `v1.1.6` (`photo-gc-shell-v24`).
+
 ## [1.1.5] - 2026-12-28
 
 ### Fixed

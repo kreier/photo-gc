@@ -1111,6 +1111,32 @@ function computeCountsFromBulkListing({
   });
 }
 
+function shouldRunScheduledMetadataScan({
+  syncData = {},
+  nowMs = Date.now(),
+  dailyIntervalMs = 24 * 60 * 60 * 1000,
+}) {
+  const data = syncData || {};
+  if (data.autoBackgroundEnabled !== true) {
+    return { run: false, reason: "disabled" };
+  }
+  const lock = data.scanLock;
+  if (lock && Number(lock.expiresAtMs || 0) > nowMs) {
+    return { run: false, reason: "locked", lockedBy: lock.owner || lock.runId || "unknown" };
+  }
+  const queueLen = Array.isArray(data.scanQueue) ? data.scanQueue.length : 0;
+  if (queueLen > 0) {
+    return { run: true, mode: "resume", reason: "queued_folders", queueLength: queueLen };
+  }
+  if (data.autoDailyEnabled === true) {
+    const lastMs = Date.parse(data.lastFullScanAt || "");
+    if (Number.isNaN(lastMs) || nowMs - lastMs >= dailyIntervalMs) {
+      return { run: true, mode: "daily", reason: "daily_due", queueLength: 0 };
+    }
+  }
+  return { run: false, reason: "idle" };
+}
+
 function recomputeRecursiveFolderCounts(folderMap) {
   for (const node of Object.values(folderMap)) {
     node.totalFileCount = 0;
@@ -1168,5 +1194,6 @@ module.exports = {
   resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
+  shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
 };

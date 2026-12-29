@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.5";
+} from "./curation.js?v=1.1.6";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -225,10 +225,32 @@ export class CatalogClient {
     return res && res.data ? res.data : {};
   }
 
+  async fetchSyncState(rootId = "primary") {
+    const snap = await this.db.collection("syncState").doc(rootId).get();
+    this._recordReads(1);
+    return snap.exists ? { id: snap.id, ...snap.data() } : {};
+  }
+
+  async setBackgroundScanConfig(rootId = "primary", { autoBackgroundEnabled, autoDailyEnabled } = {}) {
+    const patch = {
+      rootId,
+      updatedAt: new Date().toISOString(),
+    };
+    if (typeof autoBackgroundEnabled === "boolean") {
+      patch.autoBackgroundEnabled = autoBackgroundEnabled;
+    }
+    if (typeof autoDailyEnabled === "boolean") {
+      patch.autoDailyEnabled = autoDailyEnabled;
+    }
+    await this.db.collection("syncState").doc(rootId).set(patch, { merge: true });
+    this._recordWrites(1);
+    return patch;
+  }
+
   async runMetadataScan({
     rootId = "primary",
-    maxFilesPerRun = 4000,
-    maxSeconds = 240,
+    maxFilesPerRun = 12000,
+    maxSeconds = 360,
     forceRescan = false,
     resetQueue = false,
   } = {}) {

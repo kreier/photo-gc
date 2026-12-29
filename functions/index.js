@@ -2,6 +2,7 @@
 
 const admin = require("firebase-admin");
 const { onCall, onRequest, HttpsError } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
 const { google } = require("googleapis");
@@ -40,6 +41,7 @@ const {
   resolveEffectiveRootRole,
   resolveTombstoneMatch,
   detectBurstProposalsFromRecords,
+  shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
 } = require("./scanner");
 
@@ -308,7 +310,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "1.1.5-fn";
+const FUNCTION_SCANNER_VERSION = "1.1.6-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 const COUNT_CHECKPOINT_INLINE_LIMIT = 8000;
 const COUNT_CHECKPOINT_CHUNK_SIZE = 5000;
@@ -1262,74 +1264,120 @@ exports.refreshFolderCounts = onCall(
   }
 );
 
-/**
- * Resumable, per-folder incremental metadata scan with SHA-256 folder fingerprints
- * and immediate Firestore checkpoint commits after EVERY folder.
- *
- * Design aligned with `kreier/bilder`:
- * - `driveFileId` is independent of path/filename; `sha256` is exact-byte evidence only.
- * - Unchanged folders (matching `dirFingerprint`) are skipped with 0 `files/` reads & writes.
- * - Reads ONLY `files where parentId == currentFolderId` (never scans the whole collection).
- * - Commits each folder's changes + updated `folders/{id}` + `stats/library` immediately,
- *   so pausing, cancelling, or hitting a cap NEVER loses already-scanned folders.
- * - Missing-file detection only runs inside a completely listed folder without errors.
- * - Preserves `manual`, `tags`, `categories`, `thumbPath`, `thumbStatus`, `versions`, and `photoId`.
- */
-exports.runMetadataScan = onCall(
-  {
-    region: "us-west1",
-    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
-    memory: "512MiB",
-    timeoutSeconds: 540,
-    maxInstances: 1,
-  },
-  async (request) => {
-    assertAuthorized(request);
-    const startedMs = Date.now();
-    const reqData = request.data || {};
-    const maxFilesPerRun = Math.min(Math.max(100, Number(reqData.maxFilesPerRun) || 4000), 18000);
-    const maxSeconds = Math.min(Math.max(30, Number(reqData.maxSeconds) || 240), 480);
-    const forceRescan = Boolean(reqData.forceRescan);
-    const resetQueue = Boolean(reqData.resetQueue);
+const METADATA_SCAN_LEASE_MS = 180 * 1000;
+const DEFAULT_METADATA_MAX_WRITES = 12000;
+const DEFAULT_METADATA_MAX_SECONDS = 360;
 
-    const root = await resolveScanRoot(reqData.rootId);
-    const runId = makeRunId("run");
-    const startedAt = new Date().toISOString();
-    const runRef = db.collection("scanRuns").doc(runId);
-    const syncRef = db.collection("syncState").doc(root.rootId);
-
-    const updateRun = async (fields) => {
-      await runRef.set(
-        Object.assign(
-          {
-            runId,
-            rootId: root.rootId,
-            mode: "full",
-            scannerVersion: FUNCTION_SCANNER_VERSION,
-            configHash: root.configHash,
-            startedAt,
-            updatedAt: new Date().toISOString(),
-          },
-          fields
-        ),
-        { merge: true }
-      );
+async function acquireMetadataScanLock(syncRef, runId, owner) {
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(syncRef);
+    const data = snap.exists ? snap.data() || {} : {};
+    const existing = data.scanLock;
+    const nowMs = Date.now();
+    if (existing && existing.runId !== runId && Number(existing.expiresAtMs || 0) > nowMs) {
+      return { acquired: false, lock: existing };
+    }
+    const lock = {
+      runId,
+      owner,
+      acquiredAt: new Date(nowMs).toISOString(),
+      expiresAtMs: nowMs + METADATA_SCAN_LEASE_MS,
     };
+    tx.set(syncRef, { scanLock: lock }, { merge: true });
+    return { acquired: true, lock };
+  });
+}
 
-    try {
-      await updateRun({
-        status: "running",
-        progress: {
-          phase: "loading",
-          foldersScanned: 0,
-          foldersSkipped: 0,
-          foldersRemaining: 0,
-          filesWritten: 0,
-          percent: 2,
-          message: "Loading folder checkpoints & resume queue…",
+async function releaseMetadataScanLock(syncRef, runId) {
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(syncRef);
+      if (!snap.exists) return;
+      const lock = (snap.data() || {}).scanLock;
+      if (lock && lock.runId === runId) {
+        tx.set(syncRef, { scanLock: null }, { merge: true });
+      }
+    });
+  } catch (err) {
+    logger.warn("Could not release metadata scan lock", {
+      runId,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Shared resumable per-folder metadata scan worker used by both the manual
+ * `runMetadataScan` callable and `scheduledMetadataScan` background cron.
+ */
+async function executeMetadataScan({
+  rootId,
+  maxFilesPerRun = DEFAULT_METADATA_MAX_WRITES,
+  maxSeconds = DEFAULT_METADATA_MAX_SECONDS,
+  forceRescan = false,
+  resetQueue = false,
+  trigger = "manual",
+}) {
+  const startedMs = Date.now();
+  const safeMaxFiles = Math.min(Math.max(100, Number(maxFilesPerRun) || DEFAULT_METADATA_MAX_WRITES), 25000);
+  const safeMaxSeconds = Math.min(Math.max(30, Number(maxSeconds) || DEFAULT_METADATA_MAX_SECONDS), 480);
+
+  const root = await resolveScanRoot(rootId);
+  const runId = makeRunId(trigger === "scheduler" ? "bg" : "run");
+  const startedAt = new Date().toISOString();
+  const runRef = db.collection("scanRuns").doc(runId);
+  const syncRef = db.collection("syncState").doc(root.rootId);
+
+  const lease = await acquireMetadataScanLock(syncRef, runId, trigger);
+  if (!lease.acquired) {
+    logger.info("Skipping metadata scan because another scan holds the lock", {
+      rootId: root.rootId,
+      trigger,
+      activeRunId: lease.lock && lease.lock.runId,
+      activeOwner: lease.lock && lease.lock.owner,
+    });
+    return {
+      runId: null,
+      status: "skipped",
+      reason: "already_running",
+      canResume: true,
+      elapsedMs: Date.now() - startedMs,
+    };
+  }
+
+  const updateRun = async (fields) => {
+    await runRef.set(
+      Object.assign(
+        {
+          runId,
+          rootId: root.rootId,
+          mode: "full",
+          trigger,
+          scannerVersion: FUNCTION_SCANNER_VERSION,
+          configHash: root.configHash,
+          startedAt,
           updatedAt: new Date().toISOString(),
         },
-      });
+        fields
+      ),
+      { merge: true }
+    );
+  };
+
+  try {
+    await updateRun({
+      status: "running",
+      progress: {
+        phase: "loading",
+        foldersScanned: 0,
+        foldersSkipped: 0,
+        foldersRemaining: 0,
+        filesWritten: 0,
+        percent: 2,
+        message: "Loading folder checkpoints & resume queue…",
+        updatedAt: new Date().toISOString(),
+      },
+    });
 
       const [drive, foldersSnap, syncSnap, statsSnap, tombstonesSnap] = await Promise.all([
         getDriveClient(),
@@ -1417,7 +1465,7 @@ exports.runMetadataScan = onCall(
 
       while (queue.length > 0) {
         const elapsedSec = (Date.now() - startedMs) / 1000;
-        if (elapsedSec >= maxSeconds || totalWrites >= maxFilesPerRun) {
+        if (elapsedSec >= safeMaxSeconds || totalWrites >= safeMaxFiles) {
           paused = true;
           break;
         }
@@ -1518,6 +1566,25 @@ exports.runMetadataScan = onCall(
               updatedAt: new Date().toISOString(),
             },
           });
+          if (foldersSkipped % 15 === 0) {
+            await syncRef.set(
+              {
+                rootId: root.rootId,
+                scanQueue: queue,
+                scanVisited: Array.from(visited),
+                scanFoldersDone: foldersCompletedTotal,
+                pendingStartPageToken,
+                lastRunId: runId,
+                scanLock: {
+                  runId,
+                  owner: trigger,
+                  expiresAtMs: Date.now() + METADATA_SCAN_LEASE_MS,
+                },
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            );
+          }
           continue;
         }
 
@@ -1730,6 +1797,11 @@ exports.runMetadataScan = onCall(
             scanFoldersDone: foldersCompletedTotal,
             pendingStartPageToken,
             lastRunId: runId,
+            scanLock: {
+              runId,
+              owner: trigger,
+              expiresAtMs: Date.now() + METADATA_SCAN_LEASE_MS,
+            },
             updatedAt: folderNow,
           },
           { merge: true }
@@ -1755,28 +1827,31 @@ exports.runMetadataScan = onCall(
       const finalNow = new Date().toISOString();
       recomputeRecursiveFolderCounts(folderMap);
 
-      // Update recursive totals on folders belonging to this root and persist final checkpoint.
-      const finalOps = [];
-      for (const fDoc of Object.values(folderMap)) {
-        if (fDoc.scanRootId && fDoc.scanRootId !== root.rootId) continue;
-        finalOps.push({
-          path: `folders/${fDoc.folderId}`,
-          data: {
-            totalFileCount: fDoc.totalFileCount,
-            totalBytes: fDoc.totalBytes,
-            directFileCount: fDoc.directFileCount || 0,
-            directBytes: fDoc.directBytes || 0,
-          },
-          merge: true,
-        });
-      }
-      if (finalOps.length) await commitBatchedWrites(finalOps);
-
       const finalStatus = paused
         ? "paused"
         : errors.length === 0
         ? "completed"
         : "partial";
+
+      // Update recursive totals on all folders only on completion to avoid rewriting
+      // thousands of folder docs on every intermediate paused batch.
+      if (finalStatus === "completed") {
+        const finalOps = [];
+        for (const fDoc of Object.values(folderMap)) {
+          if (fDoc.scanRootId && fDoc.scanRootId !== root.rootId) continue;
+          finalOps.push({
+            path: `folders/${fDoc.folderId}`,
+            data: {
+              totalFileCount: fDoc.totalFileCount,
+              totalBytes: fDoc.totalBytes,
+              directFileCount: fDoc.directFileCount || 0,
+              directBytes: fDoc.directBytes || 0,
+            },
+            merge: true,
+          });
+        }
+        if (finalOps.length) await commitBatchedWrites(finalOps);
+      }
 
       if (finalStatus === "completed") {
         await syncRef.set(
@@ -1856,6 +1931,7 @@ exports.runMetadataScan = onCall(
       return {
         runId,
         status: finalStatus,
+        trigger,
         canResume: queue.length > 0,
         summary,
         stats: existingStats,
@@ -1863,7 +1939,7 @@ exports.runMetadataScan = onCall(
       };
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
-      logger.error("runMetadataScan failed", { runId, error: msg });
+      logger.error("executeMetadataScan failed", { runId, trigger, error: msg });
       await updateRun({
         status: "failed",
         completedAt: new Date().toISOString(),
@@ -1871,6 +1947,103 @@ exports.runMetadataScan = onCall(
         errors: [{ error: msg.slice(0, 500) }],
       }).catch(() => {});
       throw new HttpsError("internal", `Metadata scan failed: ${msg.slice(0, 240)}`);
+    } finally {
+      await releaseMetadataScanLock(syncRef, runId);
+    }
+}
+
+/**
+ * Resumable, per-folder incremental metadata scan with SHA-256 folder fingerprints
+ * and immediate Firestore checkpoint commits after EVERY folder.
+ */
+exports.runMetadataScan = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 540,
+    maxInstances: 1,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const reqData = request.data || {};
+    return executeMetadataScan({
+      rootId: reqData.rootId,
+      maxFilesPerRun: reqData.maxFilesPerRun,
+      maxSeconds: reqData.maxSeconds,
+      forceRescan: Boolean(reqData.forceRescan),
+      resetQueue: Boolean(reqData.resetQueue),
+      trigger: "manual",
+    });
+  }
+);
+
+/**
+ * Background Cloud Scheduler worker (every 10 minutes, us-west1).
+ * Automatically continues queued metadata scans (and optional daily incremental passes)
+ * for any root with `syncState/{rootId}.autoBackgroundEnabled === true` — even when the
+ * browser tab is closed. When idle, performs only 1 read per root and exits in <100ms.
+ */
+exports.scheduledMetadataScan = onSchedule(
+  {
+    schedule: "every 10 minutes",
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 540,
+    maxInstances: 1,
+  },
+  async () => {
+    const rootsSnap = await db.collection("scanRoots").limit(10).get();
+    if (rootsSnap.empty) return;
+
+    const nowMs = Date.now();
+    const candidates = [];
+    for (const rDoc of rootsSnap.docs) {
+      const rootId = (rDoc.data() || {}).rootId || rDoc.id;
+      const syncSnap = await db.collection("syncState").doc(rootId).get();
+      const syncData = syncSnap.exists ? syncSnap.data() || {} : {};
+      const decision = shouldRunScheduledMetadataScan({ syncData, nowMs });
+      if (decision.run) {
+        candidates.push({ rootId, decision });
+      }
+    }
+
+    if (!candidates.length) return;
+
+    // Prefer resuming an in-progress queue over starting a new daily incremental pass.
+    candidates.sort((a, b) => {
+      if (a.decision.mode === b.decision.mode) return 0;
+      return a.decision.mode === "resume" ? -1 : 1;
+    });
+
+    const chosen = candidates[0];
+    logger.info("scheduledMetadataScan starting batch", {
+      rootId: chosen.rootId,
+      mode: chosen.decision.mode,
+      queueLength: chosen.decision.queueLength || 0,
+    });
+
+    try {
+      const result = await executeMetadataScan({
+        rootId: chosen.rootId,
+        maxFilesPerRun: DEFAULT_METADATA_MAX_WRITES,
+        maxSeconds: DEFAULT_METADATA_MAX_SECONDS,
+        resetQueue: chosen.decision.mode === "daily",
+        trigger: "scheduler",
+      });
+      logger.info("scheduledMetadataScan finished", {
+        rootId: chosen.rootId,
+        runId: result.runId,
+        status: result.status,
+        canResume: result.canResume,
+        elapsedMs: result.elapsedMs,
+      });
+    } catch (err) {
+      logger.error("scheduledMetadataScan failed", {
+        rootId: chosen.rootId,
+        error: err && err.message ? err.message : String(err),
+      });
     }
   }
 );
