@@ -5,6 +5,21 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.7] - 2026-12-29
+
+### Fixed
+- **`analyzeLibraryCuration` `"internal"` crash** (`functions/index.js`, `public/js/catalog.js`):
+  - Paginated `files/` reads in chunks of `2,000` documents (instead of loading all 100k+ docs at once), raised memory to `2GiB` and timeout to `540s` (client & server), and wrapped execution in `try/catch` returning descriptive error messages.
+
+### Added
+- **Top `LIBRARY` / `RAW` Zone Selector** (`public/js/app.js`, `public/js/catalog.js`, `functions/scanner.js`, `firestore.rules`):
+  - Replaced the `"Scan: Google Drive Photo Library (RAW)"` dropdown with a persistent **`LIBRARY` / `RAW`** zone selector (stored in `localStorage`).
+  - **Folders**: removed the redundant `ZONE` column and started folder browsing one level lower (inside the selected zone directly, with **Expand Top Level** / **Collapse All**).
+  - **Stats**: scoped KPIs and charts to the selected zone (from new private `stats/zones` computed in `analyzeLibraryCuration` via `computeZoneStatsAndOverlap`), removed the duplicate Curated/RAW lifecycle strip, and added a **RAW ↔ LIBRARY Coverage (SHA-256)** panel showing *In both*, *RAW not in LIBRARY*, and *LIBRARY not in RAW*.
+  - **Library**: removed the redundant zone filter dropdown and scoped the folder dropdown to the selected zone.
+  - Added private read rule for `stats/zones` in `firestore.rules` and unit test in `functions/scanner.test.js`.
+- Bumped frontend version and PWA shell cache to `v1.1.7` (`photo-gc-shell-v25`).
+
 ## [1.1.6] - 2026-12-29
 
 ### Added

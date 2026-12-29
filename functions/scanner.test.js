@@ -14,6 +14,7 @@ const {
   finalizeCountsFromFolderMap,
   computeCountsFromBulkListing,
   computeDuplicateGroups,
+  computeZoneStatsAndOverlap,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,
@@ -435,7 +436,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v24");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v25");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -596,4 +597,55 @@ test("v1.1.6: shouldRunScheduledMetadataScan respects opt-in, lock, queue, and d
     }),
     { run: true, mode: "daily", reason: "daily_due", queueLength: 0 }
   );
+});
+
+test("v1.1.7: computeZoneStatsAndOverlap splits LIBRARY/RAW and calculates exact SHA-256 gap", () => {
+  const folderMap = {
+    lib_root: { relPath: "library", rootRole: "staging" },
+    lib_2025: { relPath: "library/2025", rootRole: "canonical" },
+    raw_root: { relPath: "raw", rootRole: "staging" },
+  };
+  const fileRecords = {
+    c1: {
+      driveFileId: "c1", photoId: "c1", state: "present", relPath: "library/2025/a.jpg", rootRole: "staging",
+      sha256: "a".repeat(64), sizeBytes: 1000, year: 2025, hasGps: true, mimeType: "image/jpeg", ext: "jpg",
+      cameraMake: "Sony", cameraModel: "A7IV",
+    },
+    c2: {
+      driveFileId: "c2", photoId: "c2", state: "present", relPath: "library/2025/lib_only.jpg", rootRole: "canonical",
+      sha256: "b".repeat(64), sizeBytes: 2000, year: 2025, hasGps: false, mimeType: "image/jpeg", ext: "jpg",
+    },
+    r1: {
+      driveFileId: "r1", photoId: "r1", state: "present", relPath: "raw/a.jpg", rootRole: "staging",
+      sha256: "a".repeat(64), sizeBytes: 1000, year: 2025, hasGps: true, mimeType: "image/jpeg", ext: "jpg",
+    },
+    r2: {
+      driveFileId: "r2", photoId: "r2", state: "present", relPath: "raw/a_dup.jpg", rootRole: "staging",
+      sha256: "a".repeat(64), sizeBytes: 1000, year: 2025, hasGps: true, mimeType: "image/jpeg", ext: "jpg",
+    },
+    r3: {
+      driveFileId: "r3", photoId: "r3", state: "present", relPath: "raw/new_from_phone.jpg", rootRole: "staging",
+      sha256: "c".repeat(64), sizeBytes: 3000, year: 2024, hasGps: false, mimeType: "image/heic", ext: "heic",
+    },
+  };
+
+  const res = computeZoneStatsAndOverlap({ fileRecords, folderMap, now: "2026-12-29T10:55:00.000Z" });
+  assert.equal(res.zones.canonical.totalFiles, 2);
+  assert.equal(res.zones.canonical.totalBytes, 3000);
+  assert.equal(res.zones.canonical.totalFolders, 2);
+  assert.equal(res.zones.canonical.hasGpsCount, 1);
+  assert.equal(res.zones.canonical.byCamera["Sony A7IV"], 1);
+
+  assert.equal(res.zones.staging.totalFiles, 3);
+  assert.equal(res.zones.staging.totalBytes, 5000);
+  assert.equal(res.zones.staging.totalFolders, 1);
+  assert.equal(res.zones.staging.duplicateGroupCount, 1);
+  assert.equal(res.zones.staging.duplicateExtraBytes, 1000);
+
+  assert.equal(res.overlap.inBothCount, 1);
+  assert.equal(res.overlap.inBothBytes, 1000);
+  assert.equal(res.overlap.rawOnlyCount, 1);
+  assert.equal(res.overlap.rawOnlyBytes, 3000);
+  assert.equal(res.overlap.libraryOnlyCount, 1);
+  assert.equal(res.overlap.libraryOnlyBytes, 2000);
 });

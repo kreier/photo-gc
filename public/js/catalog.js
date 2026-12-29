@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.6";
+} from "./curation.js?v=1.1.7";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -98,11 +98,17 @@ export class CatalogClient {
     return res && res.data ? res.data : {};
   }
 
+  async fetchZoneStats() {
+    const snap = await this.db.collection("stats").doc("zones").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
   async analyzeLibraryCuration({ burstWindowSeconds = 3, burstMinSize = 3 } = {}) {
     if (!this.functions) {
       throw new Error("Firebase Functions SDK is not loaded.");
     }
-    const fn = this.functions.httpsCallable("analyzeLibraryCuration", { timeout: 300000 });
+    const fn = this.functions.httpsCallable("analyzeLibraryCuration", { timeout: 540000 });
     const res = await fn({ burstWindowSeconds, burstMinSize });
     return res && res.data ? res.data : {};
   }

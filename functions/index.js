@@ -35,6 +35,7 @@ const {
   accumulateBatchFileCounts,
   finalizeCountsFromFolderMap,
   computeDuplicateGroups,
+  computeZoneStatsAndOverlap,
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
@@ -310,7 +311,7 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "1.1.6-fn";
+const FUNCTION_SCANNER_VERSION = "1.1.7-fn";
 const FIRESTORE_BATCH_LIMIT = 450;
 const COUNT_CHECKPOINT_INLINE_LIMIT = 8000;
 const COUNT_CHECKPOINT_CHUNK_SIZE = 5000;
@@ -2519,8 +2520,8 @@ exports.analyzeLibraryCuration = onCall(
   {
     region: "us-west1",
     serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
-    memory: "1GiB",
-    timeoutSeconds: 300,
+    memory: "2GiB",
+    timeoutSeconds: 540,
     maxInstances: 1,
   },
   async (request) => {
@@ -2531,180 +2532,225 @@ exports.analyzeLibraryCuration = onCall(
     const burstMinSize = Math.min(Math.max(2, Number(reqData.burstMinSize) || 3), 20);
     const now = new Date().toISOString();
 
-    const [
-      filesSnap,
-      existingDupSnap,
-      existingPropSnap,
-      tombstonesCount,
-      stacksCount,
-      statsSnap,
-    ] = await Promise.all([
-      db
-        .collection("files")
-        .select(
-          "driveFileId",
-          "photoId",
-          "scanRootId",
-          "rootRole",
-          "parentId",
-          "relPath",
-          "name",
-          "ext",
-          "mimeType",
-          "sizeBytes",
-          "state",
-          "sha256",
-          "takenAt",
-          "takenAtSource",
-          "cameraModel",
-          "rating",
-          "pickStatus",
-          "stackId",
-          "isStackPrimary",
-          "tags",
-          "categories",
-          "exportTargets",
-          "previouslyDeleted",
-          "thumbPath",
-          "thumbStatus",
-          "width",
-          "height",
-          "manual"
-        )
-        .get(),
-      db.collection("duplicateGroups").select("sha256").get(),
-      db.collection("proposals").select("dedupeKey", "status").get(),
-      safeCount(db.collection("tombstones")),
-      safeCount(db.collection("stacks")),
-      db.collection("stats").doc("library").get(),
-    ]);
+    try {
+      const [
+        foldersSnap,
+        existingDupSnap,
+        existingPropSnap,
+        tombstonesCount,
+        stacksCount,
+        statsSnap,
+      ] = await Promise.all([
+        db.collection("folders").select("relPath", "rootRole").get(),
+        db.collection("duplicateGroups").select("sha256").get(),
+        db.collection("proposals").select("dedupeKey", "status").get(),
+        safeCount(db.collection("tombstones")),
+        safeCount(db.collection("stacks")),
+        db.collection("stats").doc("library").get(),
+      ]);
 
-    const fileRecords = {};
-    let canonicalFiles = 0;
-    let stagingFiles = 0;
-    let quarantinedFiles = 0;
-    let purgedFiles = 0;
-    let previouslyDeletedFiles = 0;
-    const diffByStatus = emptyByStatus();
-    let diffLastModified = null;
-    let hasCanonicalAny = false;
-
-    for (const doc of filesSnap.docs) {
-      const d = Object.assign({ driveFileId: doc.id }, doc.data() || {});
-      fileRecords[doc.id] = d;
-      if (d.rootRole === "canonical") hasCanonicalAny = true;
-      if (d.state === "quarantined") quarantinedFiles += 1;
-      else if (d.state === "purged") purgedFiles += 1;
-      else if (d.state === "present") {
-        if (d.rootRole === "canonical") canonicalFiles += 1;
-        else if (d.rootRole === "quarantine") quarantinedFiles += 1;
-        else stagingFiles += 1;
-        if (d.previouslyDeleted) previouslyDeletedFiles += 1;
+      const folderMap = {};
+      for (const fDoc of foldersSnap.docs) {
+        folderMap[fDoc.id] = fDoc.data() || {};
       }
-    }
 
-    // Build exact cached `stats/diff_summary` for photo-diff's `?summary=true` fast-path.
-    for (const doc of filesSnap.docs) {
-      const d = fileRecords[doc.id];
-      if (hasCanonicalAny && d.rootRole !== "canonical" && d.state !== "quarantined" && d.state !== "purged") {
-        continue;
+      // Paginate `files/` in 2,000-doc chunks so large 100k+ archives never spike memory.
+      const FILE_FIELDS = [
+        "driveFileId",
+        "photoId",
+        "scanRootId",
+        "rootRole",
+        "parentId",
+        "relPath",
+        "name",
+        "ext",
+        "mimeType",
+        "sizeBytes",
+        "state",
+        "sha256",
+        "takenAt",
+        "takenAtSource",
+        "year",
+        "hasGps",
+        "cameraMake",
+        "cameraModel",
+        "rating",
+        "pickStatus",
+        "stackId",
+        "isStackPrimary",
+        "previouslyDeleted",
+        "thumbPath",
+        "thumbStatus",
+        "width",
+        "height",
+        "manual",
+      ];
+      const PAGE_SIZE = 2000;
+      const fileRecords = {};
+      let canonicalFiles = 0;
+      let stagingFiles = 0;
+      let quarantinedFiles = 0;
+      let purgedFiles = 0;
+      let previouslyDeletedFiles = 0;
+      const diffByStatus = emptyByStatus();
+      let diffLastModified = null;
+      let hasCanonicalAny = false;
+      let lastId = null;
+
+      for (;;) {
+        let q = db
+          .collection("files")
+          .select(...FILE_FIELDS)
+          .orderBy(admin.firestore.FieldPath.documentId())
+          .limit(PAGE_SIZE);
+        if (lastId) q = q.startAfter(lastId);
+        const pageSnap = await q.get();
+        if (pageSnap.empty) break;
+
+        for (const doc of pageSnap.docs) {
+          lastId = doc.id;
+          const raw = doc.data() || {};
+          const effectiveRole = resolveEffectiveRootRole(raw.relPath || "", raw.rootRole || "staging");
+          const d = Object.assign({ driveFileId: doc.id }, raw, { rootRole: effectiveRole });
+          fileRecords[doc.id] = d;
+          if (effectiveRole === "canonical") hasCanonicalAny = true;
+          if (d.state === "quarantined") quarantinedFiles += 1;
+          else if (d.state === "purged") purgedFiles += 1;
+          else if (d.state === "present") {
+            if (effectiveRole === "canonical") canonicalFiles += 1;
+            else if (effectiveRole === "quarantine") quarantinedFiles += 1;
+            else stagingFiles += 1;
+            if (d.previouslyDeleted) previouslyDeletedFiles += 1;
+          }
+        }
+        if (pageSnap.size < PAGE_SIZE) break;
       }
-      const entry = mapFileDocToEntry(doc.id, d);
-      if (!entry || !diffByStatus[entry.status]) continue;
-      diffByStatus[entry.status].count += 1;
-      diffByStatus[entry.status].size_bytes += entry.size_bytes;
-      if (entry.updated_at && (!diffLastModified || entry.updated_at > diffLastModified)) {
-        diffLastModified = entry.updated_at;
+
+      // Build exact cached `stats/diff_summary` for photo-diff's `?summary=true` fast-path.
+      for (const [docId, d] of Object.entries(fileRecords)) {
+        if (
+          hasCanonicalAny &&
+          d.rootRole !== "canonical" &&
+          d.state !== "quarantined" &&
+          d.state !== "purged"
+        ) {
+          continue;
+        }
+        const entry = mapFileDocToEntry(docId, d);
+        if (!entry || !diffByStatus[entry.status]) continue;
+        diffByStatus[entry.status].count += 1;
+        diffByStatus[entry.status].size_bytes += entry.size_bytes;
+        if (entry.updated_at && (!diffLastModified || entry.updated_at > diffLastModified)) {
+          diffLastModified = entry.updated_at;
+        }
       }
-    }
 
-    const dupGroups = computeDuplicateGroups(fileRecords, now);
-    const dupExtraBytes = Object.values(dupGroups).reduce(
-      (sum, g) => sum + Number(g.extraBytes || 0),
-      0
-    );
+      const zoneSummary = computeZoneStatsAndOverlap({ fileRecords, folderMap, now });
+      const dupGroups = computeDuplicateGroups(fileRecords, now);
+      const dupExtraBytes = Object.values(dupGroups).reduce(
+        (sum, g) => sum + Number(g.extraBytes || 0),
+        0
+      );
 
-    const dismissedKeys = new Set();
-    const existingPropIds = new Set();
-    for (const pDoc of existingPropSnap.docs) {
-      existingPropIds.add(pDoc.id);
-      const pd = pDoc.data() || {};
-      if (pd.dedupeKey && (pd.status === "dismissed" || pd.status === "accepted")) {
-        dismissedKeys.add(String(pd.dedupeKey));
+      const dismissedKeys = new Set();
+      const existingPropIds = new Set();
+      for (const pDoc of existingPropSnap.docs) {
+        existingPropIds.add(pDoc.id);
+        const pd = pDoc.data() || {};
+        if (pd.dedupeKey && (pd.status === "dismissed" || pd.status === "accepted")) {
+          dismissedKeys.add(String(pd.dedupeKey));
+        }
       }
-    }
 
-    const burstProposals = detectBurstProposalsFromRecords(fileRecords, {
-      windowSeconds: burstWindowSeconds,
-      minSize: burstMinSize,
-      dismissedKeys,
-      now,
-    });
+      const burstProposals = detectBurstProposalsFromRecords(fileRecords, {
+        windowSeconds: burstWindowSeconds,
+        minSize: burstMinSize,
+        dismissedKeys,
+        now,
+      });
 
-    const ops = [];
-    const nextDupIds = new Set(Object.keys(dupGroups));
-    for (const [sha, gDoc] of Object.entries(dupGroups)) {
-      ops.push({ path: `duplicateGroups/${sha}`, data: gDoc });
-    }
-    for (const oldDoc of existingDupSnap.docs) {
-      if (!nextDupIds.has(oldDoc.id)) {
-        ops.push({ path: `duplicateGroups/${oldDoc.id}`, data: null });
+      const ops = [];
+      const nextDupIds = new Set(Object.keys(dupGroups));
+      for (const [sha, gDoc] of Object.entries(dupGroups)) {
+        ops.push({ path: `duplicateGroups/${sha}`, data: gDoc });
       }
-    }
-
-    let newProposalsCount = 0;
-    for (const prop of burstProposals) {
-      if (!existingPropIds.has(prop.proposalId)) {
-        ops.push({ path: `proposals/${prop.proposalId}`, data: prop });
-        newProposalsCount += 1;
+      for (const oldDoc of existingDupSnap.docs) {
+        if (!nextDupIds.has(oldDoc.id)) {
+          ops.push({ path: `duplicateGroups/${oldDoc.id}`, data: null });
+        }
       }
-    }
 
-    if (statsSnap.exists) {
+      let newProposalsCount = 0;
+      for (const prop of burstProposals) {
+        if (!existingPropIds.has(prop.proposalId)) {
+          ops.push({ path: `proposals/${prop.proposalId}`, data: prop });
+          newProposalsCount += 1;
+        }
+      }
+
+      if (statsSnap.exists) {
+        ops.push({
+          path: "stats/library",
+          data: {
+            duplicateGroupCount: nextDupIds.size,
+            duplicateExtraBytes: dupExtraBytes,
+            canonicalFiles,
+            stagingFiles,
+            quarantinedFiles,
+            purgedFiles,
+            tombstoneCount: Number(tombstonesCount || 0),
+            stackCount: Number(stacksCount || 0),
+            lastSyncedAt: now,
+          },
+          merge: true,
+        });
+      }
+
       ops.push({
-        path: "stats/library",
-        data: {
-          duplicateGroupCount: nextDupIds.size,
-          duplicateExtraBytes: dupExtraBytes,
-          canonicalFiles,
-          stagingFiles,
+        path: "stats/zones",
+        data: Object.assign({}, zoneSummary, {
           quarantinedFiles,
           purgedFiles,
           tombstoneCount: Number(tombstonesCount || 0),
           stackCount: Number(stacksCount || 0),
-          lastSyncedAt: now,
-        },
-        merge: true,
+        }),
       });
+
+      ops.push({
+        path: "stats/diff_summary",
+        data: {
+          scope: hasCanonicalAny ? "canonical" : "all",
+          by_status: diffByStatus,
+          digest_sha256: computeSummaryDigest(diffByStatus),
+          last_modified: diffLastModified,
+          updatedAt: now,
+        },
+      });
+
+      const writes = ops.length ? await commitBatchedWrites(ops) : 0;
+      return {
+        duplicateGroupCount: nextDupIds.size,
+        duplicateExtraBytes: dupExtraBytes,
+        burstProposalsDetected: burstProposals.length,
+        newProposalsWritten: newProposalsCount,
+        canonicalFiles,
+        stagingFiles,
+        quarantinedFiles,
+        purgedFiles,
+        previouslyDeletedFiles,
+        tombstoneCount: Number(tombstonesCount || 0),
+        stackCount: Number(stacksCount || 0),
+        zones: zoneSummary,
+        writes,
+        elapsedMs: Date.now() - startedMs,
+      };
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      logger.error("analyzeLibraryCuration failed", { error: msg, stack: err && err.stack });
+      throw err instanceof HttpsError
+        ? err
+        : new HttpsError("internal", `Curation analysis failed: ${msg.slice(0, 240)}`);
     }
-
-    ops.push({
-      path: "stats/diff_summary",
-      data: {
-        scope: hasCanonicalAny ? "canonical" : "all",
-        by_status: diffByStatus,
-        digest_sha256: computeSummaryDigest(diffByStatus),
-        last_modified: diffLastModified,
-        updatedAt: now,
-      },
-    });
-
-    const writes = ops.length ? await commitBatchedWrites(ops) : 0;
-    return {
-      duplicateGroupCount: nextDupIds.size,
-      duplicateExtraBytes: dupExtraBytes,
-      burstProposalsDetected: burstProposals.length,
-      newProposalsWritten: newProposalsCount,
-      canonicalFiles,
-      stagingFiles,
-      quarantinedFiles,
-      purgedFiles,
-      previouslyDeletedFiles,
-      tombstoneCount: Number(tombstonesCount || 0),
-      stackCount: Number(stacksCount || 0),
-      writes,
-      elapsedMs: Date.now() - startedMs,
-    };
   }
 );
 

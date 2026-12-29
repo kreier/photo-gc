@@ -1,11 +1,11 @@
 /**
- * photo-gc v1.1.6 Main Zero-Build ES Module Application
+ * photo-gc v1.1.7 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.6";
+import { CatalogClient } from "./catalog.js?v=1.1.7";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -20,10 +20,11 @@ import {
   formatTimestamp,
   normalizeCameraMap,
   parseTagList,
+  resolveEffectiveRootRole,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.6";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.6";
+} from "./curation.js?v=1.1.7";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.7";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -287,13 +288,21 @@ document.addEventListener("DOMContentLoaded", () => {
     { storage, functions }
   );
 
+  let initialZone = "canonical";
+  try {
+    const saved = localStorage.getItem("photo-gc-zone");
+    if (saved === "canonical" || saved === "staging") initialZone = saved;
+  } catch (_e) {}
+
   const state = {
     authorized: false,
     activeTab: "library",
     reviewSubTab: "duplicates",
     systemSubTab: "scans",
+    activeZone: initialZone, // "canonical" (LIBRARY) | "staging" (RAW)
     activeScanRootId: "primary",
     stats: null,
+    zoneStats: null,
     dbStats: null,
     thumbAutoRunning: false,
     thumbStopRequested: false,
@@ -365,28 +374,51 @@ document.addEventListener("DOMContentLoaded", () => {
     scanNotice.innerHTML = "";
   }
 
+  function resolveScanRootForZone(zone) {
+    if (!state.roots.length) return state.activeScanRootId || "primary";
+    const exact = state.roots.find((r) => r.role === zone);
+    if (exact) return exact.rootId || exact.id;
+    const shared = state.roots.find((r) => (r.rootId || r.id) === "primary") || state.roots[0];
+    return shared.rootId || shared.id || "primary";
+  }
+
   function syncRootSelector() {
     if (!activeScanRootSelect) return;
     if (!state.roots.length) {
       activeScanRootSelect.classList.add("hidden");
       return;
     }
-    if (!state.roots.some((r) => (r.rootId || r.id) === state.activeScanRootId)) {
-      const canon = state.roots.find((r) => r.role === "canonical");
-      state.activeScanRootId = (canon || state.roots[0]).rootId || (canon || state.roots[0]).id || "primary";
+    if (state.activeZone !== "canonical" && state.activeZone !== "staging") {
+      state.activeZone = "canonical";
     }
-    activeScanRootSelect.innerHTML = state.roots
-      .map((r) => {
-        const rid = r.rootId || r.id;
-        const roleTag = r.role === "canonical" ? "Curated" : r.role === "quarantine" ? "Quarantine" : "RAW";
-        return `<option value="${esc(rid)}" ${rid === state.activeScanRootId ? "selected" : ""}>Scan: ${esc(r.label || rid)} (${roleTag})</option>`;
-      })
-      .join("");
-    activeScanRootSelect.classList.toggle("hidden", state.roots.length < 1);
+    state.activeScanRootId = resolveScanRootForZone(state.activeZone);
+    activeScanRootSelect.title = "Switch active archive zone (LIBRARY vs RAW)";
+    activeScanRootSelect.setAttribute("aria-label", "Active archive zone");
+    activeScanRootSelect.innerHTML = [
+      `<option value="canonical" ${state.activeZone === "canonical" ? "selected" : ""}>LIBRARY</option>`,
+      `<option value="staging" ${state.activeZone === "staging" ? "selected" : ""}>RAW</option>`,
+    ].join("");
+    activeScanRootSelect.classList.remove("hidden");
   }
 
   activeScanRootSelect?.addEventListener("change", (e) => {
-    state.activeScanRootId = e.target.value;
+    const nextZone = e.target.value === "staging" ? "staging" : "canonical";
+    state.activeZone = nextZone;
+    try {
+      localStorage.setItem("photo-gc-zone", nextZone);
+    } catch (_err) {}
+    state.activeScanRootId = resolveScanRootForZone(nextZone);
+    state.foldersExpanded.clear();
+    state.files.filterParent = "";
+    state.files.filterYear = "";
+    state.files.filterCuration = "";
+    state.files.filterState = "all";
+    state.files.filterRole = nextZone;
+    state.files.items = [];
+    state.files.cursor = null;
+    if (state.authorized) {
+      switchTab(state.activeTab);
+    }
   });
 
   function updateReviewBadge() {
@@ -574,6 +606,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       try {
         const res = await catalog.analyzeLibraryCuration({});
+        if (res.zones) state.zoneStats = res.zones;
         const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
         showScanNotice(
           `<span><strong>Curation analysis complete</strong> in ${esc(secs)}s · ${Number(res.duplicateGroupCount || 0).toLocaleString()} duplicate groups (${esc(formatBytes(res.duplicateExtraBytes || 0))} extra) · ${Number(res.burstProposalsDetected || 0)} burst proposals (${Number(res.newProposalsWritten || 0)} new)</span>`,
@@ -1002,10 +1035,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     try {
       state.folders = [];
+      state.zoneStats = null;
       state.roots = await catalog.fetchScanRoots().catch(() => []);
       syncRootSelector();
       await loadPublicDashboard();
       if (state.authorized) {
+        state.zoneStats = await catalog.fetchZoneStats().catch(() => null);
         await switchTab(state.activeTab);
         const s = state.stats;
         if (s) {
@@ -1449,11 +1484,12 @@ document.addEventListener("DOMContentLoaded", () => {
       state.files.cursor = null;
       state.library.checkedIds.clear();
     }
+    const effectiveRole = state.files.filterRole || state.activeZone;
     const res = await catalog.fetchFiles({
       parentId: state.files.filterParent,
       year: state.files.filterYear,
       state: state.files.filterState,
-      rootRole: state.files.filterRole,
+      rootRole: effectiveRole,
       curationFilter: state.files.filterCuration,
       cursor: append ? state.files.cursor : null,
       pageSize: 50,
@@ -1501,10 +1537,14 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function drawLibraryView() {
-    const folderOpts = state.folders
+    const zoneLabel = state.activeZone === "canonical" ? "LIBRARY" : "RAW";
+    const zoneFolders = state.folders.filter(
+      (f) => resolveEffectiveRootRole(f.relPath || "", f.rootRole || "staging") === state.activeZone
+    );
+    const folderOpts = zoneFolders
       .map(
         (f) =>
-          `<option value="${esc(f.folderId || f.id)}" ${state.files.filterParent === (f.folderId || f.id) ? "selected" : ""}>[${f.rootRole === "canonical" ? "Curated" : "RAW"}] ${esc(f.relPath || "(root)")} (${f.directFileCount ?? 0})</option>`
+          `<option value="${esc(f.folderId || f.id)}" ${state.files.filterParent === (f.folderId || f.id) ? "selected" : ""}>${esc(f.relPath || "(root)")} (${f.directFileCount ?? 0})</option>`
       )
       .join("");
 
@@ -1685,12 +1725,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ${buildHighlightsStripHtml(state.files.items)}
       <div class="toolbar" style="justify-content:space-between;">
         <div class="chip-row" style="align-items:center;">
-          <select id="filterRole" title="Filter by storage zone">
-            <option value="" ${state.files.filterRole === "" ? "selected" : ""}>All zones</option>
-            <option value="canonical" ${state.files.filterRole === "canonical" ? "selected" : ""}>Curated (Canonical)</option>
-            <option value="staging" ${state.files.filterRole === "staging" ? "selected" : ""}>RAW (Staging)</option>
-          </select>
-          <select id="filterFolder"><option value="">All folders</option>${folderOpts}</select>
+          <select id="filterFolder"><option value="">All ${esc(zoneLabel)} folders</option>${folderOpts}</select>
           <select id="filterYear"><option value="">All years</option>${yearOpts}</select>
           <select id="filterCuration">
             <option value="" ${state.files.filterCuration === "" ? "selected" : ""}>All curation</option>
@@ -1728,18 +1763,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const resetOtherFilters = (keep) => {
-      if (keep !== "role") state.files.filterRole = "";
+      state.files.filterRole = state.activeZone;
       if (keep !== "parent") state.files.filterParent = "";
       if (keep !== "year") state.files.filterYear = "";
       if (keep !== "curation") state.files.filterCuration = "";
       if (keep !== "state") state.files.filterState = "all";
     };
 
-    document.getElementById("filterRole")?.addEventListener("change", (e) => {
-      resetOtherFilters("role");
-      state.files.filterRole = e.target.value;
-      loadFilesPage(false);
-    });
     document.getElementById("filterFolder")?.addEventListener("change", (e) => {
       resetOtherFilters("parent");
       state.files.filterParent = e.target.value;
@@ -1963,7 +1993,10 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const zoneRoots = buildFolderTree(state.folders, state.roots);
-    const visibleRows = flattenVisibleFolderTree(zoneRoots, state.foldersExpanded);
+    const activeZoneRoot = zoneRoots.find((z) => z.rootRole === state.activeZone) || null;
+    const zoneLabel = state.activeZone === "canonical" ? "LIBRARY" : "RAW";
+    const topLevelNodes = activeZoneRoot ? activeZoneRoot.children || [] : [];
+    const visibleRows = flattenVisibleFolderTree(topLevelNodes, state.foldersExpanded);
 
     const rowsHtml = visibleRows
       .map(({ node, depth, hasChildren, isExpanded }) => {
@@ -1972,24 +2005,19 @@ document.addEventListener("DOMContentLoaded", () => {
           ? `<button type="button" class="folder-toggle" data-toggle-folder="${esc(node.id)}" aria-expanded="${isExpanded}" aria-label="${isExpanded ? "Collapse" : "Expand"} ${esc(node.name)}" title="${isExpanded ? "Collapse" : "Expand one layer"}">${isExpanded ? "▾" : "▸"}</button>`
           : `<span class="folder-toggle-spacer"></span>`;
 
-        const zoneCls = node.isZoneRoot ? "folder-zone-row" : "";
         const subMeta =
           node.descendantFolderCount > 0
             ? `<span class="muted folder-submeta">(${node.descendantFolderCount.toLocaleString()} subfolder${node.descendantFolderCount === 1 ? "" : "s"})</span>`
             : "";
 
-        const displayName = node.isZoneRoot ? node.label || node.name : node.name;
         const nameHtml = node.folderId
-          ? `<button class="link-btn mono folder-name-btn" data-open-folder="${esc(node.folderId)}" title="Open in Library${node.relPath ? `: ${esc(node.relPath)}` : ""}">${esc(displayName)}</button>`
-          : `<strong class="folder-name-btn">${esc(displayName)}</strong>`;
+          ? `<button class="link-btn mono folder-name-btn" data-open-folder="${esc(node.folderId)}" title="Open in Library${node.relPath ? `: ${esc(node.relPath)}` : ""}">${esc(node.name)}</button>`
+          : `<strong class="folder-name-btn">${esc(node.name)}</strong>`;
 
-        const directLabel = node.isZoneRoot && node.directFileCount === 0
-          ? `<span class="muted">—</span>`
-          : Number(node.directFileCount || 0).toLocaleString();
+        const directLabel = Number(node.directFileCount || 0).toLocaleString();
 
         return `
-        <tr class="${zoneCls}">
-          <td>${roleBadge(node.rootRole)}</td>
+        <tr>
           <td>
             <div class="folder-tree-cell" style="padding-left:${indentPx}px;">
               ${toggleBtn}
@@ -2004,14 +2032,20 @@ document.addEventListener("DOMContentLoaded", () => {
       })
       .join("");
 
-    const totalIndexed = state.folders.length;
+    const zoneFolderTotal = activeZoneRoot ? Number(activeZoneRoot.descendantFolderCount || 0) : 0;
+    const zoneFileTotal = activeZoneRoot ? Number(activeZoneRoot.sumFileCount || 0) : 0;
+    const zoneBytesTotal = activeZoneRoot ? Number(activeZoneRoot.sumBytes || 0) : 0;
+    const rootDirectNote =
+      activeZoneRoot && activeZoneRoot.directFileCount > 0
+        ? ` · ${Number(activeZoneRoot.directFileCount).toLocaleString()} direct file${activeZoneRoot.directFileCount === 1 ? "" : "s"} at root`
+        : "";
     viewContent.innerHTML = `
       <div class="toolbar" style="justify-content:space-between;">
         <span class="muted" style="font-size:0.82rem;">
-          Showing <strong>${visibleRows.length.toLocaleString()}</strong> of ${totalIndexed.toLocaleString()} folders · collapsed rows show recursive totals including subfolders
+          <strong>${esc(zoneLabel)}</strong> · ${zoneFileTotal.toLocaleString()} files (${esc(formatBytes(zoneBytesTotal))}) across ${zoneFolderTotal.toLocaleString()} folders${rootDirectNote} · showing <strong>${visibleRows.length.toLocaleString()}</strong> rows
         </span>
         <div class="chip-row">
-          <button type="button" class="secondary icon-btn" id="btnFoldersExpandZones">Expand LIBRARY / RAW</button>
+          <button type="button" class="secondary icon-btn" id="btnFoldersExpandTop">Expand Top Level</button>
           <button type="button" class="secondary icon-btn" id="btnFoldersCollapseAll">Collapse All</button>
         </div>
       </div>
@@ -2019,14 +2053,13 @@ document.addEventListener("DOMContentLoaded", () => {
         <table>
           <thead>
             <tr>
-              <th>Zone</th>
               <th>Folder</th>
               <th style="text-align:right;">Direct Files</th>
               <th style="text-align:right;">Total Files</th>
               <th style="text-align:right;">Total Size</th>
             </tr>
           </thead>
-          <tbody>${rowsHtml}</tbody>
+          <tbody>${rowsHtml || `<tr><td colspan="4" class="muted">No folders indexed in ${esc(zoneLabel)} yet.</td></tr>`}</tbody>
         </table>
       </div>`;
 
@@ -2042,8 +2075,12 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
 
-    document.getElementById("btnFoldersExpandZones")?.addEventListener("click", () => {
-      for (const zr of zoneRoots) state.foldersExpanded.add(zr.id);
+    document.getElementById("btnFoldersExpandTop")?.addEventListener("click", () => {
+      for (const node of topLevelNodes) {
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          state.foldersExpanded.add(node.id);
+        }
+      }
       drawFoldersView();
     });
 
@@ -2056,7 +2093,7 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.addEventListener("click", () => {
         state.files.filterParent = btn.dataset.openFolder;
         state.files.filterYear = "";
-        state.files.filterRole = "";
+        state.files.filterRole = state.activeZone;
         state.files.filterCuration = "";
         state.files.filterState = "all";
         state.files.items = [];
@@ -3107,50 +3144,86 @@ document.addEventListener("DOMContentLoaded", () => {
   // --- Tab 6: Stats ---
 
   async function renderStats() {
-    const data = state.stats;
-    if (!data) {
-      viewContent.innerHTML = `<div class="panel muted">No stats/library document yet. Run a scan to populate library metrics.</div>`;
-      return;
+    if (!state.zoneStats) {
+      state.zoneStats = await catalog.fetchZoneStats().catch(() => null);
     }
+    if (!state.folders.length && !state.zoneStats) {
+      state.folders = await catalog.fetchFolders().catch(() => []);
+    }
+
+    const base = state.stats || {};
+    const zoneKey = state.activeZone;
+    const zoneLabel = zoneKey === "canonical" ? "LIBRARY" : "RAW";
+    const zoneData = state.zoneStats?.zones?.[zoneKey] || null;
+    const overlap = state.zoneStats?.overlap || null;
+
+    // Synthesize safe fallback counts from folders if `stats/zones` has not been computed yet.
+    let data = zoneData;
+    let isFallback = false;
+    if (!data) {
+      isFallback = true;
+      const zoneRoots = buildFolderTree(state.folders, state.roots);
+      const zNode = zoneRoots.find((z) => z.rootRole === zoneKey);
+      const hasCanon = Number(base.canonicalFiles || 0) > 0;
+      const matchesPublic = (zoneKey === "canonical" && hasCanon) || (zoneKey === "staging" && !hasCanon);
+      data = {
+        totalFiles: zNode ? Number(zNode.sumFileCount || 0) : matchesPublic ? Number(base.totalFiles || 0) : 0,
+        totalPhotos: zNode ? Number(zNode.sumFileCount || 0) : matchesPublic ? Number(base.totalPhotos || 0) : 0,
+        totalBytes: zNode ? Number(zNode.sumBytes || 0) : matchesPublic ? Number(base.totalBytes || 0) : 0,
+        totalFolders: zNode ? Number(zNode.descendantFolderCount || 0) : matchesPublic ? Number(base.totalFolders || 0) : 0,
+        duplicateGroupCount: matchesPublic ? Number(base.duplicateGroupCount || 0) : 0,
+        duplicateExtraBytes: matchesPublic ? Number(base.duplicateExtraBytes || 0) : 0,
+        hasGpsCount: matchesPublic ? Number(base.hasGpsCount || 0) : 0,
+        byYear: matchesPublic ? base.byYear || {} : {},
+        byExtension: matchesPublic ? base.byExtension || {} : {},
+        byMimeType: matchesPublic ? base.byMimeType || {} : {},
+        byCamera: matchesPublic ? base.byCamera || {} : {},
+      };
+    }
+
     const gpsPct = data.totalFiles ? Math.round(((data.hasGpsCount ?? 0) / data.totalFiles) * 100) : 0;
-    const syncParts = [`Last sync: ${formatTimestamp(data.lastSyncedAt)}`];
-    if (data.lastScanMode) syncParts.push(`(${data.lastScanMode})`);
+    const syncStamp = state.zoneStats?.updatedAt || base.lastSyncedAt;
+    const syncParts = [`${zoneLabel} · Last sync: ${formatTimestamp(syncStamp)}`];
+    if (base.lastScanMode) syncParts.push(`(${base.lastScanMode})`);
 
     const cam = normalizeCameraMap(data.byCamera);
-    const zoneHtml =
-      data.canonicalFiles !== undefined || data.stagingFiles !== undefined
-        ? `<div class="panel" style="padding:0.75rem 1rem;">
-             <div class="chip-row" style="justify-content:space-between;align-items:center;">
-               <span style="font-size:0.82rem;font-weight:600;">Multi-Zone Archive Lifecycle (ADR-0008):</span>
-               <div class="chip-row">
-                 <span class="badge ok">Curated: ${(data.canonicalFiles ?? 0).toLocaleString()}</span>
-                 <span class="badge info">RAW Staging: ${(data.stagingFiles ?? 0).toLocaleString()}</span>
-                 <span class="badge warn">Quarantined: ${(data.quarantinedFiles ?? 0).toLocaleString()}</span>
-                 <span class="badge err">Tombstones: ${(data.tombstoneCount ?? 0).toLocaleString()}</span>
-               </div>
+    const coverageHtml = overlap
+      ? `<div class="panel" style="padding:0.75rem 1rem;">
+           <div class="chip-row" style="justify-content:space-between;align-items:center;gap:0.75rem;">
+             <span style="font-size:0.82rem;font-weight:600;">RAW &harr; LIBRARY Coverage (SHA-256):</span>
+             <div class="chip-row">
+               <span class="badge ok">In both: ${Number(overlap.inBothCount || 0).toLocaleString()} (${esc(formatBytes(overlap.inBothBytes || 0))})</span>
+               <span class="badge info">RAW not in LIBRARY: ${Number(overlap.rawOnlyCount || 0).toLocaleString()} (${esc(formatBytes(overlap.rawOnlyBytes || 0))})</span>
+               <span class="badge warn">LIBRARY not in RAW: ${Number(overlap.libraryOnlyCount || 0).toLocaleString()} (${esc(formatBytes(overlap.libraryOnlyBytes || 0))})</span>
+               <span class="badge muted">Tombstones: ${Number(state.zoneStats?.tombstoneCount ?? base.tombstoneCount ?? 0).toLocaleString()}</span>
              </div>
-           </div>`
-        : "";
+           </div>
+         </div>`
+      : `<div class="prompt-strip">
+           <span>Run <strong>Analyze Duplicates &amp; Bursts</strong> to compute exact per-zone breakdowns and RAW &harr; LIBRARY overlap.</span>
+           <button class="icon-btn" type="button" data-trigger-scan="curation">Analyze Now</button>
+         </div>`;
 
     viewContent.innerHTML = `
       <div class="stats-meta">
-        <span class="muted">${esc(syncParts.join(" "))}</span>
+        <span class="muted">${esc(syncParts.join(" "))}${isFallback ? " · run Analyze for exact zone charts" : ""}</span>
         <div class="chip-row">
           <button class="secondary icon-btn" type="button" data-trigger-scan="counts">Update Counts</button>
+          <button class="secondary icon-btn" type="button" data-trigger-scan="curation">Analyze Overlap</button>
           <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
         </div>
       </div>
-      ${zoneHtml}
+      ${coverageHtml}
       <section class="kpi-grid">
         <div class="card">
-          <div class="card-label">Total Photos</div>
+          <div class="card-label">${esc(zoneLabel)} Photos</div>
           <div class="card-value">${(data.totalPhotos ?? 0).toLocaleString()}</div>
           <div class="card-sub">${(data.totalFiles ?? 0).toLocaleString()} files</div>
         </div>
         <div class="card">
           <div class="card-label">Storage Size</div>
           <div class="card-value">${esc(formatBytes(data.totalBytes ?? 0))}</div>
-          <div class="card-sub">Google Drive</div>
+          <div class="card-sub">${esc(zoneLabel)}</div>
         </div>
         <div class="card">
           <div class="card-label">Folders</div>
@@ -3169,7 +3242,7 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
         <div class="card">
           <div class="card-label">Findings</div>
-          <div class="card-value">${(data.findingsCount ?? 0).toLocaleString()}</div>
+          <div class="card-value">${(base.findingsCount ?? 0).toLocaleString()}</div>
           <div class="card-sub">Unclassified</div>
         </div>
       </section>
@@ -3189,7 +3262,7 @@ document.addEventListener("DOMContentLoaded", () => {
       col.addEventListener("click", () => {
         state.files.filterYear = col.dataset.jumpYear;
         state.files.filterParent = "";
-        state.files.filterRole = "";
+        state.files.filterRole = state.activeZone;
         state.files.filterCuration = "";
         state.files.filterState = "all";
         switchTab("library");
@@ -3785,6 +3858,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
       await catalog.checkAuthorized();
       state.authorized = true;
       state.roots = await catalog.fetchScanRoots().catch(() => []);
+      state.zoneStats = await catalog.fetchZoneStats().catch(() => null);
       syncRootSelector();
       authNotice.classList.add("hidden");
       publicDashboard.classList.add("hidden");

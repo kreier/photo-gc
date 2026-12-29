@@ -1111,6 +1111,148 @@ function computeCountsFromBulkListing({
   });
 }
 
+function emptyZoneSummary() {
+  return {
+    totalPhotos: 0,
+    totalFiles: 0,
+    totalBytes: 0,
+    totalFolders: 0,
+    hasGpsCount: 0,
+    duplicateGroupCount: 0,
+    duplicateExtraBytes: 0,
+    byYear: {},
+    byMimeType: {},
+    byExtension: {},
+    byCamera: {},
+  };
+}
+
+/**
+ * Computes per-zone statistics (`canonical` = LIBRARY, `staging` = RAW, `quarantine`)
+ * plus exact SHA-256 cross-zone coverage (`inBoth`, `rawOnly`, `libraryOnly`).
+ */
+function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = new Date().toISOString() }) {
+  const zones = {
+    canonical: emptyZoneSummary(),
+    staging: emptyZoneSummary(),
+    quarantine: emptyZoneSummary(),
+  };
+  const photoSets = { canonical: new Set(), staging: new Set(), quarantine: new Set() };
+  const shaSizes = { canonical: new Map(), staging: new Map() };
+  const shaCountsPerZone = { canonical: new Map(), staging: new Map() };
+  const withoutHash = { canonical: 0, staging: 0 };
+
+  for (const f of Object.values(folderMap || {})) {
+    if (!f) continue;
+    const role = resolveEffectiveRootRole(f.relPath || "", f.rootRole || "staging");
+    if (zones[role]) zones[role].totalFolders += 1;
+  }
+
+  for (const rec of Object.values(fileRecords || {})) {
+    if (!rec || rec.state !== "present") continue;
+    const role = resolveEffectiveRootRole(rec.relPath || "", rec.rootRole || "staging");
+    const z = zones[role];
+    if (!z) continue;
+    const sizeBytes = Math.max(0, Number(rec.sizeBytes) || 0);
+    const pid = String(rec.photoId || rec.driveFileId || "");
+
+    z.totalFiles += 1;
+    if (pid) photoSets[role].add(pid);
+    z.totalBytes += sizeBytes;
+    if (rec.hasGps) z.hasGpsCount += 1;
+
+    const yearKey = rec.year ? String(rec.year) : "unknown";
+    z.byYear[yearKey] = (z.byYear[yearKey] || 0) + 1;
+
+    const mimeKey = String(rec.mimeType || "unknown");
+    z.byMimeType[mimeKey] = (z.byMimeType[mimeKey] || 0) + 1;
+
+    const extKey = String(rec.ext || "none");
+    z.byExtension[extKey] = (z.byExtension[extKey] || 0) + 1;
+
+    if (rec.cameraModel) {
+      const make = rec.cameraMake ? String(rec.cameraMake).trim() : "";
+      const model = String(rec.cameraModel).trim();
+      const label =
+        make && !model.toLowerCase().startsWith(make.toLowerCase())
+          ? `${make} ${model}`
+          : model;
+      z.byCamera[label] = (z.byCamera[label] || 0) + 1;
+    }
+
+    if (role === "canonical" || role === "staging") {
+      const sha = typeof rec.sha256 === "string" && rec.sha256 ? rec.sha256.toLowerCase() : "";
+      if (!sha) {
+        withoutHash[role] += 1;
+      } else {
+        if (!shaSizes[role].has(sha)) shaSizes[role].set(sha, sizeBytes);
+        shaCountsPerZone[role].set(sha, (shaCountsPerZone[role].get(sha) || 0) + 1);
+      }
+    }
+  }
+
+  for (const role of ["canonical", "staging", "quarantine"]) {
+    const z = zones[role];
+    z.totalPhotos = photoSets[role].size;
+    z.byYear = sortKeys(z.byYear);
+    z.byMimeType = sortKeys(z.byMimeType);
+    z.byExtension = sortKeys(z.byExtension);
+    z.byCamera = sortKeys(z.byCamera);
+    if (role === "canonical" || role === "staging") {
+      let dupGroups = 0;
+      let dupExtra = 0;
+      for (const [sha, cnt] of shaCountsPerZone[role].entries()) {
+        if (cnt > 1) {
+          dupGroups += 1;
+          dupExtra += (cnt - 1) * (shaSizes[role].get(sha) || 0);
+        }
+      }
+      z.duplicateGroupCount = dupGroups;
+      z.duplicateExtraBytes = dupExtra;
+    }
+  }
+
+  let inBothCount = 0;
+  let inBothBytes = 0;
+  let rawOnlyCount = 0;
+  let rawOnlyBytes = 0;
+  let libraryOnlyCount = 0;
+  let libraryOnlyBytes = 0;
+
+  for (const [sha, bytes] of shaSizes.staging.entries()) {
+    if (shaSizes.canonical.has(sha)) {
+      inBothCount += 1;
+      inBothBytes += bytes;
+    } else {
+      rawOnlyCount += 1;
+      rawOnlyBytes += bytes;
+    }
+  }
+  for (const [sha, bytes] of shaSizes.canonical.entries()) {
+    if (!shaSizes.staging.has(sha)) {
+      libraryOnlyCount += 1;
+      libraryOnlyBytes += bytes;
+    }
+  }
+
+  return {
+    zones,
+    overlap: {
+      canonicalUniqueSha: shaSizes.canonical.size,
+      stagingUniqueSha: shaSizes.staging.size,
+      inBothCount,
+      inBothBytes,
+      rawOnlyCount,
+      rawOnlyBytes,
+      libraryOnlyCount,
+      libraryOnlyBytes,
+      rawWithoutHashCount: withoutHash.staging,
+      libraryWithoutHashCount: withoutHash.canonical,
+    },
+    updatedAt: now,
+  };
+}
+
 function shouldRunScheduledMetadataScan({
   syncData = {},
   nowMs = Date.now(),
@@ -1187,6 +1329,7 @@ module.exports = {
   computeCountsResult,
   computeCountsFromBulkListing,
   computeDuplicateGroups,
+  computeZoneStatsAndOverlap,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,

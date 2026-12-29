@@ -35,6 +35,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private per-zone statistics & RAW <-> LIBRARY overlap summary.
+    match /stats/zones {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private sync watermarks and Drive changes.list tokens.
     match /syncState/{rootId} {
       allow read, write: if isAuthorizedUser();
