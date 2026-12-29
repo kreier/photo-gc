@@ -1139,6 +1139,7 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
   };
   const photoSets = { canonical: new Set(), staging: new Set(), quarantine: new Set() };
   const shaSizes = { canonical: new Map(), staging: new Map() };
+  const shaYears = { canonical: new Map(), staging: new Map() };
   const shaCountsPerZone = { canonical: new Map(), staging: new Map() };
   const withoutHash = { canonical: 0, staging: 0 };
 
@@ -1185,7 +1186,12 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
       if (!sha) {
         withoutHash[role] += 1;
       } else {
-        if (!shaSizes[role].has(sha)) shaSizes[role].set(sha, sizeBytes);
+        if (!shaSizes[role].has(sha)) {
+          shaSizes[role].set(sha, sizeBytes);
+          shaYears[role].set(sha, yearKey);
+        } else if (shaYears[role].get(sha) === "unknown" && yearKey !== "unknown") {
+          shaYears[role].set(sha, yearKey);
+        }
         shaCountsPerZone[role].set(sha, (shaCountsPerZone[role].get(sha) || 0) + 1);
       }
     }
@@ -1218,20 +1224,31 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
   let rawOnlyBytes = 0;
   let libraryOnlyCount = 0;
   let libraryOnlyBytes = 0;
+  const overlapByYear = {};
+  const bumpOverlapYear = (yr, field) => {
+    const key = yr || "unknown";
+    if (!overlapByYear[key]) overlapByYear[key] = { inBoth: 0, rawOnly: 0, libraryOnly: 0 };
+    overlapByYear[key][field] += 1;
+  };
 
   for (const [sha, bytes] of shaSizes.staging.entries()) {
     if (shaSizes.canonical.has(sha)) {
       inBothCount += 1;
       inBothBytes += bytes;
+      const canonYr = shaYears.canonical.get(sha);
+      const stageYr = shaYears.staging.get(sha);
+      bumpOverlapYear(canonYr && canonYr !== "unknown" ? canonYr : stageYr, "inBoth");
     } else {
       rawOnlyCount += 1;
       rawOnlyBytes += bytes;
+      bumpOverlapYear(shaYears.staging.get(sha), "rawOnly");
     }
   }
   for (const [sha, bytes] of shaSizes.canonical.entries()) {
     if (!shaSizes.staging.has(sha)) {
       libraryOnlyCount += 1;
       libraryOnlyBytes += bytes;
+      bumpOverlapYear(shaYears.canonical.get(sha), "libraryOnly");
     }
   }
 
@@ -1248,9 +1265,108 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
       libraryOnlyBytes,
       rawWithoutHashCount: withoutHash.staging,
       libraryWithoutHashCount: withoutHash.canonical,
+      byYear: sortKeys(overlapByYear),
     },
     updatedAt: now,
   };
+}
+
+const LOCATION_GRID_STEPS = [0.01, 0.05, 0.1, 0.25, 0.5];
+const MAX_LOCATION_CLUSTERS_PER_ZONE = 4000;
+const MAX_LOCATIONS_PAYLOAD_BYTES = 750 * 1024;
+
+function clusterPointsForZone(points, step) {
+  const decimals = step < 0.05 ? 2 : step < 0.1 ? 2 : 1;
+  const factor = Math.pow(10, decimals);
+  const buckets = new Map();
+  for (const pt of points) {
+    const rLat = Math.round(Math.round(pt.lat / step) * step * factor) / factor;
+    const rLng = Math.round(Math.round(pt.lng / step) * step * factor) / factor;
+    const key = `${rLat},${rLng}`;
+    const existing = buckets.get(key);
+    if (!existing) {
+      buckets.set(key, {
+        lat: rLat,
+        lng: rLng,
+        count: 1,
+        sampleId: pt.id,
+        thumbPath: pt.thumbPath || "",
+      });
+    } else {
+      existing.count += 1;
+      if (!existing.thumbPath && pt.thumbPath) {
+        existing.sampleId = pt.id;
+        existing.thumbPath = pt.thumbPath;
+      }
+    }
+  }
+  const clusters = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
+  return clusters.map((c) => [c.lat, c.lng, c.count, c.sampleId, c.thumbPath]);
+}
+
+/**
+ * Aggregates all geotagged `present` files into compact grid clusters per zone
+ * (`canonical` = LIBRARY, `staging` = RAW) guaranteed to fit in a single Firestore
+ * document (`stats/locations`, 1 read for the entire world map).
+ */
+function computeLocationClusters({ fileRecords = {}, now = new Date().toISOString() }) {
+  const pointsByZone = { canonical: [], staging: [] };
+  for (const [docId, rec] of Object.entries(fileRecords || {})) {
+    if (!rec || rec.state !== "present") continue;
+    const gps = rec.gps;
+    if (!gps || typeof gps.lat !== "number" || typeof gps.lng !== "number") continue;
+    if (gps.lat < -90 || gps.lat > 90 || gps.lng < -180 || gps.lng > 180) continue;
+    const role = resolveEffectiveRootRole(rec.relPath || "", rec.rootRole || "staging");
+    if (role !== "canonical" && role !== "staging") continue;
+    const thumbPath = rec.thumbStatus === "ready" && rec.thumbPath ? String(rec.thumbPath) : "";
+    pointsByZone[role].push({
+      id: String(rec.driveFileId || docId),
+      lat: gps.lat,
+      lng: gps.lng,
+      thumbPath,
+    });
+  }
+
+  let selected = null;
+  for (const step of LOCATION_GRID_STEPS) {
+    const zones = {};
+    let maxClusters = 0;
+    for (const role of ["canonical", "staging"]) {
+      const pts = pointsByZone[role];
+      const clusters = clusterPointsForZone(pts, step);
+      maxClusters = Math.max(maxClusters, clusters.length);
+      zones[role] = {
+        totalGeotagged: pts.length,
+        clusterCount: clusters.length,
+        precisionDeg: step,
+        clusters,
+      };
+    }
+    const candidate = {
+      schemaVersion: 1,
+      precisionDeg: step,
+      updatedAt: now,
+      zones,
+    };
+    const byteLen = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+    selected = candidate;
+    if (maxClusters <= MAX_LOCATION_CLUSTERS_PER_ZONE && byteLen <= MAX_LOCATIONS_PAYLOAD_BYTES) {
+      break;
+    }
+  }
+
+  // Final safety trim if an extreme dataset still exceeded MAX_LOCATIONS_PAYLOAD_BYTES at 0.5 deg.
+  if (selected && Buffer.byteLength(JSON.stringify(selected), "utf8") > MAX_LOCATIONS_PAYLOAD_BYTES) {
+    for (const role of ["canonical", "staging"]) {
+      selected.zones[role].clusters = selected.zones[role].clusters
+        .slice(0, 1800)
+        .map(([lat, lng, count, sampleId]) => [lat, lng, count, sampleId, ""]);
+      selected.zones[role].clusterCount = selected.zones[role].clusters.length;
+      selected.zones[role].truncated = true;
+    }
+  }
+
+  return selected;
 }
 
 function shouldRunScheduledMetadataScan({
@@ -1330,6 +1446,7 @@ module.exports = {
   computeCountsFromBulkListing,
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
+  computeLocationClusters,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,

@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" crossorigin="" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=1.1.7" />
+  <link rel="stylesheet" href="/css/styles.css?v=1.1.8" />
 </head>
 <body>
   <header class="site-header">
@@ -19,7 +19,7 @@
       <div class="brand-wrap">
         <img src="/icon.svg" alt="" class="brand-icon" />
         <div class="brand">photo-<span>gc</span></div>
-        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v1.1.7</span>
+        <span id="appVersion" class="quota-pill" title="Deployed frontend version">v1.1.8</span>
       </div>
       <div class="auth-bar">
         <button id="themeBtn" class="secondary icon-btn" type="button" title="Toggle light / dark appearance">☀ Light</button>
@@ -75,7 +75,13 @@
 
       <section class="charts-stack" aria-label="Aggregate distributions">
         <div class="card">
-          <div class="section-heading"><span>By Year</span><span id="chartYearCount" class="badge muted hidden">0</span></div>
+          <div class="section-heading" style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+            <span style="display:inline-flex;align-items:center;gap:0.4rem;">By Year <span id="chartYearCount" class="badge muted hidden">0</span></span>
+            <div class="scale-toggle" role="group" aria-label="Year chart scale">
+              <button type="button" class="scale-btn active" data-public-year-scale="linear">Linear</button>
+              <button type="button" class="scale-btn" data-public-year-scale="log">Log</button>
+            </div>
+          </div>
           <div id="chartYear"><p class="muted" style="font-size:0.84rem;">—</p></div>
         </div>
         <div class="charts-grid-2">
@@ -143,7 +149,7 @@
   </div>
 
   <footer>
-    <span id="footerVersion">photo-gc v1.1.7 (photo-gc-shell-v25)</span> &middot; Firebase Blaze &middot;
+    <span id="footerVersion">photo-gc v1.1.8 (photo-gc-shell-v26)</span> &middot; Firebase Blaze &middot;
     <a href="https://github.com/kreier/photo-gc" target="_blank" rel="noopener">GitHub</a>
     &middot;
     <a href="https://github.com/kreier/photo-gc/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
@@ -164,6 +170,6 @@
   <script src="/__/firebase/init.js"></script>
 
   <!-- Zero-build native ES modules (ADR-0009) -->
-  <script type="module" src="/js/app.js?v=1.1.7"></script>
+  <script type="module" src="/js/app.js?v=1.1.8"></script>
 </body>
 </html>

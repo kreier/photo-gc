@@ -15,6 +15,7 @@ const {
   computeCountsFromBulkListing,
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
+  computeLocationClusters,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,
@@ -436,7 +437,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v25");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v26");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -648,4 +649,24 @@ test("v1.1.7: computeZoneStatsAndOverlap splits LIBRARY/RAW and calculates exact
   assert.equal(res.overlap.rawOnlyBytes, 3000);
   assert.equal(res.overlap.libraryOnlyCount, 1);
   assert.equal(res.overlap.libraryOnlyBytes, 2000);
+  assert.deepEqual(res.overlap.byYear["2025"], { inBoth: 1, rawOnly: 0, libraryOnly: 1 });
+  assert.deepEqual(res.overlap.byYear["2024"], { inBoth: 0, rawOnly: 1, libraryOnly: 0 });
+});
+
+test("v1.1.8: computeLocationClusters aggregates GPS into compact 1-read tuples per zone", () => {
+  const fileRecords = {
+    a1: { driveFileId: "a1", state: "present", relPath: "library/2025/a1.jpg", gps: { lat: 13.751, lng: 100.501 }, thumbStatus: "ready", thumbPath: "thumbs/aa.webp" },
+    a2: { driveFileId: "a2", state: "present", relPath: "library/2025/a2.jpg", gps: { lat: 13.754, lng: 100.503 } },
+    a3: { driveFileId: "a3", state: "present", relPath: "raw/a3.jpg", gps: { lat: 52.52, lng: 13.405 } },
+    bad: { driveFileId: "bad", state: "missing", relPath: "library/gone.jpg", gps: { lat: 10, lng: 10 } },
+    nogps: { driveFileId: "nogps", state: "present", relPath: "library/no.jpg" },
+  };
+  const doc = computeLocationClusters({ fileRecords, now: "2026-12-29T11:20:00.000Z" });
+  assert.equal(doc.precisionDeg, 0.01);
+  assert.equal(doc.zones.canonical.totalGeotagged, 2);
+  assert.equal(doc.zones.canonical.clusterCount, 1);
+  assert.deepEqual(doc.zones.canonical.clusters[0], [13.75, 100.5, 2, "a1", "thumbs/aa.webp"]);
+  assert.equal(doc.zones.staging.totalGeotagged, 1);
+  assert.equal(doc.zones.staging.clusterCount, 1);
+  assert.deepEqual(doc.zones.staging.clusters[0], [52.52, 13.41, 1, "a3", ""]);
 });

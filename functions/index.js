@@ -36,6 +36,7 @@ const {
   finalizeCountsFromFolderMap,
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
+  computeLocationClusters,
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
@@ -311,7 +312,10 @@ exports.getOrCreateThumbnail = onCall(
 
 // --- Native Blaze-Plan Drive Scanning (Cloud Functions 2nd gen) ---
 
-const FUNCTION_SCANNER_VERSION = "1.1.7-fn";
+const FUNCTION_SCANNER_VERSION = "1.1.9-fn";
+const FINGERPRINT_FILE_FIELDS =
+  "id,name,mimeType,size,modifiedTime,headRevisionId,sha256Checksum,trashed";
+const METADATA_LIST_CONCURRENCY = 6;
 const FIRESTORE_BATCH_LIMIT = 450;
 const COUNT_CHECKPOINT_INLINE_LIMIT = 8000;
 const COUNT_CHECKPOINT_CHUNK_SIZE = 5000;
@@ -363,6 +367,26 @@ async function resolveScanRoot(requestedRootId) {
     config: data.config || {},
     configHash: data.configHash || "",
   };
+}
+
+async function listDriveChildrenWithRetry(drive, folderId, fields) {
+  const results = [];
+  let pageToken = null;
+  const query = `'${folderId}' in parents and trashed = false`;
+  do {
+    const resp = await listDrivePageWithRetry(drive, {
+      q: query,
+      pageSize: 1000,
+      fields: `nextPageToken,files(${fields})`,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      pageToken: pageToken || undefined,
+    });
+    const batch = (resp && resp.data && resp.data.files) || [];
+    results.push(...batch);
+    pageToken = (resp && resp.data && resp.data.nextPageToken) || null;
+  } while (pageToken);
+  return results;
 }
 
 async function listFolderChildren(drive, folderId, fields) {
@@ -1462,132 +1486,192 @@ async function executeMetadataScan({
       let totalWrites = 0;
       let totalFileReads = 0;
       let paused = false;
+      let lastSkipProgressMs = 0;
+      let lastSkipCheckpointMs = Date.now();
       const errors = [];
 
-      while (queue.length > 0) {
+      while (queue.length > 0 && !paused) {
         const elapsedSec = (Date.now() - startedMs) / 1000;
         if (elapsedSec >= safeMaxSeconds || totalWrites >= safeMaxFiles) {
           paused = true;
           break;
         }
 
-        const current = queue.shift();
-        const folderNow = new Date().toISOString();
+        // Prefetch up to 6 folders in parallel. Already-indexed folders fetch only the
+        // lightweight fingerprint fields; new/unscanned folders fetch full fields in 1 round-trip.
+        const wave = queue.splice(0, Math.min(queue.length, METADATA_LIST_CONCURRENCY));
+        const waveResults = await Promise.all(
+          wave.map(async (entry) => {
+            const known = folderMap[entry.id];
+            const usedLightFields =
+              !forceRescan &&
+              Boolean(known && known.dirFingerprint && known.metaScannedAt && known.directSummary);
+            const reqFields = usedLightFields ? FINGERPRINT_FILE_FIELDS : FULL_FILE_FIELDS;
+            try {
+              const children = await listDriveChildrenWithRetry(drive, entry.id, reqFields);
+              return { entry, children, usedLightFields, error: null };
+            } catch (err) {
+              return { entry, children: null, usedLightFields, error: err };
+            }
+          })
+        );
 
-        // 1. List direct children of this single folder only.
-        let children;
-        try {
-          children = await listFolderChildren(drive, current.id, FULL_FILE_FIELDS);
-        } catch (err) {
-          errors.push({
-            folderId: current.id,
-            relPath: current.relPath || "",
-            error: err && err.message ? err.message : String(err),
+        for (let wi = 0; wi < waveResults.length; wi++) {
+          const iterElapsedSec = (Date.now() - startedMs) / 1000;
+          if (iterElapsedSec >= safeMaxSeconds || totalWrites >= safeMaxFiles) {
+            queue.unshift(...wave.slice(wi));
+            paused = true;
+            break;
+          }
+
+          const { entry: current, usedLightFields, error: listErr } = waveResults[wi];
+          let children = waveResults[wi].children;
+          const folderNow = new Date().toISOString();
+
+          if (listErr) {
+            errors.push({
+              folderId: current.id,
+              relPath: current.relPath || "",
+              error: listErr && listErr.message ? listErr.message : String(listErr),
+            });
+            foldersCompletedTotal += 1;
+            continue;
+          }
+
+          // Deterministic ordering (matches kreier/bilder).
+          children.sort((a, b) => {
+            const na = String(a.name || "").toLowerCase();
+            const nb = String(b.name || "").toLowerCase();
+            if (na !== nb) return na < nb ? -1 : 1;
+            return String(a.id || "").localeCompare(String(b.id || ""));
           });
-          foldersCompletedTotal += 1;
-          continue;
-        }
 
-        // Deterministic ordering (matches kreier/bilder).
-        children.sort((a, b) => {
-          const na = String(a.name || "").toLowerCase();
-          const nb = String(b.name || "").toLowerCase();
-          if (na !== nb) return na < nb ? -1 : 1;
-          return String(a.id || "").localeCompare(String(b.id || ""));
-        });
+          let directNonFolders = [];
+          for (const raw of children) {
+            if (raw.trashed) continue;
+            const name = String(raw.name || "");
+            const relPath = current.relPath ? `${current.relPath}/${name}` : name;
+            const item = Object.assign({}, raw, { name, relPath, parentId: current.id });
 
-        const directNonFolders = [];
-        for (const raw of children) {
-          if (raw.trashed) continue;
-          const name = String(raw.name || "");
-          const relPath = current.relPath ? `${current.relPath}/${name}` : name;
-          const item = Object.assign({}, raw, { name, relPath, parentId: current.id });
+            if (item.mimeType === GOOGLE_FOLDER_MIME) {
+              const cls = classifyDriveItem(item, root.config);
+              if (cls.kind === "excluded") {
+                excluded += 1;
+                continue;
+              }
+              const subRole = resolveEffectiveRootRole(relPath, root.role);
+              if (!folderMap[item.id]) {
+                folderMap[item.id] = {
+                  folderId: item.id,
+                  scanRootId: root.rootId,
+                  rootRole: subRole,
+                  name,
+                  parentId: current.id,
+                  relPath,
+                  directFileCount: 0,
+                  directBytes: 0,
+                  totalFileCount: 0,
+                  totalBytes: 0,
+                };
+              } else {
+                folderMap[item.id].scanRootId = root.rootId;
+                folderMap[item.id].rootRole = subRole;
+                folderMap[item.id].name = name;
+                folderMap[item.id].parentId = current.id;
+                folderMap[item.id].relPath = relPath;
+              }
+              if (!visited.has(item.id)) {
+                visited.add(item.id);
+                queue.push({ id: item.id, relPath, parentId: current.id, name });
+              }
+            } else {
+              directNonFolders.push(item);
+            }
+          }
 
-          if (item.mimeType === GOOGLE_FOLDER_MIME) {
-            const cls = classifyDriveItem(item, root.config);
-            if (cls.kind === "excluded") {
-              excluded += 1;
+          // 2. Folder fingerprint check: skip Firestore files/ reads & writes if unchanged!
+          let dirFingerprint = computeFolderFingerprint(directNonFolders);
+          const existingFolder = folderMap[current.id] || {};
+          if (
+            !forceRescan &&
+            existingFolder.dirFingerprint === dirFingerprint &&
+            existingFolder.metaScannedAt &&
+            existingFolder.directSummary
+          ) {
+            foldersSkipped += 1;
+            foldersCompletedTotal += 1;
+
+            const remainingNow = wave.length - (wi + 1) + queue.length;
+            const totalEst = Math.max(foldersCompletedTotal + remainingNow, 1);
+            const pct = Math.min(96, Math.round((foldersCompletedTotal / totalEst) * 95));
+            const nowMs = Date.now();
+            if (nowMs - lastSkipProgressMs >= 1200 || remainingNow === 0) {
+              lastSkipProgressMs = nowMs;
+              await updateRun({
+                status: "running",
+                progress: {
+                  phase: "scanning",
+                  foldersScanned,
+                  foldersSkipped,
+                  foldersRemaining: remainingNow,
+                  filesWritten: totalWrites,
+                  percent: pct,
+                  message: `Skipped unchanged "${current.relPath || "(root)"}" (${foldersCompletedTotal}/${totalEst} folders · ${existingStats.totalFiles ?? 0} files indexed)`,
+                  updatedAt: new Date().toISOString(),
+                },
+              }).catch(() => {});
+            }
+            if (foldersSkipped % 60 === 0 || nowMs - lastSkipCheckpointMs >= 25000) {
+              lastSkipCheckpointMs = nowMs;
+              await syncRef.set(
+                {
+                  rootId: root.rootId,
+                  scanQueue: wave.slice(wi + 1).concat(queue),
+                  scanVisited: Array.from(visited),
+                  scanFoldersDone: foldersCompletedTotal,
+                  pendingStartPageToken,
+                  lastRunId: runId,
+                  scanLock: {
+                    runId,
+                    owner: trigger,
+                    expiresAtMs: Date.now() + METADATA_SCAN_LEASE_MS,
+                  },
+                  updatedAt: new Date().toISOString(),
+                },
+                { merge: true }
+              );
+            }
+            continue;
+          }
+
+          // Folder changed — if we prefetched lightweight fingerprint fields, fetch full EXIF/GPS now.
+          if (usedLightFields) {
+            try {
+              const fullChildren = await listDriveChildrenWithRetry(drive, current.id, FULL_FILE_FIELDS);
+              fullChildren.sort((a, b) => {
+                const na = String(a.name || "").toLowerCase();
+                const nb = String(b.name || "").toLowerCase();
+                if (na !== nb) return na < nb ? -1 : 1;
+                return String(a.id || "").localeCompare(String(b.id || ""));
+              });
+              directNonFolders = [];
+              for (const raw of fullChildren) {
+                if (raw.trashed || raw.mimeType === GOOGLE_FOLDER_MIME) continue;
+                const name = String(raw.name || "");
+                const relPath = current.relPath ? `${current.relPath}/${name}` : name;
+                directNonFolders.push(Object.assign({}, raw, { name, relPath, parentId: current.id }));
+              }
+              dirFingerprint = computeFolderFingerprint(directNonFolders);
+            } catch (err) {
+              errors.push({
+                folderId: current.id,
+                relPath: current.relPath || "",
+                error: err && err.message ? err.message : String(err),
+              });
+              foldersCompletedTotal += 1;
               continue;
             }
-            const subRole = resolveEffectiveRootRole(relPath, root.role);
-            if (!folderMap[item.id]) {
-              folderMap[item.id] = {
-                folderId: item.id,
-                scanRootId: root.rootId,
-                rootRole: subRole,
-                name,
-                parentId: current.id,
-                relPath,
-                directFileCount: 0,
-                directBytes: 0,
-                totalFileCount: 0,
-                totalBytes: 0,
-              };
-            } else {
-              folderMap[item.id].scanRootId = root.rootId;
-              folderMap[item.id].rootRole = subRole;
-              folderMap[item.id].name = name;
-              folderMap[item.id].parentId = current.id;
-              folderMap[item.id].relPath = relPath;
-            }
-            if (!visited.has(item.id)) {
-              visited.add(item.id);
-              queue.push({ id: item.id, relPath, parentId: current.id, name });
-            }
-          } else {
-            directNonFolders.push(item);
           }
-        }
-
-        // 2. Folder fingerprint check: skip Firestore files/ reads & writes if unchanged!
-        const dirFingerprint = computeFolderFingerprint(directNonFolders);
-        const existingFolder = folderMap[current.id] || {};
-        if (
-          !forceRescan &&
-          existingFolder.dirFingerprint === dirFingerprint &&
-          existingFolder.metaScannedAt &&
-          existingFolder.directSummary
-        ) {
-          foldersSkipped += 1;
-          foldersCompletedTotal += 1;
-
-          // Update progress without burning files/ reads or writes.
-          const totalEst = Math.max(foldersCompletedTotal + queue.length, 1);
-          const pct = Math.min(96, Math.round((foldersCompletedTotal / totalEst) * 95));
-          await updateRun({
-            status: "running",
-            progress: {
-              phase: "scanning",
-              foldersScanned,
-              foldersSkipped,
-              foldersRemaining: queue.length,
-              filesWritten: totalWrites,
-              percent: pct,
-              message: `Skipped unchanged "${current.relPath || "(root)"}" (${foldersCompletedTotal}/${totalEst} folders · ${existingStats.totalFiles ?? 0} files indexed)`,
-              updatedAt: new Date().toISOString(),
-            },
-          });
-          if (foldersSkipped % 15 === 0) {
-            await syncRef.set(
-              {
-                rootId: root.rootId,
-                scanQueue: queue,
-                scanVisited: Array.from(visited),
-                scanFoldersDone: foldersCompletedTotal,
-                pendingStartPageToken,
-                lastRunId: runId,
-                scanLock: {
-                  runId,
-                  owner: trigger,
-                  expiresAtMs: Date.now() + METADATA_SCAN_LEASE_MS,
-                },
-                updatedAt: new Date().toISOString(),
-              },
-              { merge: true }
-            );
-          }
-          continue;
-        }
 
         // 3. Query ONLY this folder's existing files & findings (no full collection scan!).
         const [existingFilesSnap, existingFindingsSnap] = await Promise.all([
@@ -1793,7 +1877,7 @@ async function executeMetadataScan({
         await syncRef.set(
           {
             rootId: root.rootId,
-            scanQueue: queue,
+            scanQueue: wave.slice(wi + 1).concat(queue),
             scanVisited: Array.from(visited),
             scanFoldersDone: foldersCompletedTotal,
             pendingStartPageToken,
@@ -1808,7 +1892,8 @@ async function executeMetadataScan({
           { merge: true }
         );
 
-        const totalEst = Math.max(foldersCompletedTotal + queue.length, 1);
+        const remainingAfterDirty = wave.length - (wi + 1) + queue.length;
+        const totalEst = Math.max(foldersCompletedTotal + remainingAfterDirty, 1);
         const pct = Math.min(98, Math.round((foldersCompletedTotal / totalEst) * 98));
         await updateRun({
           status: "running",
@@ -1816,14 +1901,15 @@ async function executeMetadataScan({
             phase: "indexing",
             foldersScanned,
             foldersSkipped,
-            foldersRemaining: queue.length,
+            foldersRemaining: remainingAfterDirty,
             filesWritten: totalWrites,
             percent: pct,
             message: `Saved "${current.relPath || "(root)"}" (${foldersCompletedTotal}/${totalEst} folders · ${existingStats.totalFiles.toLocaleString()} files total · ${Object.keys(existingStats.byYear || {}).filter((y) => y !== "unknown").length} years)`,
             updatedAt: new Date().toISOString(),
           },
         });
-      }
+        } // end wave loop
+      } // end while queue.length > 0
 
       const finalNow = new Date().toISOString();
       recomputeRecursiveFolderCounts(folderMap);
@@ -2572,6 +2658,7 @@ exports.analyzeLibraryCuration = onCall(
         "takenAtSource",
         "year",
         "hasGps",
+        "gps",
         "cameraMake",
         "cameraModel",
         "rating",
@@ -2646,6 +2733,7 @@ exports.analyzeLibraryCuration = onCall(
       }
 
       const zoneSummary = computeZoneStatsAndOverlap({ fileRecords, folderMap, now });
+      const locationClusters = computeLocationClusters({ fileRecords, now });
       const dupGroups = computeDuplicateGroups(fileRecords, now);
       const dupExtraBytes = Object.values(dupGroups).reduce(
         (sum, g) => sum + Number(g.extraBytes || 0),
@@ -2717,6 +2805,11 @@ exports.analyzeLibraryCuration = onCall(
       });
 
       ops.push({
+        path: "stats/locations",
+        data: locationClusters,
+      });
+
+      ops.push({
         path: "stats/diff_summary",
         data: {
           scope: hasCanonicalAny ? "canonical" : "all",
@@ -2741,6 +2834,17 @@ exports.analyzeLibraryCuration = onCall(
         tombstoneCount: Number(tombstonesCount || 0),
         stackCount: Number(stacksCount || 0),
         zones: zoneSummary,
+        locationsMeta: {
+          precisionDeg: locationClusters.precisionDeg,
+          canonical: {
+            totalGeotagged: locationClusters.zones.canonical.totalGeotagged,
+            clusterCount: locationClusters.zones.canonical.clusterCount,
+          },
+          staging: {
+            totalGeotagged: locationClusters.zones.staging.totalGeotagged,
+            clusterCount: locationClusters.zones.staging.clusterCount,
+          },
+        },
         writes,
         elapsedMs: Date.now() - startedMs,
       };

@@ -41,6 +41,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private pre-aggregated GPS world map clusters (1 Firestore read for all geotagged photos).
+    match /stats/locations {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private sync watermarks and Drive changes.list tokens.
     match /syncState/{rootId} {
       allow read, write: if isAuthorizedUser();

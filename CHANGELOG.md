@@ -5,6 +5,25 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.8] - 2026-12-29
+
+### Added
+- **Per-year `LIBRARY` vs extra in `RAW` coverage table** (`functions/scanner.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Extended `computeZoneStatsAndOverlap` with `overlap.byYear` (`inBoth`, `rawOnly`, `libraryOnly`) computed strictly from existing Firestore `files/` records (zero Drive API calls).
+  - Rendered a per-year coverage table with inline mix bar inside **Stats → RAW ↔ LIBRARY Coverage**.
+  - Clarified fallback messaging when `stats/zones` has not been computed yet so it prompts **Analyze Overlap** (Firestore-only) instead of **Scan Metadata**.
+- **`Linear / Log` toggle & wide-screen (`>= 1700px`) labels for By Year chart** (`public/js/app.js`, `public/index.html`, `public/css/styles.css`):
+  - Added a persistent `Linear / Log` scale toggle (using `log10(count + 1)`) on both **Stats** and the public dashboard while keeping exact absolute counts in labels and tooltips.
+  - Added explicit `@media (min-width: 1700px)` rules so every year label and absolute count displays cleanly on wide viewports (and expanded max container width to `min(1920px, 97vw)`).
+- **1-read pre-aggregated World Map (`stats/locations`)** (`functions/scanner.js`, `functions/index.js`, `firestore.rules`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added `computeLocationClusters` (adaptive grid precision `0.01°`–`0.5°`, keeping payload well under Firestore's 1 MiB document limit) inside `analyzeLibraryCuration` (with `gps` added to `FILE_FIELDS`).
+  - Updated **Places** to load ALL geotagged coordinates per zone from `stats/locations` in **1 single Firestore read** with weighted cluster counts (`1.2k`, etc.), keeping **Browse Individual Files** as an optional fallback.
+  - Added private read rule for `stats/locations` in `firestore.rules` and unit tests in `functions/scanner.test.js`.
+- **Faster unchanged-folder skipping in `executeMetadataScan` (`1.1.9-fn`)** (`functions/index.js`):
+  - Prefetched up to `6` folders in parallel per wave using lightweight fingerprint fields (`id,name,mimeType,size,modifiedTime,headRevisionId,sha256Checksum,trashed`) for already-indexed folders (and full fields directly for new folders), fetching `FULL_FILE_FIELDS` only when a folder's `dirFingerprint` actually changes.
+  - Throttled progress-card Firestore writes during skip streaks from **every skipped folder** to every `1.2s` (and checkpoints to every `60` skips / `25s`), keeping crash-safe queue order (`wave.slice(wi + 1).concat(queue)`).
+- Bumped frontend version and PWA shell cache to `v1.1.8` (`photo-gc-shell-v26`).
+
 ## [1.1.7] - 2026-12-29
 
 ### Fixed

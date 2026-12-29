@@ -1,11 +1,11 @@
 /**
- * photo-gc v1.1.7 Main Zero-Build ES Module Application
+ * photo-gc v1.1.8 Main Zero-Build ES Module Application
  *
  * Implements ADR-0008 (Multi-Zone Canonical Archive, Quarantine, _to_purge & Tombstones)
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.7";
+import { CatalogClient } from "./catalog.js?v=1.1.8";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -23,8 +23,8 @@ import {
   resolveEffectiveRootRole,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.7";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.7";
+} from "./curation.js?v=1.1.8";
+import { PhotoLightbox } from "./lightbox.js?v=1.1.8";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -95,16 +95,24 @@ function renderBarChartHtml(
     .join("")}</div>`;
 }
 
-function renderColumnChartHtml(mapObj, emptyText = "No data yet", { clickable = false } = {}) {
+function renderColumnChartHtml(mapObj, emptyText = "No data yet", { clickable = false, scale = "linear" } = {}) {
   const entries = Object.entries(mapObj || {});
   if (!entries.length) {
     return `<p class="muted" style="font-size:0.84rem;">${esc(emptyText)}</p>`;
   }
   const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
+  const useLog = scale === "log";
+  const maxLog = useLog ? Math.log10(maxVal + 1) : 1;
   return `<div class="col-chart-wrap"><div class="col-chart">${entries
     .map(([k, v], idx) => {
       const count = Number(v) || 0;
-      const pct = Math.max(2, Math.round((count / maxVal) * 100));
+      const pct = useLog
+        ? count > 0
+          ? Math.max(4, Math.round((Math.log10(count + 1) / maxLog) * 100))
+          : 0
+        : count > 0
+        ? Math.max(2, Math.round((count / maxVal) * 100))
+        : 0;
       const yearNum = /^\d{4}$/.test(k) ? Number(k) : null;
       const nextKey = idx < entries.length - 1 ? entries[idx + 1][0] : null;
       const nextYearNum = nextKey && /^\d{4}$/.test(nextKey) ? Number(nextKey) : null;
@@ -289,9 +297,12 @@ document.addEventListener("DOMContentLoaded", () => {
   );
 
   let initialZone = "canonical";
+  let initialScale = "linear";
   try {
     const saved = localStorage.getItem("photo-gc-zone");
     if (saved === "canonical" || saved === "staging") initialZone = saved;
+    const savedScale = localStorage.getItem("photo-gc-year-scale");
+    if (savedScale === "linear" || savedScale === "log") initialScale = savedScale;
   } catch (_e) {}
 
   const state = {
@@ -300,9 +311,11 @@ document.addEventListener("DOMContentLoaded", () => {
     reviewSubTab: "duplicates",
     systemSubTab: "scans",
     activeZone: initialZone, // "canonical" (LIBRARY) | "staging" (RAW)
+    yearChartScale: initialScale, // "linear" | "log"
     activeScanRootId: "primary",
     stats: null,
     zoneStats: null,
+    locationsDoc: null,
     dbStats: null,
     thumbAutoRunning: false,
     thumbStopRequested: false,
@@ -341,7 +354,7 @@ document.addEventListener("DOMContentLoaded", () => {
       includeTagsRaw: DEFAULT_EXPORT_TAGS.join(", "),
       loadedSample: null,
     },
-    locations: { items: [], cursor: null, map: null, cluster: null },
+    locations: { items: [], cursor: null, map: null, cluster: null, mode: "clusters" },
     duplicates: { items: [], cursor: null },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
     tombstones: { items: [], cursor: null },
@@ -514,8 +527,27 @@ document.addEventListener("DOMContentLoaded", () => {
         : `Last sync: ${formatTimestamp(data.lastSyncedAt)}`;
       document.getElementById("lastSyncText").textContent = syncLabel;
 
-      const yearEl = document.getElementById("chartYear");
-      if (yearEl) yearEl.innerHTML = renderColumnChartHtml(sortYearAsc(data.byYear));
+      const renderPublicYearChart = () => {
+        const el = document.getElementById("chartYear");
+        if (el) {
+          el.innerHTML = renderColumnChartHtml(sortYearAsc(data.byYear), "No data yet", {
+            scale: state.yearChartScale,
+          });
+        }
+        document.querySelectorAll("[data-public-year-scale]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.publicYearScale === state.yearChartScale);
+        });
+      };
+      renderPublicYearChart();
+      document.querySelectorAll("[data-public-year-scale]").forEach((btn) => {
+        btn.onclick = () => {
+          state.yearChartScale = btn.dataset.publicYearScale === "log" ? "log" : "linear";
+          try {
+            localStorage.setItem("photo-gc-year-scale", state.yearChartScale);
+          } catch (_e) {}
+          renderPublicYearChart();
+        };
+      });
       setChartCountBadge("chartYearCount", data.byYear);
       renderBarChart("chartExt", sortMapDesc(data.byExtension), "No data yet", {
         cols: 2,
@@ -607,9 +639,10 @@ document.addEventListener("DOMContentLoaded", () => {
       try {
         const res = await catalog.analyzeLibraryCuration({});
         if (res.zones) state.zoneStats = res.zones;
+        state.locationsDoc = null;
         const secs = ((res.elapsedMs || 0) / 1000).toFixed(1);
         showScanNotice(
-          `<span><strong>Curation analysis complete</strong> in ${esc(secs)}s · ${Number(res.duplicateGroupCount || 0).toLocaleString()} duplicate groups (${esc(formatBytes(res.duplicateExtraBytes || 0))} extra) · ${Number(res.burstProposalsDetected || 0)} burst proposals (${Number(res.newProposalsWritten || 0)} new)</span>`,
+          `<span><strong>Curation &amp; overlap analysis complete</strong> in ${esc(secs)}s · ${Number(res.duplicateGroupCount || 0).toLocaleString()} duplicate groups (${esc(formatBytes(res.duplicateExtraBytes || 0))} extra) · ${Number(res.burstProposalsDetected || 0)} burst proposals (${Number(res.newProposalsWritten || 0)} new)</span>`,
           "ok"
         );
         await loadPublicDashboard();
@@ -1036,6 +1069,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       state.folders = [];
       state.zoneStats = null;
+      state.locationsDoc = null;
       state.roots = await catalog.fetchScanRoots().catch(() => []);
       syncRootSelector();
       await loadPublicDashboard();
@@ -3136,9 +3170,200 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("loadMoreLocations")?.addEventListener("click", () => loadLocationsPage(true));
   }
 
+  function drawClusteredPlacesView(zoneLoc, zoneLabel) {
+    destroyLocationsMap();
+    const clustersRaw = Array.isArray(zoneLoc?.clusters) ? zoneLoc.clusters : [];
+    const totalGeotagged = Number(zoneLoc?.totalGeotagged || 0);
+    const precisionDeg = zoneLoc?.precisionDeg ?? state.locationsDoc?.precisionDeg ?? 0.01;
+    const hasLeaflet = typeof window.L !== "undefined";
+
+    const mapHtml = hasLeaflet
+      ? `<div id="locationsMap" class="locations-map" aria-label="Interactive photo locations map"></div>`
+      : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
+
+    const topCards = clustersRaw
+      .slice(0, 40)
+      .map(([lat, lng, count, sampleId]) => {
+        const key = `${lat},${lng}`;
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(key)}`;
+        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=12/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+        return `
+          <div class="panel" style="margin-bottom:0;">
+            <div class="item-row">
+              <div>
+                <span class="mono" style="font-weight:600;">${esc(key)}</span>
+                <span class="badge info" style="margin-left:0.4rem;">${Number(count).toLocaleString()} photo${count === 1 ? "" : "s"}</span>
+              </div>
+              <div style="font-size:0.8rem;display:flex;gap:0.6rem;align-items:center;">
+                ${sampleId ? `<button class="secondary icon-btn" type="button" data-loc-file="${esc(sampleId)}">Sample</button>` : ""}
+                <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a>
+                <a href="${osm}" target="_blank" rel="noopener">OSM</a>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    viewContent.innerHTML = `
+      <div class="stats-meta">
+        <span class="muted">
+          <strong>${esc(zoneLabel)}</strong> · ALL <strong>${totalGeotagged.toLocaleString()}</strong> geotagged photos across <strong>${clustersRaw.length.toLocaleString()}</strong> grid locations
+          <span class="badge ok" style="margin-left:0.35rem;">1 read · ${esc(precisionDeg)}° grid</span>
+          ${zoneLoc?.truncated ? `<span class="badge warn">trimmed to fit 1 MiB</span>` : ""}
+        </span>
+        <div class="chip-row">
+          <button class="secondary icon-btn" type="button" id="btnRefreshLocations">Rebuild Locations</button>
+          <button class="secondary icon-btn" type="button" id="btnBrowseIndividualGps">Browse Individual Files</button>
+        </div>
+      </div>
+      ${mapHtml}
+      <div class="list-stack" style="margin-top:0.75rem;">${topCards || `<div class="panel muted">No geotagged photos in ${esc(zoneLabel)}.</div>`}</div>
+      ${clustersRaw.length > 40 ? `<p class="muted" style="font-size:0.78rem;margin-top:0.5rem;">Showing top 40 of ${clustersRaw.length.toLocaleString()} locations in list — all ${clustersRaw.length.toLocaleString()} are plotted on the map above.</p>` : ""}`;
+
+    if (hasLeaflet) {
+      const mapEl = document.getElementById("locationsMap");
+      const map = window.L.map(mapEl, { worldCopyJump: true }).setView([20, 0], 2);
+      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap contributors",
+        maxZoom: 19,
+      }).addTo(map);
+
+      const clusterLayer =
+        typeof window.L.markerClusterGroup === "function"
+          ? window.L.markerClusterGroup({
+              showCoverageOnHover: false,
+              maxClusterRadius: 56,
+              iconCreateFunction: (cluster) => {
+                const children = cluster.getAllChildMarkers();
+                const totalPhotos = children.reduce((s, m) => s + (m._photoCount || 1), 0);
+                let thumbUrl = null;
+                for (const m of children) {
+                  if (m._photoThumbUrl) {
+                    thumbUrl = m._photoThumbUrl;
+                    break;
+                  }
+                }
+                const label = totalPhotos >= 1000 ? `${(totalPhotos / 1000).toFixed(1)}k` : String(totalPhotos);
+                const body = thumbUrl
+                  ? `<img src="${esc(thumbUrl)}" alt="" /><span class="map-cluster-count">${esc(label)}</span>`
+                  : `<span class="map-cluster-count" style="position:static;">${esc(label)}</span>`;
+                return window.L.divIcon({
+                  className: "map-cluster-icon",
+                  html: `<div class="map-cluster-bubble">${body}</div>`,
+                  iconSize: [48, 48],
+                  iconAnchor: [24, 24],
+                });
+              },
+            })
+          : window.L.layerGroup();
+
+      const bounds = [];
+      let thumbLoads = 0;
+      for (const [lat, lng, count, sampleId, thumbPath] of clustersRaw) {
+        bounds.push([lat, lng]);
+        const cLabel = count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count);
+        const makePinIcon = (thumbUrl) =>
+          window.L.divIcon({
+            className: "map-pin-icon",
+            html: thumbUrl
+              ? `<div class="map-thumb-pin"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /><span class="map-cluster-count">${esc(cLabel)}</span></div>`
+              : `<div class="map-thumb-pin">${esc(cLabel)}</div>`,
+            iconSize: [42, 42],
+            iconAnchor: [21, 21],
+            popupAnchor: [0, -22],
+          });
+
+        const marker = window.L.marker([lat, lng], { icon: makePinIcon(null) });
+        marker._photoCount = Number(count) || 1;
+        const coordText = `${Number(lat).toFixed(2)}, ${Number(lng).toFixed(2)}`;
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
+        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=12/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+
+        const buildPopupHtml = (thumbUrl) => `
+          <div class="map-popup">
+            ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
+            <strong>${Number(count).toLocaleString()} photo${count === 1 ? "" : "s"}</strong>
+            <div class="mono">${esc(coordText)}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-top:0.25rem;">
+              ${sampleId ? `<button type="button" data-map-detail="${esc(sampleId)}" style="padding:0.2rem 0.5rem;font-size:0.74rem;">Sample</button>` : ""}
+              <span><a href="${gmap}" target="_blank" rel="noopener">GMaps</a> &middot; <a href="${osm}" target="_blank" rel="noopener">OSM</a></span>
+            </div>
+          </div>`;
+
+        marker.bindPopup(buildPopupHtml(null));
+        marker.on("popupopen", (ev) => {
+          const container = ev.popup.getElement();
+          container
+            ?.querySelector("[data-map-detail]")
+            ?.addEventListener("click", (e) => showFileDetail(e.currentTarget.dataset.mapDetail));
+        });
+
+        // Cap eager thumbnail URL lookups on initial paint to keep storage traffic snappy.
+        if (thumbPath && sampleId && thumbLoads < 60) {
+          thumbLoads += 1;
+          catalog
+            .getThumbnailUrl({
+              driveFileId: sampleId,
+              thumbPath,
+              thumbStatus: "ready",
+              mimeType: "image/webp",
+            })
+            .then((res) => {
+              if (!res || !res.url || state.locations.map !== map) return;
+              marker._photoThumbUrl = res.url;
+              marker.setIcon(makePinIcon(res.url));
+              marker.setPopupContent(buildPopupHtml(res.url));
+              if (typeof clusterLayer.refreshClusters === "function") {
+                clusterLayer.refreshClusters(marker);
+              }
+            })
+            .catch(() => {});
+        }
+        clusterLayer.addLayer(marker);
+      }
+
+      map.addLayer(clusterLayer);
+      if (bounds.length === 1) map.setView(bounds[0], 11);
+      else if (bounds.length > 1) map.fitBounds(bounds, { padding: [32, 32], maxZoom: 13 });
+
+      state.locations.map = map;
+      state.locations.cluster = clusterLayer;
+    }
+
+    viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
+      btn.addEventListener("click", () => showFileDetail(btn.dataset.locFile));
+    });
+    document.getElementById("btnRefreshLocations")?.addEventListener("click", () => triggerScanRequest("curation"));
+    document.getElementById("btnBrowseIndividualGps")?.addEventListener("click", async () => {
+      state.locations.mode = "individual";
+      viewContent.innerHTML = `<p class="muted">Loading geotagged photos…</p>`;
+      await loadLocationsPage(false);
+    });
+  }
+
   async function renderPlaces() {
-    viewContent.innerHTML = `<p class="muted">Loading geotagged photos…</p>`;
+    viewContent.innerHTML = `<p class="muted">Loading world map locations…</p>`;
+    if (state.locations.mode === "individual") {
+      await loadLocationsPage(false);
+      return;
+    }
+    if (!state.locationsDoc) {
+      state.locationsDoc = await catalog.fetchLocationStats().catch(() => null);
+    }
+    const zoneLabel = state.activeZone === "canonical" ? "LIBRARY" : "RAW";
+    const zoneLoc = state.locationsDoc?.zones?.[state.activeZone];
+    if (zoneLoc && Array.isArray(zoneLoc.clusters)) {
+      drawClusteredPlacesView(zoneLoc, zoneLabel);
+      return;
+    }
     await loadLocationsPage(false);
+    if (!viewContent.querySelector("#btnBuildLocationsDoc")) {
+      const strip = document.createElement("div");
+      strip.className = "prompt-strip";
+      strip.innerHTML = `<span>Pre-aggregate all GPS coordinates into a single cached <code>stats/locations</code> document so this map loads in 1 read instead of paging by 100.</span><button class="icon-btn" type="button" id="btnBuildLocationsDoc">Build Locations Map</button>`;
+      viewContent.prepend(strip);
+      strip.querySelector("#btnBuildLocationsDoc")?.addEventListener("click", () => triggerScanRequest("curation"));
+    }
   }
 
   // --- Tab 6: Stats ---
@@ -3187,10 +3412,38 @@ document.addEventListener("DOMContentLoaded", () => {
     if (base.lastScanMode) syncParts.push(`(${base.lastScanMode})`);
 
     const cam = normalizeCameraMap(data.byCamera);
+    const overlapYears = overlap && overlap.byYear ? Object.entries(overlap.byYear).sort((a, b) => b[0].localeCompare(a[0])) : [];
+    const overlapYearRows = overlapYears
+      .map(([yr, row]) => {
+        const both = Number(row.inBoth || 0);
+        const rawOnly = Number(row.rawOnly || 0);
+        const libOnly = Number(row.libraryOnly || 0);
+        const sum = Math.max(both + rawOnly + libOnly, 1);
+        const bPct = Math.round((both / sum) * 100);
+        const rPct = Math.round((rawOnly / sum) * 100);
+        const lPct = Math.max(0, 100 - bPct - rPct);
+        return `
+          <tr>
+            <td class="mono"><strong>${esc(yr)}</strong></td>
+            <td style="text-align:right;" class="mono">${(both + libOnly).toLocaleString()}</td>
+            <td style="text-align:right;" class="mono">${both.toLocaleString()}</td>
+            <td style="text-align:right;" class="mono">${rawOnly > 0 ? `<strong style="color:#38bdf8;">+${rawOnly.toLocaleString()}</strong>` : `<span class="muted">0</span>`}</td>
+            <td style="text-align:right;" class="mono">${libOnly > 0 ? `<strong style="color:#f59e0b;">+${libOnly.toLocaleString()}</strong>` : `<span class="muted">0</span>`}</td>
+            <td>
+              <div class="overlap-year-bar" title="In both: ${both.toLocaleString()} · Extra in RAW: ${rawOnly.toLocaleString()} · Only in LIBRARY: ${libOnly.toLocaleString()}">
+                ${both > 0 ? `<span class="overlap-seg-both" style="width:${bPct}%"></span>` : ""}
+                ${rawOnly > 0 ? `<span class="overlap-seg-raw" style="width:${rPct}%"></span>` : ""}
+                ${libOnly > 0 ? `<span class="overlap-seg-lib" style="width:${lPct}%"></span>` : ""}
+              </div>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
     const coverageHtml = overlap
       ? `<div class="panel" style="padding:0.75rem 1rem;">
            <div class="chip-row" style="justify-content:space-between;align-items:center;gap:0.75rem;">
-             <span style="font-size:0.82rem;font-weight:600;">RAW &harr; LIBRARY Coverage (SHA-256):</span>
+             <span style="font-size:0.82rem;font-weight:600;">RAW &harr; LIBRARY Coverage (SHA-256, computed from Firestore):</span>
              <div class="chip-row">
                <span class="badge ok">In both: ${Number(overlap.inBothCount || 0).toLocaleString()} (${esc(formatBytes(overlap.inBothBytes || 0))})</span>
                <span class="badge info">RAW not in LIBRARY: ${Number(overlap.rawOnlyCount || 0).toLocaleString()} (${esc(formatBytes(overlap.rawOnlyBytes || 0))})</span>
@@ -3198,15 +3451,50 @@ document.addEventListener("DOMContentLoaded", () => {
                <span class="badge muted">Tombstones: ${Number(state.zoneStats?.tombstoneCount ?? base.tombstoneCount ?? 0).toLocaleString()}</span>
              </div>
            </div>
+           ${
+             overlapYearRows
+               ? `<details style="margin-top:0.65rem;" open>
+                    <summary class="muted" style="font-size:0.8rem;cursor:pointer;">Per-year LIBRARY vs extra in RAW (${overlapYears.length} years)</summary>
+                    <div class="table-wrap" style="margin-top:0.45rem;">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Year</th>
+                            <th style="text-align:right;">In LIBRARY</th>
+                            <th style="text-align:right;">In Both</th>
+                            <th style="text-align:right;">Extra in RAW</th>
+                            <th style="text-align:right;">Only in LIBRARY</th>
+                            <th>Mix</th>
+                          </tr>
+                        </thead>
+                        <tbody>${overlapYearRows}</tbody>
+                      </table>
+                    </div>
+                  </details>`
+               : ""
+           }
          </div>`
       : `<div class="prompt-strip">
-           <span>Run <strong>Analyze Duplicates &amp; Bursts</strong> to compute exact per-zone breakdowns and RAW &harr; LIBRARY overlap.</span>
-           <button class="icon-btn" type="button" data-trigger-scan="curation">Analyze Now</button>
+           <span>Your scanned metadata is already in Firestore — click <strong>Analyze Overlap</strong> to build <strong>${esc(zoneLabel)}</strong> charts, per-year RAW &harr; LIBRARY counts, and the 1-read GPS map (zero Drive calls).</span>
+           <button class="icon-btn" type="button" data-trigger-scan="curation">Analyze Overlap</button>
          </div>`;
+
+    const yearHeadingMeta = chartCountMeta(data.byYear);
+    const yearHeadingHtml = `
+      <div class="section-heading" style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+        <span style="display:inline-flex;align-items:center;gap:0.4rem;">
+          By Year (click any bar to browse)
+          ${yearHeadingMeta.count > 0 ? `<span class="badge muted" title="${yearHeadingMeta.count.toLocaleString()} entries · ${yearHeadingMeta.total.toLocaleString()} files total">${yearHeadingMeta.count.toLocaleString()}</span>` : ""}
+        </span>
+        <div class="scale-toggle" role="group" aria-label="Year chart scale">
+          <button type="button" class="scale-btn ${state.yearChartScale === "linear" ? "active" : ""}" data-year-scale="linear">Linear</button>
+          <button type="button" class="scale-btn ${state.yearChartScale === "log" ? "active" : ""}" data-year-scale="log">Log</button>
+        </div>
+      </div>`;
 
     viewContent.innerHTML = `
       <div class="stats-meta">
-        <span class="muted">${esc(syncParts.join(" "))}${isFallback ? " · run Analyze for exact zone charts" : ""}</span>
+        <span class="muted">${esc(syncParts.join(" "))}${isFallback ? " · click Analyze Overlap for exact zone charts (no Drive re-scan)" : ""}</span>
         <div class="chip-row">
           <button class="secondary icon-btn" type="button" data-trigger-scan="counts">Update Counts</button>
           <button class="secondary icon-btn" type="button" data-trigger-scan="curation">Analyze Overlap</button>
@@ -3247,7 +3535,7 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
       </section>
       <section class="charts-stack">
-        <div class="card">${renderChartHeadingHtml("By Year (click any bar to browse)", data.byYear)}${renderColumnChartHtml(sortYearAsc(data.byYear), "Run Scan Metadata & Years", { clickable: true })}</div>
+        <div class="card">${yearHeadingHtml}<div id="statsYearChart">${renderColumnChartHtml(sortYearAsc(data.byYear), isFallback ? "Click Analyze Overlap (reads from Firestore, no Drive scan needed)" : "Run Scan Metadata & Years", { clickable: true, scale: state.yearChartScale })}</div></div>
         <div class="charts-grid-2">
           <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
           <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
@@ -3258,14 +3546,37 @@ document.addEventListener("DOMContentLoaded", () => {
     viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
       btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
     });
-    viewContent.querySelectorAll("[data-jump-year]").forEach((col) => {
-      col.addEventListener("click", () => {
-        state.files.filterYear = col.dataset.jumpYear;
-        state.files.filterParent = "";
-        state.files.filterRole = state.activeZone;
-        state.files.filterCuration = "";
-        state.files.filterState = "all";
-        switchTab("library");
+    const wireYearJump = () => {
+      viewContent.querySelectorAll("[data-jump-year]").forEach((col) => {
+        col.addEventListener("click", () => {
+          state.files.filterYear = col.dataset.jumpYear;
+          state.files.filterParent = "";
+          state.files.filterRole = state.activeZone;
+          state.files.filterCuration = "";
+          state.files.filterState = "all";
+          switchTab("library");
+        });
+      });
+    };
+    wireYearJump();
+    viewContent.querySelectorAll("[data-year-scale]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.yearChartScale = btn.dataset.yearScale === "log" ? "log" : "linear";
+        try {
+          localStorage.setItem("photo-gc-year-scale", state.yearChartScale);
+        } catch (_e) {}
+        viewContent.querySelectorAll("[data-year-scale]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.yearScale === state.yearChartScale);
+        });
+        const chartEl = document.getElementById("statsYearChart");
+        if (chartEl) {
+          chartEl.innerHTML = renderColumnChartHtml(
+            sortYearAsc(data.byYear),
+            isFallback ? "Click Analyze Overlap (reads from Firestore, no Drive scan needed)" : "Run Scan Metadata & Years",
+            { clickable: true, scale: state.yearChartScale }
+          );
+          wireYearJump();
+        }
       });
     });
   }

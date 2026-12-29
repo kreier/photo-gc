@@ -14,7 +14,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.7";
+} from "./curation.js?v=1.1.8";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -100,6 +100,12 @@ export class CatalogClient {
 
   async fetchZoneStats() {
     const snap = await this.db.collection("stats").doc("zones").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async fetchLocationStats() {
+    const snap = await this.db.collection("stats").doc("locations").get();
     this._recordReads(1);
     return snap.exists ? snap.data() : null;
   }
