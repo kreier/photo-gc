@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.2";
+import { CatalogClient } from "./catalog.js?v=1.5.3";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -45,8 +45,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.2";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.2";
+} from "./curation.js?v=1.5.3";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.3";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -398,7 +398,7 @@ document.addEventListener("DOMContentLoaded", () => {
       status: "unimported", // "unimported" | "imported" | "all"
       sortBy: "unimported_desc", // "unimported_desc" | "total_desc" | "date_desc" | "date_asc"
     },
-    duplicates: { items: [], cursor: null },
+    duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
     tombstones: { items: [], cursor: null },
     operations: { items: [], cursor: null, filterStatus: "all" },
@@ -1707,8 +1707,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const { summary, events } = analysis;
     const base = state.stats || {};
     const zoneData = state.zoneStats?.zones?.[state.activeZone] || null;
+    const overlap = state.zoneStats?.overlap || null;
     const totalFiles = Number(zoneData?.totalFiles ?? base.totalFiles ?? 0);
     const totalBytes = Number(zoneData?.totalBytes ?? base.totalBytes ?? 0);
+    const uniqueInZone =
+      state.activeZone === "canonical"
+        ? Number(zoneData?.multiplicity?.unique ?? overlap?.canonicalUniqueSha ?? zoneData?.totalPhotos ?? totalFiles)
+        : Number(zoneData?.multiplicity?.unique ?? overlap?.stagingUniqueSha ?? zoneData?.totalPhotos ?? totalFiles);
+    const totalUniqueDb = Number(overlap?.combinedUniqueSha ?? overlap?.stagingUniqueSha ?? uniqueInZone);
+    const unimportedCount = Number(overlap?.rawOnlyCount ?? 0);
     const hasGps = Number(zoneData?.hasGpsCount ?? base.hasGpsCount ?? 0);
     const gpsPct = totalFiles ? Math.round((hasGps / totalFiles) * 100) : 0;
 
@@ -1805,10 +1812,19 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
         <div class="lib-stat-pills">
           <div class="lib-stat-pill">
-            <span class="lib-stat-pill-label">${esc(state.activeZone === "canonical" ? "LIBRARY" : "RAW")} Photos</span>
-            <span class="lib-stat-pill-val">${totalFiles.toLocaleString()}</span>
-            <span class="lib-stat-pill-sub">${esc(formatBytes(totalBytes))}</span>
+            <span class="lib-stat-pill-label">${esc(state.activeZone === "canonical" ? "Imported (Library)" : "Sources / RAW")}</span>
+            <span class="lib-stat-pill-val">${uniqueInZone.toLocaleString()}</span>
+            <span class="lib-stat-pill-sub">${totalFiles.toLocaleString()} files · ${esc(formatBytes(totalBytes))}</span>
           </div>
+          ${
+            overlap
+              ? `<button type="button" class="lib-stat-pill" data-jump-tab="stats">
+                   <span class="lib-stat-pill-label">Total Unique (All)</span>
+                   <span class="lib-stat-pill-val">${totalUniqueDb.toLocaleString()}</span>
+                   <span class="lib-stat-pill-sub">${unimportedCount.toLocaleString()} not yet imported</span>
+                 </button>`
+              : ""
+          }
           <button type="button" class="lib-stat-pill" data-jump-tab="events">
             <span class="lib-stat-pill-label">Events</span>
             <span class="lib-stat-pill-val">${summary.totalEvents.toLocaleString()}</span>
@@ -3756,13 +3772,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const { summary, years, nonYearTop, events, nested } = analysis;
     const subfolderAudit = classifyEventSubfolders(nested, events);
 
-    const canonPct = summary.totalEvents
-      ? Math.round((summary.canonicalCount / summary.totalEvents) * 100)
+    const folderDenom = summary.totalFolders || summary.totalEvents || 0;
+    const canonPct = folderDenom
+      ? Math.round((summary.canonicalCount / folderDenom) * 100)
       : 0;
     const readmeDone = summary.readmeReadyCount + summary.readmeDraftCount;
-    const readmePct = summary.totalEvents ? Math.round((readmeDone / summary.totalEvents) * 100) : 0;
-    const geoPct = summary.totalEvents ? Math.round((summary.geotaggedCount / summary.totalEvents) * 100) : 0;
-    const peoplePct = summary.totalEvents ? Math.round((summary.withPeopleCount / summary.totalEvents) * 100) : 0;
+    const readmePct = folderDenom ? Math.round((readmeDone / folderDenom) * 100) : 0;
+    const geoPct = folderDenom ? Math.round((summary.geotaggedCount / folderDenom) * 100) : 0;
+    const peoplePct = folderDenom ? Math.round((summary.withPeopleCount / folderDenom) * 100) : 0;
 
     const q = ec.search.trim().toLowerCase();
     const filtered = events.filter((e) => {
@@ -3940,9 +3957,9 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
           <div class="chip-row" style="margin-top:0.2rem;">
             <span class="badge ok">README on Drive: ${summary.readmeReadyCount}</span>
-            <span class="badge info">Canonical: ${summary.canonicalCount}/${summary.totalEvents}</span>
-            <span class="badge ${summary.geotaggedCount ? "ok" : "warn"}">Geotagged: ${summary.geotaggedCount}/${summary.totalEvents}</span>
-            <span class="badge ${summary.withPeopleCount ? "ok" : "warn"}">People: ${summary.withPeopleCount}/${summary.totalEvents}</span>
+            <span class="badge info">Canonical: ${summary.canonicalCount}/${summary.totalFolders}</span>
+            <span class="badge ${summary.geotaggedCount ? "ok" : "warn"}">Geotagged: ${summary.geotaggedCount}/${summary.totalFolders}</span>
+            <span class="badge ${summary.withPeopleCount ? "ok" : "warn"}">People: ${summary.withPeopleCount}/${summary.totalFolders}</span>
             <span class="badge muted">Public: ${events.filter((e) => e.visibility === "public").length} · Shared: ${events.filter((e) => e.visibility === "shared").length} · Private: ${events.filter((e) => e.visibility === "private").length}</span>
           </div>
         </div>
@@ -3996,28 +4013,28 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="card">
           <div class="item-row" style="margin-bottom:0.35rem;">
             <strong style="font-size:0.82rem;">Folder Standardization</strong>
-            <span class="mono muted">${summary.canonicalCount} / ${summary.totalEvents} (${canonPct}%)</span>
+            <button type="button" class="link-btn mono muted" data-ev-quick-filter="needs_rename" title="Show folders that still need renaming">${summary.canonicalCount} / ${summary.totalFolders} (${canonPct}%)</button>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, canonPct)}%;"></div></div>
         </div>
         <div class="card">
           <div class="item-row" style="margin-bottom:0.35rem;">
             <strong style="font-size:0.82rem;">README.md Coverage (Draft + Drive)</strong>
-            <span class="mono muted">${readmeDone} / ${summary.totalEvents} (${readmePct}%)</span>
+            <button type="button" class="link-btn mono muted" data-ev-quick-filter="readme_missing" title="Show folders missing README.md">${readmeDone} / ${summary.totalFolders} (${readmePct}%)</button>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, readmePct)}%;"></div></div>
         </div>
         <div class="card">
           <div class="item-row" style="margin-bottom:0.35rem;">
             <strong style="font-size:0.82rem;">Geotagged (Location / Geo)</strong>
-            <span class="mono muted">${summary.geotaggedCount} / ${summary.totalEvents} (${geoPct}%)</span>
+            <span class="mono muted">${summary.geotaggedCount} / ${summary.totalFolders} (${geoPct}%)</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, geoPct)}%;"></div></div>
         </div>
         <div class="card">
           <div class="item-row" style="margin-bottom:0.35rem;">
             <strong style="font-size:0.82rem;">People Tagged</strong>
-            <span class="mono muted">${summary.withPeopleCount} / ${summary.totalEvents} (${peoplePct}%)</span>
+            <span class="mono muted">${summary.withPeopleCount} / ${summary.totalFolders} (${peoplePct}%)</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, peoplePct)}%;"></div></div>
         </div>
@@ -4373,6 +4390,21 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    viewContent.querySelectorAll("[data-ev-quick-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.evQuickFilter;
+        if (mode === "needs_rename") {
+          ec.filterStatus = "needs_rename";
+          ec.filterReadme = "all";
+        } else if (mode === "readme_missing") {
+          ec.filterReadme = "missing";
+          ec.filterStatus = "all";
+        }
+        ec.page = 1;
+        drawEventCurationView();
+      });
+    });
+
     viewContent.querySelectorAll("[data-ev-year-row]").forEach((row) => {
       row.addEventListener("click", () => {
         const yr = row.dataset.evYearRow;
@@ -4549,11 +4581,23 @@ document.addEventListener("DOMContentLoaded", () => {
     state.duplicates.items = res.items;
 
     const sz = state.review.thumbSize;
+    const hasRelationField = res.items.some((g) => typeof g.relation === "string");
+    const relFilter = state.duplicates.filterRelation || "all";
+    const visibleDupItems = hasRelationField && relFilter !== "all"
+      ? res.items.filter((g) => g.relation === relFilter)
+      : res.items;
+
     const headerBar = `
-      <div class="toolbar" style="justify-content:space-between;">
-        <div class="chip-row" style="align-items:center;">
-          <button type="button" class="icon-btn" id="btnRunCurationAnalyze">Analyze Duplicates &amp; Bursts</button>
-          <span class="muted" style="font-size:0.8rem;">Curated copies are preferred automatically; extra copies queue to Quarantine (never deleted directly).</span>
+      <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
+        <div class="chip-row" style="align-items:center;flex-wrap:wrap;">
+          <button type="button" class="icon-btn" id="btnRunCurationAnalyze">Analyze Overlap &amp; Duplicates</button>
+          <select id="dupRelationFilter" aria-label="Filter duplicate relation">
+            <option value="canonical_dup" ${relFilter === "canonical_dup" ? "selected" : ""}>Library Duplicates</option>
+            <option value="staging_dup" ${relFilter === "staging_dup" ? "selected" : ""}>Sources Duplicates</option>
+            <option value="imported_copy" ${relFilter === "imported_copy" ? "selected" : ""}>Imported Copies (RAW ↔ Library)</option>
+            <option value="all" ${relFilter === "all" ? "selected" : ""}>All Groups</option>
+          </select>
+          <span class="muted" style="font-size:0.8rem;">Copies in both Sources &amp; Library are <strong>Imported</strong>, not duplicates.</span>
         </div>
         <div class="chip-row" style="align-items:center;">
           <span class="muted" style="font-size:0.76rem;">Preview size:</span>
@@ -4564,17 +4608,26 @@ document.addEventListener("DOMContentLoaded", () => {
             )
             .join("")}
         </div>
-      </div>`;
+      </div>
+      ${
+        res.items.length && !hasRelationField
+          ? `<div class="banner warn" style="margin-bottom:0.75rem;font-size:0.82rem;">These duplicate groups were created before <strong>v1.5.2</strong> (before distinguishing <em>Imported</em> from <em>Duplicates</em>). Click <strong>Analyze Overlap &amp; Duplicates</strong> (zero Drive calls) to refresh.</div>`
+          : ""
+      }`;
 
-    if (!res.items.length) {
-      container.innerHTML = `${headerBar}<div class="panel muted">No exact SHA-256 duplicates detected. Click <strong>Analyze Duplicates &amp; Bursts</strong> after scanning folders.</div>`;
+    if (!visibleDupItems.length) {
+      container.innerHTML = `${headerBar}<div class="panel muted">No groups match this filter on the current page. Click <strong>Analyze Overlap &amp; Duplicates</strong> after deploying v1.5.2/v1.5.3 to refresh.</div>`;
       document.getElementById("btnRunCurationAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
+      document.getElementById("dupRelationFilter")?.addEventListener("change", (e) => {
+        state.duplicates.filterRelation = e.target.value;
+        renderDuplicatesInto(container);
+      });
       return;
     }
 
     // Hydrate file metadata for groups created before v1.1.0 if `filesMeta` is absent.
     const cardsHtml = [];
-    for (const g of res.items) {
+    for (const g of visibleDupItems) {
       const copies = Array.isArray(g.filesMeta) && g.filesMeta.length
         ? g.filesMeta
         : (g.fileIds || []).map((id) => ({ driveFileId: id, relPath: id, rootRole: "staging" }));
@@ -4626,6 +4679,10 @@ document.addEventListener("DOMContentLoaded", () => {
     hydrateThumbPlaceholders(container);
 
     document.getElementById("btnRunCurationAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
+    document.getElementById("dupRelationFilter")?.addEventListener("change", (e) => {
+      state.duplicates.filterRelation = e.target.value;
+      renderDuplicatesInto(container);
+    });
     container.querySelectorAll("[data-dup-size]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.review.thumbSize = Number(btn.dataset.dupSize);
@@ -5948,7 +6005,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <strong>${esc(zoneLabel)}</strong> · ALL <strong>${totalGeotagged.toLocaleString()}</strong> geotagged photos across <strong>${clustersRaw.length.toLocaleString()}</strong> grid locations
           <span class="badge ok" style="margin-left:0.35rem;">1 read · ${esc(precisionDeg)}° grid</span>
           ${zoneLoc?.truncated ? `<span class="badge warn">trimmed to fit 1 MiB</span>` : ""}
-          ${!hasYearData ? `<span class="badge muted" title="Click Rebuild Locations to include per-region year breakdowns">rebuild for years</span>` : ""}
+          ${!hasYearData ? `<span class="badge warn" title="No Drive Scan Metadata needed — years are already in Firestore. Run Analyze Overlap to build stats/locations v2.">Run Analyze Overlap for years (no Drive scan needed)</span>` : ""}
         </span>
         <div class="chip-row">
           <div class="scale-toggle" role="group" aria-label="Map marker label mode">

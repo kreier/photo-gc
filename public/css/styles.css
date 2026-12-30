@@ -82,7 +82,7 @@ a:hover { text-decoration: underline; }
 }
 
 .header-inner {
-  max-width: 1440px;
+  max-width: 1680px;
   margin: 0 auto;
   padding: 0.75rem 1rem;
   display: flex;
@@ -94,14 +94,14 @@ a:hover { text-decoration: underline; }
 @media (min-width: 1600px) {
   .header-inner,
   main {
-    max-width: min(1760px, 96vw);
+    max-width: min(2000px, 97vw);
   }
 }
 
 @media (min-width: 1700px) {
   .header-inner,
   main {
-    max-width: min(1920px, 97vw);
+    max-width: min(2160px, 98vw);
   }
 }
 
@@ -180,7 +180,7 @@ button.link-btn:hover { background: transparent; text-decoration: underline; }
 
 /* Main layout */
 main {
-  max-width: 1440px;
+  max-width: 1680px;
   width: 100%;
   margin: 0 auto;
   padding: 1.25rem 1rem 2.5rem;

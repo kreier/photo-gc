@@ -5,6 +5,23 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.3] - 2026-12-30
+
+### Fixed
+- **Events coverage denominator bug (`666 / 654`)** (`public/js/app.js`):
+  - Switched **Folder Standardization**, **README.md Coverage**, **Geotagged**, and **People Tagged** progress bars and summary badges to divide by `summary.totalFolders` (all `library/YYYY/*` folders including **Year Collections**) so percentages never exceed `100%`.
+  - Made the **Folder Standardization** and **README.md Coverage** progress counters clickable quick filters (`needs_rename`, `readme_missing`) to jump directly to remaining folders.
+- **Library overview unique photo counts** (`public/js/app.js`):
+  - Updated the Library overview KPI pill to show **unique SHA-256 photos** (`71,737` imported in Library, with physical file count underneath) plus a **`Total Unique (All)`** pill (`108,776` across Library & Sources, showing `not yet imported`).
+- **Duplicates filter & Places year hint** (`public/js/app.js`):
+  - Added a relation filter dropdown (`Library Duplicates` default | `Sources Duplicates` | `Imported Copies` | `All Groups`) in **Review → Duplicates** with a clear banner prompting **Analyze Overlap & Duplicates** (zero Drive calls) when viewing pre-`v1.5.2` duplicate groups.
+  - Updated the **Places** missing-years badge to clarify that **no Drive `Scan Metadata` is required** — only **Analyze Overlap**.
+
+### Changed
+- **Wider desktop UI (`+240px`)** (`public/css/styles.css`):
+  - Increased `.header-inner` and `main` `max-width` from `1440px / 1760px / 1920px` to `1680px / 2000px / 2160px`.
+- Bumped frontend version and PWA shell cache to `v1.5.3` (`photo-gc-shell-v36`).
+
 ## [1.5.2] - 2026-12-30
 
 ### Changed
