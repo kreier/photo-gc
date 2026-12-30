@@ -1247,24 +1247,30 @@ pre.json-box {
 }
 
 .geo-studio-modal {
-  width: min(1480px, 97vw);
+  width: min(1760px, 98vw);
   max-height: 95vh;
 }
 
 .geo-studio-grid {
   display: grid;
-  grid-template-columns: 370px 1fr;
-  gap: 0.9rem;
+  grid-template-columns: 440px 1fr;
+  gap: 1rem;
   align-items: start;
 }
 
 .geo-studio-map {
   width: 100%;
-  height: min(68vh, 620px);
+  height: min(72vh, 680px);
   border-radius: 10px;
   border: 1px solid var(--border);
   overflow: hidden;
   background: var(--surface-2);
+}
+
+.geo-preview-strip-10 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.35rem;
 }
 
 .geo-search-results {

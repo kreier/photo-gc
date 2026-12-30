@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.9";
+} from "./curation.js?v=1.5.10";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -742,7 +742,16 @@ export class CatalogClient {
     return { items, nextCursor };
   }
 
-  async fetchFolderPreviewAndGps(folderId, { maxFiles = 40 } = {}) {
+  async resolveMapUrl(shortUrl) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("resolveMapUrl", { timeout: 20000 });
+    const res = await fn({ url: String(shortUrl || "").trim() });
+    return res && res.data ? res.data : {};
+  }
+
+  async fetchFolderPreviewAndGps(folderId, { maxFiles = 40, maxPreview = 5 } = {}) {
     if (!folderId) return { previewFiles: [], gpsFiles: [], totalFetched: 0 };
     const snap = await this.db
       .collection("files")
@@ -760,7 +769,7 @@ export class CatalogClient {
       if (ar !== br) return ar - br;
       return String(b.takenAt || "").localeCompare(String(a.takenAt || ""));
     });
-    const previewFiles = sortedPreview.slice(0, 5);
+    const previewFiles = sortedPreview.slice(0, maxPreview);
     const gpsFiles = docs
       .filter(
         (f) =>

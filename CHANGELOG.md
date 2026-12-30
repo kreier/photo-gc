@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.10] - 2026-12-30
+
+### Added
+- **DMS coordinates & short Google Maps link support** (`public/js/curation.js`, `public/js/catalog.js`, `functions/index.js`, `public/js/app.js`):
+  - Added DMS parsing in `parseGoogleMapsInput` (e.g. `10°45'37.8"N 106°41'23.1"E`, smart quotes, lowercase `n/s/e/w`, and degrees+decimal minutes).
+  - Added authenticated `resolveMapUrl` Cloud Function (restricted strictly to `maps.app.goo.gl` and `goo.gl`) to expand short Google Maps share links before extracting pin coordinates.
+- **Wider Geotag Studio with 10 previews & text editing** (`public/js/app.js`, `public/js/catalog.js`, `public/css/styles.css`):
+  - Expanded modal width to `min(1760px, 98vw)`, left panel to `440px`, and map height to `min(72vh, 680px)`.
+  - Increased folder preview strip to **up to 10 photos** (`5×2` grid).
+  - Added inline **Event Title** and **Markdown Notes** editors (synced into draft and existing `README.md`).
+- Bumped frontend version and PWA shell cache to `v1.5.10` (`photo-gc-shell-v43`).
+
 ## [1.5.9] - 2026-12-30
 
 ### Added

@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.9";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v42";
+export const APP_VERSION = "1.5.10";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v43";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2260,6 +2260,22 @@ export function sortLibraryYears(years = [], sortBy = "year_desc") {
   return arr.sort((a, b) => String(b.year).localeCompare(String(a.year)));
 }
 
+export function isShortMapUrl(raw) {
+  const s = String(raw || "").trim();
+  return /^https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps)\//i.test(s);
+}
+
+function parseDmsPart(deg, min, sec, dir) {
+  const d = Number(deg);
+  const m = Number(min || 0);
+  const s = Number(sec || 0);
+  if (!Number.isFinite(d) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
+  let val = Math.abs(d) + m / 60 + s / 3600;
+  const ch = String(dir || "").toUpperCase();
+  if (ch === "S" || ch === "W") val = -val;
+  return val;
+}
+
 export function parseGoogleMapsInput(raw) {
   const s = String(raw || "").trim();
   if (!s) return { valid: false, empty: true, error: "" };
@@ -2268,6 +2284,27 @@ export function parseGoogleMapsInput(raw) {
   const direct = parseGeoCoords(s);
   if (direct.valid && !direct.empty) {
     return { valid: true, empty: false, lat: direct.lat, lng: direct.lng, source: "coords" };
+  }
+
+  // 1b. DMS coordinates e.g. 10°45'37.8"N 106°41'23.1"E (or degrees + decimal minutes)
+  const normDms = s
+    .replace(/[′’]/g, "'")
+    .replace(/[″”]/g, '"');
+  const dmsPair = normDms.match(
+    /(\d{1,3})\s*°\s*(\d{1,2}(?:\.\d+)?)\s*'?\s*(?:(\d{1,2}(?:\.\d+)?)\s*"?)?\s*([NSns])\s*[,;\s]+\s*(\d{1,3})\s*°\s*(\d{1,2}(?:\.\d+)?)\s*'?\s*(?:(\d{1,2}(?:\.\d+)?)\s*"?)?\s*([EWew])/
+  );
+  if (dmsPair) {
+    const lat = parseDmsPart(dmsPair[1], dmsPair[2], dmsPair[3], dmsPair[4]);
+    const lng = parseDmsPart(dmsPair[5], dmsPair[6], dmsPair[7], dmsPair[8]);
+    if (lat !== null && lng !== null && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return {
+        valid: true,
+        empty: false,
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        source: "dms",
+      };
+    }
   }
 
   // 2. Google Maps !3d<lat>!4d<lng> exact pin coordinates (highest precision in place URLs)

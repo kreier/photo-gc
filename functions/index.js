@@ -3574,6 +3574,42 @@ exports.syncEventReadmesFromDrive = onCall(
  * Fast read-only refresh of `library/` folder names from Google Drive so
  * canonical naming status updates immediately without running a full file scan.
  */
+exports.resolveMapUrl = onCall(
+  {
+    region: "us-west1",
+    memory: "256MiB",
+    timeoutSeconds: 20,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const rawUrl = String((request.data && request.data.url) || "").trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      throw new HttpsError("invalid-argument", "Provide a valid http(s) Google Maps link.");
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (_e) {
+      throw new HttpsError("invalid-argument", "Invalid URL.");
+    }
+    const allowedHosts = /^(?:maps\.app\.goo\.gl|goo\.gl)$/i;
+    if (!allowedHosts.test(parsed.hostname)) {
+      throw new HttpsError("invalid-argument", "Only maps.app.goo.gl and goo.gl short links are allowed.");
+    }
+    try {
+      const resp = await fetch(rawUrl, { method: "GET", redirect: "follow" });
+      const resolvedUrl = resp && resp.url ? String(resp.url) : rawUrl;
+      return { resolvedUrl };
+    } catch (err) {
+      throw new HttpsError(
+        "unavailable",
+        `Could not expand map link: ${err && err.message ? err.message.slice(0, 140) : String(err)}`
+      );
+    }
+  }
+);
+
 exports.refreshEventFoldersFromDrive = onCall(
   {
     region: "us-west1",

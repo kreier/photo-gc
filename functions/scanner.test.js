@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v42");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v43");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1150,6 +1150,14 @@ test("v1.5.6: Google Maps URL parser & archive coherence report (checks 1–6)",
     { valid: true, empty: false, lat: 35.6895, lng: 139.6917, source: "gmaps_query" }
   );
   assert.equal(mod.parseGoogleMapsInput("not a map link").valid, false);
+  // Exact DMS coordinates & short Google Maps link detection
+  const dms = mod.parseGoogleMapsInput(`10°45'37.8"N 106°41'23.1"E`);
+  assert.equal(dms.valid, true);
+  assert.equal(dms.source, "dms");
+  assert.ok(Math.abs(dms.lat - 10.7605) < 0.0001);
+  assert.ok(Math.abs(dms.lng - 106.68975) < 0.0001);
+  assert.equal(mod.isShortMapUrl("https://maps.app.goo.gl/NdMxA6rtm96FPyc87"), true);
+  assert.equal(mod.isShortMapUrl("https://www.google.com/maps/@10,106,15z"), false);
 
   // Archive coherence report
   const coh = computeArchiveCoherenceReport({

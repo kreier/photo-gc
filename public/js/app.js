@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.9";
+import { CatalogClient } from "./catalog.js?v=1.5.10";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -30,6 +30,7 @@ import {
   formatTimestamp,
   getClusterYearBreakdown,
   isCanonicalEventFolderName,
+  isShortMapUrl,
   normalizeCameraMap,
   parseEventFolderName,
   parseGeoCoords,
@@ -46,8 +47,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.9";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.9";
+} from "./curation.js?v=1.5.10";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.10";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -2669,9 +2670,14 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
 
                 <div class="form-field">
-                  <label for="gtPasteInput">Paste Google Maps URL or Coordinates</label>
+                  <label for="gtTitle">Event Title</label>
+                  <input id="gtTitle" type="text" value="${esc(entry.title || "")}" />
+                </div>
+
+                <div class="form-field">
+                  <label for="gtPasteInput">Paste Google Maps URL, Short Link, DMS or Decimal</label>
                   <div style="display:flex;gap:0.35rem;">
-                    <input id="gtPasteInput" type="text" class="mono" placeholder="https://maps.google.com/... or 10.7769, 106.7009" style="flex:1;" />
+                    <input id="gtPasteInput" type="text" class="mono" placeholder="maps.app.goo.gl/... or 10°45'37.8&quot;N 106°41'23.1&quot;E" style="flex:1;" />
                     <button id="gtPasteApply" type="button" class="secondary icon-btn">Parse</button>
                   </div>
                   <div id="gtPasteMsg" class="ev-val-msg"></div>
@@ -2699,12 +2705,17 @@ document.addEventListener("DOMContentLoaded", () => {
                   <input id="gtGeo" type="text" class="mono" value="${esc(entry.geo || "")}" placeholder="e.g. 1.28340, 103.86070" />
                 </div>
 
+                <div class="form-field">
+                  <label for="gtBody">Notes (Markdown below frontmatter)</label>
+                  <textarea id="gtBody" style="min-height:66px;" placeholder="Optional description or highlights…">${esc(entry.body || "")}</textarea>
+                </div>
+
                 <div>
                   <div class="section-heading" style="margin-bottom:0.3rem;font-size:0.78rem;">
-                    <span>Folder Preview</span>
+                    <span>Folder Preview (up to 10 photos)</span>
                     <span id="gtGpsBadge" class="badge muted">Checking GPS…</span>
                   </div>
-                  <div id="gtPreviewStrip" class="rm-preview-strip"></div>
+                  <div id="gtPreviewStrip" class="geo-preview-strip-10"></div>
                 </div>
 
                 <div id="gtSaveMsg" class="muted" style="font-size:0.78rem;"></div>
@@ -2728,6 +2739,8 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         </div>`;
 
+      const titleInp = document.getElementById("gtTitle");
+      const bodyInp = document.getElementById("gtBody");
       const locInput = document.getElementById("gtLocation");
       const geoInput = document.getElementById("gtGeo");
       const pasteInput = document.getElementById("gtPasteInput");
@@ -2768,11 +2781,29 @@ document.addEventListener("DOMContentLoaded", () => {
       };
 
       const applyPaste = async () => {
-        const parsed = parseGoogleMapsInput(pasteInput?.value || "");
+        let rawText = String(pasteInput?.value || "").trim();
+        if (!rawText) return;
+        if (isShortMapUrl(rawText)) {
+          if (pasteMsg) {
+            pasteMsg.className = "ev-val-msg";
+            pasteMsg.textContent = "Expanding short Google Maps link…";
+          }
+          try {
+            const expanded = await catalog.resolveMapUrl(rawText);
+            if (expanded?.resolvedUrl) rawText = expanded.resolvedUrl;
+          } catch (err) {
+            if (pasteMsg) {
+              pasteMsg.className = "ev-val-msg err";
+              pasteMsg.textContent = `Short link expand failed (deploy functions for resolveMapUrl): ${err.message}`;
+            }
+            return;
+          }
+        }
+        const parsed = parseGoogleMapsInput(rawText);
         if (!parsed.valid || parsed.empty) {
           if (pasteMsg) {
             pasteMsg.className = "ev-val-msg err";
-            pasteMsg.textContent = parsed.error || "Paste a Google Maps URL or lat, lng.";
+            pasteMsg.textContent = parsed.error || "Paste a Google Maps URL, DMS, or lat, lng.";
           }
           return;
         }
@@ -2871,6 +2902,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       document.getElementById("gtSaveNext")?.addEventListener("click", async () => {
+        const nextTitle = (titleInp?.value || "").trim() || entry.title || entry.currentName;
         const nextLoc = (locInput?.value || "").trim();
         const nextGeo = (geoInput?.value || "").trim();
         const gCheck = parseGeoCoords(nextGeo);
@@ -2880,7 +2912,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         const meta = {
           id: entry.eventId || entry.targetFolderName,
-          title: entry.title || entry.currentName,
+          title: nextTitle,
           date_start: entry.dateStart,
           date_end: entry.dateEnd,
           location: nextLoc,
@@ -2890,7 +2922,7 @@ document.addEventListener("DOMContentLoaded", () => {
           cover: entry.cover || "",
           visibility: entry.visibility || "private",
         };
-        const body = entry.body || "";
+        const body = syncMarkdownHeadingTitle(bodyInp?.value || entry.body || "", nextTitle);
         const savedDraft = {
           folderId: entry.folderId,
           relPath: entry.relPath,
@@ -2911,6 +2943,8 @@ document.addEventListener("DOMContentLoaded", () => {
         try {
           await catalog.saveEventDraft(entry.folderId, savedDraft);
           state.eventCuration.draftsByFolderId[entry.folderId] = savedDraft;
+          entry.title = nextTitle;
+          entry.body = body;
           entry.location = nextLoc;
           entry.geo = nextGeo;
           entry.hasGeo = Boolean(nextGeo || nextLoc);
@@ -2924,9 +2958,9 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
-      // Load up to 5 preview photos + existing geotagged photos from Firestore
+      // Load up to 10 preview photos + existing geotagged photos from Firestore
       catalog
-        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 40 })
+        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 50, maxPreview: 10 })
         .then(({ previewFiles, gpsFiles }) => {
           if (stepToken !== geoStepToken) return;
           const strip = document.getElementById("gtPreviewStrip");
