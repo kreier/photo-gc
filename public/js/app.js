@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.4";
+import { CatalogClient } from "./catalog.js?v=1.5.5";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -45,8 +45,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.4";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.4";
+} from "./curation.js?v=1.5.5";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.5";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -3823,9 +3823,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const filteredAutoRename = filtered.filter(
       (e) => e.parsed.autoTransferable && e.targetFolderName && e.targetFolderName !== e.currentName
     );
-    const filteredNeedsRename = filtered.filter((e) => e.parsed.needsRename);
     const allNeedsRename = events.filter((e) => e.parsed.needsRename);
     const allMissingReadme = events.filter((e) => e.readmeStatus === "missing");
+    const yearMismatchEntries = events.filter(
+      (e) => e.dateStart && /^\d{4}/.test(e.dateStart) && e.dateStart.slice(0, 4) !== e.year
+    );
+    const idMismatchEntries = events.filter(
+      (e) => e.draft && e.targetIsCanonical && e.eventId && e.eventId !== e.targetFolderName
+    );
     const totalPages = Math.max(1, Math.ceil(filtered.length / ec.pageSize));
     if (ec.page > totalPages) ec.page = totalPages;
     if (ec.page < 1) ec.page = 1;
@@ -4061,13 +4066,17 @@ document.addEventListener("DOMContentLoaded", () => {
       </div>
 
       <div class="toolbar">
-        <button id="btnFixNonCanonical" type="button" class="icon-btn" ${filteredNeedsRename.length ? "" : "disabled"}>Fix Non-Canonical (${filteredNeedsRename.length})</button>
-        <button id="btnStartRenameReview" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Review Auto-Transfer (${filteredAutoRename.length})</button>
         <button id="btnToggleEventYears" type="button" class="secondary icon-btn">${ec.showYears ? "Hide" : "Show"} Year Breakdown</button>
-        <button id="btnToggleEventExtra" type="button" class="secondary icon-btn">${ec.showExtra ? "Hide" : "Show"} Non-Year &amp; Nested</button>
+        <button id="btnToggleEventExtra" type="button" class="secondary icon-btn">${ec.showExtra ? "Hide" : "Show"} Subfolders &amp; Nested (${subfolderAudit.summary.total})</button>
         <button id="btnReloadEventsLocal" type="button" class="secondary icon-btn">Refresh Local</button>
         <button id="btnDlReadmeTemplate" type="button" class="secondary icon-btn">Download README Template</button>
-        <button id="btnQueueFilteredRenames" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Queue Rename Ops (${filteredAutoRename.length})</button>
+        <button id="btnQueueFilteredRenames" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Queue Auto Renames (${filteredAutoRename.length})</button>
+      </div>
+      <div class="summary-chips" style="margin-bottom:0.65rem;">
+        <span class="summary-chip">Subfolders (YYYY): <strong>${subfolderAudit.summary.canonicalCount}/${subfolderAudit.summary.total}</strong> canonical${subfolderAudit.summary.autoFixableCount ? ` · <button type="button" class="link-btn" id="btnJumpSubfolderAudit"><strong>${subfolderAudit.summary.autoFixableCount} fixable</strong></button>` : ""}${subfolderAudit.summary.collectionSubCount ? ` · ${subfolderAudit.summary.collectionSubCount} in _collections/` : ""}</span>
+        <span class="summary-chip">Year mismatch: <strong>${yearMismatchEntries.length}</strong></span>
+        <span class="summary-chip">ID mismatch: <strong>${idMismatchEntries.length}</strong></span>
+        <span class="summary-chip">Empty years: <strong>${summary.emptyYears.length}</strong></span>
       </div>
       <div id="eventActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;"></div>
 
@@ -4284,11 +4293,6 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
-    document.getElementById("btnFixNonCanonical")?.addEventListener("click", () => {
-      if (filteredNeedsRename.length) {
-        openRenameReviewModal(filteredNeedsRename, 0, () => drawEventCurationView());
-      }
-    });
     document.getElementById("btnFixNonCanonicalCard")?.addEventListener("click", () => {
       if (allNeedsRename.length) {
         openRenameReviewModal(allNeedsRename, 0, () => drawEventCurationView());
@@ -4299,10 +4303,10 @@ document.addEventListener("DOMContentLoaded", () => {
         openEventEditorDrawer(allMissingReadme, 0, () => drawEventCurationView());
       }
     });
-    document.getElementById("btnStartRenameReview")?.addEventListener("click", () => {
-      if (filteredAutoRename.length) {
-        openRenameReviewModal(filteredAutoRename, 0, () => drawEventCurationView());
-      }
+    document.getElementById("btnJumpSubfolderAudit")?.addEventListener("click", () => {
+      ec.showExtra = true;
+      drawEventCurationView();
+      document.getElementById("btnQueueFixableSubfolders")?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
     document.getElementById("btnToggleEventYears")?.addEventListener("click", () => {

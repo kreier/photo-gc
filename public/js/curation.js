@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.4";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v37";
+export const APP_VERSION = "1.5.5";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v38";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -1973,6 +1973,36 @@ export function parseEventSubfolderName(subfolderName, parentEventName = "", par
     };
   }
 
+  // 2b. 8-digit YYYYMMDD_Title -> YYYY-MM-DD_slug (e.g. 20040104_EvgeniOnegin)
+  if ((m = currentName.match(/^(\d{4})(\d{2})(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[2], m[3])) {
+    const slug = slugifyEventSegment(m[4]) || "item";
+    const suggested = `${m[1]}-${m[2]}-${m[3]}_${slug}`;
+    return {
+      ...base,
+      category: "fixable",
+      autoTransferable: true,
+      needsRename: true,
+      suggestedFolderName: suggested,
+      suggestedTitle: humanizeEventTitle(m[4]),
+      note: "Convert YYYYMMDD_ prefix to YYYY-MM-DD_event-slug",
+    };
+  }
+
+  // 2c. YYYY-MM_Title or YYYY-MM-Title -> confirm day (suggest YYYY-MM-01_slug)
+  if ((m = currentName.match(/^(\d{4})-(\d{2})[_ -]+(.+)$/)) && Number(m[2]) >= 1 && Number(m[2]) <= 12 && !/^\d{2}[_ -]/.test(m[3])) {
+    const slug = slugifyEventSegment(m[3]) || "item";
+    const suggested = `${m[1]}-${m[2]}-01_${slug}`;
+    return {
+      ...base,
+      category: "manual",
+      autoTransferable: false,
+      needsRename: true,
+      suggestedFolderName: suggested,
+      suggestedTitle: humanizeEventTitle(m[3]),
+      note: "Month-only YYYY-MM prefix — confirm exact day",
+    };
+  }
+
   // 3. MM-DD_... -> YYYY-MM-DD_slug
   if ((m = currentName.match(/^(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[1], m[2])) {
     const slug = slugifyEventSegment(m[3]) || "day";
@@ -2073,20 +2103,27 @@ export function classifyEventSubfolders(nested = [], events = []) {
     if (e && e.relPath) eventByRelPath.set(String(e.relPath), e);
   }
   const items = [];
+  let collectionSubCount = 0;
   for (const n of nested || []) {
     if (!n || !n.relPath) continue;
     const parts = String(n.relPath).split("/");
     if (parts.length !== 4) continue;
-    const year = /^\d{4}$/.test(parts[1]) ? parts[1] : "";
+    if (!/^\d{4}$/.test(parts[1])) {
+      collectionSubCount += 1;
+      continue;
+    }
+    const year = parts[1];
     const parentEventName = parts[2];
     const parentRelPath = parts.slice(0, 3).join("/");
     const parentEvent = eventByRelPath.get(parentRelPath) || null;
+    const parentIsYearCollection = Boolean(parentEvent?.isYearCollection);
     const parsed = parseEventSubfolderName(parts[3], parentEventName, year);
     items.push({
       folderId: String(n.folderId || n.id || ""),
       relPath: n.relPath,
       parentRelPath,
       parentEventName,
+      parentIsYearCollection,
       year,
       currentName: parts[3],
       totalFiles: Number(n.totalFiles ?? n.totalFileCount ?? 0),
@@ -2101,6 +2138,9 @@ export function classifyEventSubfolders(nested = [], events = []) {
     items,
     summary: {
       total: items.length,
+      yearCollectionSubCount: items.filter((i) => i.parentIsYearCollection).length,
+      eventSubCount: items.filter((i) => !i.parentIsYearCollection).length,
+      collectionSubCount,
       canonicalCount: items.filter((i) => i.parsed.category === "canonical").length,
       fixableCount: items.filter((i) => i.parsed.category === "fixable").length,
       autoFixableCount: items.filter((i) => i.parsed.autoTransferable && i.targetFolderName !== i.currentName).length,

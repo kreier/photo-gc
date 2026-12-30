@@ -5,6 +5,17 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.5] - 2026-12-30
+
+### Changed
+- **De-duplicated Events `Fix` buttons & added coherence summary strip** (`public/js/app.js`):
+  - Removed the redundant greyed-out `Fix Non-Canonical (N)` and `Review Auto-Transfer (N)` toolbar buttons; each progress card now owns a single **`Fix (N)`** action (**Folder Standardization**, **README.md Coverage**).
+  - Added a live coherence chip bar displaying **Subfolders (`YYYY`)**, **Year mismatch**, **ID mismatch**, and **Empty years** (with one-click jump to fixable subfolders).
+- **Enhanced subfolder schema checker for Year Collections** (`public/js/curation.js`):
+  - Added `YYYYMMDD_Title` auto-conversion (e.g. `20040104_EvgeniOnegin` → `2004-01-04_evgeni-onegin`) and `YYYY-MM_Title` manual detection (`2012-02_Schnee`).
+  - Scoped `classifyEventSubfolders` strictly to `library/YYYY/<event>/<sub>` (excluding `library/_collections/` from the year-subfolder audit and tracking `yearCollectionSubCount`, `eventSubCount`, and `collectionSubCount`).
+- Bumped frontend version and PWA shell cache to `v1.5.5` (`photo-gc-shell-v38`).
+
 ## [1.5.4] - 2026-12-30
 
 ### Added

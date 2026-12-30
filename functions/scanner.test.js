@@ -442,7 +442,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v37");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v38");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1008,13 +1008,24 @@ test("v1.5.1: stale folder detection, YYYY-00-00, subfolder audit, cluster years
     [
       { folderId: "s1", relPath: "library/2018/2018-07-12_to_07-19_trip/14_city-tour", totalFiles: 22 },
       { folderId: "s2", relPath: "library/2018/2018-07-12_to_07-19_trip/2018-07-15_museum", totalFiles: 10 },
+      { folderId: "s3", relPath: "library/2004/2004-00-00_bolschoi/20040104_EvgeniOnegin", totalFiles: 8 },
+      { folderId: "s4", relPath: "library/_collections/2011-2016 Hofkoh Party/2013-05-19_Gartenparty", totalFiles: 12 },
     ],
-    [{ relPath: "library/2018/2018-07-12_to_07-19_trip" }]
+    [
+      { relPath: "library/2018/2018-07-12_to_07-19_trip", isYearCollection: false },
+      { relPath: "library/2004/2004-00-00_bolschoi", isYearCollection: true },
+    ]
   );
-  assert.equal(audit.summary.total, 2);
+  assert.equal(audit.summary.total, 3);
+  assert.equal(audit.summary.collectionSubCount, 1);
+  assert.equal(audit.summary.yearCollectionSubCount, 1);
+  assert.equal(audit.summary.eventSubCount, 2);
   assert.equal(audit.summary.canonicalCount, 1);
-  assert.equal(audit.summary.fixableCount, 1);
-  assert.equal(audit.summary.autoFixableCount, 1);
+  assert.equal(audit.summary.fixableCount, 2);
+  assert.equal(audit.summary.autoFixableCount, 2);
+  assert.equal(mod.parseEventSubfolderName("20040104_EvgeniOnegin", "2004-00-00_bolschoi", "2004").suggestedFolderName, "2004-01-04_evgeni-onegin");
+  assert.equal(mod.parseEventSubfolderName("2012-02_Schnee", "", "2012").category, "manual");
+  assert.equal(mod.parseEventSubfolderName("2012-02_Schnee", "", "2012").suggestedFolderName, "2012-02-01_schnee");
 
   // 4. Cluster year aggregation helpers
   const locDoc = computeLocationClusters({
