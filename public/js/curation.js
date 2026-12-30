@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.1.9";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v27";
+export const APP_VERSION = "1.3.0";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v31";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -723,4 +723,938 @@ export function flattenVisibleFolderTree(zoneRoots = [], expandedIds = new Set()
     walk(root, 0);
   }
   return rows;
+}
+
+// --- Event Curation, Standardized Folder Schema & README.md Frontmatter (ADR-0010) ---
+
+export const VALID_VISIBILITIES = ["private", "shared", "public"];
+
+export const EVENT_CANONICAL_SINGLE_RE = /^\d{4}-\d{2}-\d{2}_[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const EVENT_CANONICAL_RANGE_RE = /^\d{4}-\d{2}-\d{2}_to_\d{2}-\d{2}_[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+const GERMAN_MAP = {
+  ä: "ae",
+  ö: "oe",
+  ü: "ue",
+  ß: "ss",
+  Ä: "Ae",
+  Ö: "Oe",
+  Ü: "Ue",
+};
+
+function isValidMonthDay(mm, dd) {
+  const m = Number(mm);
+  const d = Number(dd);
+  if (!Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const maxByMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return d <= maxByMonth[m - 1];
+}
+
+function pad2(val) {
+  return String(val).padStart(2, "0");
+}
+
+function splitCamelTokens(text) {
+  const placeholders = [];
+  let s = String(text || "").replace(
+    /(^|[^A-Za-z])(WhatsApp|iPhone|iPad|iCloud|YouTube|GitHub|MacBook|AirDrop|OneDrive|PowerPoint|WordPress|LinkedIn|JavaScript|TypeScript)(?=$|[^A-Za-z])/gi,
+    (_, prefix, word) => {
+      const idx = placeholders.length;
+      placeholders.push(word);
+      return `${prefix}__KEEPWORD${idx}__`;
+    }
+  );
+  s = s
+    .replace(/([a-z\u00C0-\u024F\u1E00-\u1EFF])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]{2,})([A-Z][a-z])/g, "$1 $2")
+    .replace(/(\d)([A-Za-z])/g, (m, d, ch, offset, full) => {
+      // Keep ordinals like 1st, 2nd, 3rd, 4th, 5E intact.
+      const tail = full.slice(offset + 1);
+      if (/^(?:st|nd|rd|th|[A-Z])(?:\b|[_ -]|$)/.test(tail)) return m;
+      return `${d} ${ch}`;
+    });
+  return s.replace(/__KEEPWORD(\d+)__/g, (_, i) => placeholders[Number(i)]);
+}
+
+/**
+ * Convert an event name segment into a lowercase ASCII kebab-case slug.
+ * Transliterates German umlauts (ä→ae, ö→oe, ü→ue, ß→ss) and Vietnamese/Latin
+ * diacritics (đ→d, NFD combining marks removed).
+ */
+export function slugifyEventSegment(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  s = splitCamelTokens(s);
+  s = s.replace(/[äöüßÄÖÜ]/g, (ch) => GERMAN_MAP[ch] || ch);
+  s = s.replace(/[đĐ]/g, "d");
+  s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  s = s.toLowerCase();
+  s = s.replace(/[^a-z0-9]+/g, "-");
+  s = s.replace(/-+/g, "-").replace(/^-+|-+$/g, "");
+  return s;
+}
+
+/**
+ * Turn a raw folder event segment into a readable title preserving Unicode diacritics.
+ */
+export function humanizeEventTitle(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  s = s.replace(/[_]+/g, " ");
+  s = splitCamelTokens(s);
+  s = s.replace(/\s*-\s*/g, (m, off, full) => {
+    // Preserve compact hyphenated codes like "S-21" or "2014-15".
+    const prev = full[off - 1] || "";
+    const next = full[off + m.length] || "";
+    if (/[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next) && (prev.length === 1 && /\d/.test(next))) {
+      return "-";
+    }
+    return " ";
+  });
+  s = s.replace(/\s+/g, " ").trim();
+  return s;
+}
+
+export function isCanonicalEventFolderName(name) {
+  const s = String(name || "").trim();
+  if (EVENT_CANONICAL_SINGLE_RE.test(s)) {
+    return isValidMonthDay(s.slice(5, 7), s.slice(8, 10));
+  }
+  if (EVENT_CANONICAL_RANGE_RE.test(s)) {
+    return (
+      isValidMonthDay(s.slice(5, 7), s.slice(8, 10)) &&
+      isValidMonthDay(s.slice(14, 16), s.slice(17, 19))
+    );
+  }
+  return false;
+}
+
+/**
+ * Analyze a folder name inside `library/YYYY/` against the canonical schema
+ * `YYYY-MM-DD_event-slug` or `YYYY-MM-DD_to_MM-DD_event-slug`.
+ */
+export function parseEventFolderName(folderName, yearStr = "") {
+  const currentName = String(folderName || "").trim();
+  const year = /^\d{4}$/.test(String(yearStr || "")) ? String(yearStr) : "";
+  const yearPrefix = year ? `${year}-` : "";
+
+  const base = {
+    currentName,
+    year,
+    category: "manual", // canonical | easy_single | easy_range | month_only | special_yearwide | manual
+    autoTransferable: false,
+    needsRename: true,
+    startMonth: "",
+    startDay: "",
+    endMonth: "",
+    endDay: "",
+    dateStart: "",
+    dateEnd: "",
+    rawTitlePart: currentName,
+    suggestedSlug: slugifyEventSegment(currentName) || "event",
+    suggestedTitle: humanizeEventTitle(currentName) || currentName,
+    suggestedFolderName: currentName,
+    eventId: year ? `${year}_${slugifyEventSegment(currentName) || "event"}` : slugifyEventSegment(currentName),
+    note: "",
+  };
+
+  if (!currentName) return base;
+
+  // 1. Already canonical single or range (YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug)
+  let m;
+  if (isCanonicalEventFolderName(currentName)) {
+    if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})_to_(\d{2})-(\d{2})_(.+)$/))) {
+      const [, fy, sm, sd, em, ed, slug] = m;
+      return {
+        ...base,
+        category: "canonical",
+        autoTransferable: false,
+        needsRename: false,
+        startMonth: sm,
+        startDay: sd,
+        endMonth: em,
+        endDay: ed,
+        dateStart: `${fy}-${sm}-${sd}`,
+        dateEnd: `${fy}-${em}-${ed}`,
+        rawTitlePart: slug,
+        suggestedSlug: slug,
+        suggestedTitle: humanizeEventTitle(slug),
+        suggestedFolderName: currentName,
+        eventId: currentName,
+        note: "Matches canonical range format",
+      };
+    }
+    m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})_(.+)$/);
+    const [, fy, sm, sd, slug] = m;
+    return {
+      ...base,
+      category: "canonical",
+      autoTransferable: false,
+      needsRename: false,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: sd,
+      dateStart: `${fy}-${sm}-${sd}`,
+      dateEnd: `${fy}-${sm}-${sd}`,
+      rawTitlePart: slug,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(slug),
+      suggestedFolderName: currentName,
+      eventId: currentName,
+      note: "Matches canonical format",
+    };
+  }
+
+  // 1b. Non-canonical YYYY-MM-DD_to_MM-DD_... or YYYY-MM-DD_... (slug cleanup)
+  if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+to[_ -]+(\d{2})-(\d{2})[_ -]+(.+)$/i)) &&
+      isValidMonthDay(m[2], m[3]) && isValidMonthDay(m[4], m[5])) {
+    const [, fy, sm, sd, em, ed, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${fy}-${sm}-${sd}_to_${em}-${ed}_${slug}`;
+    return {
+      ...base,
+      category: "easy_range",
+      autoTransferable: true,
+      needsRename: currentName !== suggested,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: em,
+      endDay: ed,
+      dateStart: `${fy}-${sm}-${sd}`,
+      dateEnd: `${fy}-${em}-${ed}`,
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Normalize slug to lowercase kebab-case",
+    };
+  }
+
+  if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[2], m[3])) {
+    const [, fy, sm, sd, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${fy}-${sm}-${sd}_${slug}`;
+    return {
+      ...base,
+      category: "easy_single",
+      autoTransferable: true,
+      needsRename: currentName !== suggested,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: sd,
+      dateStart: `${fy}-${sm}-${sd}`,
+      dateEnd: `${fy}-${sm}-${sd}`,
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Normalize slug to lowercase kebab-case",
+    };
+  }
+
+  // 2. Legacy MM-DD_to_MM-DD_... or MM-DD_... (add YYYY- prefix & normalize slug)
+  if ((m = currentName.match(/^(\d{2})-(\d{2})[_ -]+to[_ -]+(\d{2})-(\d{2})[_ -]+(.+)$/i)) &&
+      isValidMonthDay(m[1], m[2]) && isValidMonthDay(m[3], m[4])) {
+    const [, sm, sd, em, ed, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_to_${em}-${ed}_${slug}`;
+    return {
+      ...base,
+      category: "easy_range",
+      autoTransferable: Boolean(year),
+      needsRename: currentName !== suggested,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: em,
+      endDay: ed,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${em}-${ed}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Prepend YYYY- and normalize slug to kebab-case",
+    };
+  }
+
+  if ((m = currentName.match(/^(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[1], m[2])) {
+    const [, sm, sd, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_${slug}`;
+    return {
+      ...base,
+      category: "easy_single",
+      autoTransferable: Boolean(year),
+      needsRename: currentName !== suggested,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: sd,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${sm}-${sd}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Prepend YYYY- and normalize slug to kebab-case",
+    };
+  }
+
+  // 3. MMDD_Title_MMDD (trailing end month+day, e.g. 0228_afrika_0416)
+  if ((m = currentName.match(/^(\d{2})(\d{2})[_ -]+(.+?)[_ ](\d{2})(\d{2})$/)) &&
+      isValidMonthDay(m[1], m[2]) && isValidMonthDay(m[4], m[5])) {
+    const [, sm, sd, rest, em, ed] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_to_${em}-${ed}_${slug}`;
+    return {
+      ...base,
+      category: "easy_range",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: em,
+      endDay: ed,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${em}-${ed}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Trailing MMDD interpreted as end date",
+    };
+  }
+
+  // 4. MMDD-MMDD_Title (explicit range prefix)
+  if ((m = currentName.match(/^(\d{2})(\d{2})-(\d{2})(\d{2})[_ -]+(.+)$/)) &&
+      isValidMonthDay(m[1], m[2]) && isValidMonthDay(m[3], m[4])) {
+    const [, sm, sd, em, ed, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_to_${em}-${ed}_${slug}`;
+    return {
+      ...base,
+      category: "easy_range",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: em,
+      endDay: ed,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${em}-${ed}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Range prefix converted to YYYY-MM-DD_to_MM-DD",
+    };
+  }
+
+  // 5. MMDD_Title_DD (trailing end day within same month, excluding hyphenated codes like S-21 / 2014-15)
+  if ((m = currentName.match(/^(\d{2})(\d{2})[_ -]+(.+?)[_ ](\d{2})$/)) &&
+      isValidMonthDay(m[1], m[2]) &&
+      Number(m[4]) > Number(m[2]) &&
+      isValidMonthDay(m[1], m[4])) {
+    const [, sm, sd, rest, ed] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_to_${sm}-${ed}_${slug}`;
+    return {
+      ...base,
+      category: "easy_range",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: ed,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${sm}-${ed}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Trailing _DD interpreted as same-month end day",
+    };
+  }
+
+  // 6. Special year-wide placeholder prefixes used for sorting (1232_, 1233_, 1234_)
+  if ((m = currentName.match(/^(123[2-9])[_ -]+(.+)$/))) {
+    const [, code, rest] = m;
+    const slug = slugifyEventSegment(rest) || "misc";
+    const suggested = `${yearPrefix}01-01_to_12-31_${slug}`;
+    return {
+      ...base,
+      category: "special_yearwide",
+      autoTransferable: false,
+      needsRename: true,
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: `Year-wide bucket (${code}_ prefix) — confirm date range or keep in archive`,
+    };
+  }
+
+  // 7. Standard legacy single-day: MMDD_EventSlug / MMDD Event Slug
+  if ((m = currentName.match(/^(\d{2})(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[1], m[2])) {
+    const [, sm, sd, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-${sd}_${slug}`;
+    return {
+      ...base,
+      category: "easy_single",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: sd,
+      dateStart: year ? `${year}-${sm}-${sd}` : "",
+      dateEnd: year ? `${year}-${sm}-${sd}` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "MMDD prefix converted to YYYY-MM-DD_event-slug",
+    };
+  }
+
+  // 8. Month-only prefix: MM_event
+  if ((m = currentName.match(/^(\d{2})[_ -]+(.+)$/)) && Number(m[1]) >= 1 && Number(m[1]) <= 12) {
+    const [, sm, rest] = m;
+    const slug = slugifyEventSegment(rest) || "event";
+    const suggested = `${yearPrefix}${sm}-01_${slug}`;
+    return {
+      ...base,
+      category: "month_only",
+      autoTransferable: false,
+      needsRename: true,
+      startMonth: sm,
+      startDay: "01",
+      endMonth: sm,
+      endDay: "01",
+      dateStart: year ? `${year}-${sm}-01` : "",
+      dateEnd: year ? `${year}-${sm}-01` : "",
+      rawTitlePart: rest,
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: "Month-only folder — confirm exact day (or date range)",
+    };
+  }
+
+  // 9. Embedded ISO date prefix: _2006-08-01
+  if ((m = currentName.match(/^_?(\d{4})-(\d{2})-(\d{2})(?:[_ -]+(.*))?$/)) &&
+      isValidMonthDay(m[2], m[3])) {
+    const [, iy, sm, sd, rest] = m;
+    const slug = slugifyEventSegment(rest || "event") || "event";
+    const suggested = `${iy}-${sm}-${sd}_${slug}`;
+    return {
+      ...base,
+      category: "manual",
+      autoTransferable: false,
+      needsRename: true,
+      startMonth: sm,
+      startDay: sd,
+      endMonth: sm,
+      endDay: sd,
+      dateStart: `${iy}-${sm}-${sd}`,
+      dateEnd: `${iy}-${sm}-${sd}`,
+      rawTitlePart: rest || "",
+      suggestedSlug: slug,
+      suggestedTitle: humanizeEventTitle(rest || `Event ${iy}-${sm}-${sd}`),
+      suggestedFolderName: suggested,
+      eventId: suggested,
+      note: iy && year && iy !== year ? `Embedded year ${iy} differs from parent ${year}` : "Embedded ISO date — confirm event slug",
+    };
+  }
+
+  return {
+    ...base,
+    category: "manual",
+    autoTransferable: false,
+    needsRename: true,
+    note: "No recognizable date prefix — set date and slug manually",
+  };
+}
+
+function yamlQuote(val) {
+  const s = String(val ?? "");
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function yamlStringArray(list) {
+  const arr = parseTagList(list);
+  if (!arr.length) return "[]";
+  return `[${arr.map((x) => yamlQuote(x)).join(", ")}]`;
+}
+
+/**
+ * Format an event README.md file with standardized YAML frontmatter.
+ */
+export function formatEventReadme(meta = {}, body = "") {
+  const visibility = VALID_VISIBILITIES.includes(String(meta.visibility || "").toLowerCase())
+    ? String(meta.visibility).toLowerCase()
+    : "private";
+  const title = String(meta.title || "").trim();
+  const id = String(meta.id || "").trim();
+  const dateStart = String(meta.date_start || "").trim();
+  const dateEnd = String(meta.date_end || dateStart || "").trim();
+  const location = String(meta.location || "").trim();
+  const geo = String(meta.geo || "").trim();
+  const cover = String(meta.cover || "").trim();
+
+  const lines = [
+    "---",
+    `id: ${id}`,
+    `title: ${yamlQuote(title)}`,
+    `date_start: ${dateStart}`,
+    `date_end: ${dateEnd}`,
+    `location: ${yamlQuote(location)}`,
+    ...(geo ? [`geo: ${yamlQuote(geo)}`] : []),
+    `people: ${yamlStringArray(meta.people)}`,
+    `tags: ${yamlStringArray(meta.tags)}`,
+    `cover: ${yamlQuote(cover)}`,
+    `visibility: ${visibility}`,
+    "---",
+  ];
+
+  const cleanBody = String(body || "").trim();
+  if (cleanBody) {
+    lines.push("", cleanBody);
+  } else {
+    lines.push("", `# ${title || id || "Event"}`, "");
+  }
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+
+function parseYamlScalar(raw) {
+  const s = String(raw || "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    const inner = s.slice(1, -1);
+    return s.startsWith('"') ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner;
+  }
+  return s;
+}
+
+function parseYamlArray(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "[]") return [];
+  if (s.startsWith("[") && s.endsWith("]")) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const out = [];
+    let cur = "";
+    let quote = "";
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+          cur += inner[i + 1];
+          i += 1;
+        } else if (ch === quote) {
+          quote = "";
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ",") {
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  return parseTagList(s);
+}
+
+/**
+ * Parse a README.md with YAML frontmatter back into structured event metadata + body.
+ */
+export function parseEventReadme(markdown) {
+  const text = String(markdown || "").replace(/\r\n/g, "\n");
+  const match = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const result = {
+    id: "",
+    title: "",
+    date_start: "",
+    date_end: "",
+    location: "",
+    geo: "",
+    people: [],
+    tags: [],
+    cover: "",
+    visibility: "private",
+    body: text.trim(),
+  };
+  if (!match) return result;
+
+  const [, frontmatter, rest] = match;
+  result.body = rest.trim();
+  for (const line of frontmatter.split("\n")) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (key === "people" || key === "tags") {
+      result[key] = parseYamlArray(val);
+    } else if (key === "visibility") {
+      const v = parseYamlScalar(val).toLowerCase();
+      result.visibility = VALID_VISIBILITIES.includes(v) ? v : "private";
+    } else if (key in result) {
+      result[key] = parseYamlScalar(val);
+    }
+  }
+  return result;
+}
+
+/**
+ * Build a blank template README.md matching the ADR-0010 schema.
+ */
+export function buildBlankReadmeTemplate() {
+  return formatEventReadme(
+    {
+      id: "YYYY-MM-DD_event-slug",
+      title: "Event Title",
+      date_start: "YYYY-MM-DD",
+      date_end: "YYYY-MM-DD",
+      location: "",
+      people: [],
+      tags: [],
+      cover: "",
+      visibility: "private",
+    },
+    "# Event Title\n\nShort summary of the event, highlights, or context."
+  );
+}
+
+/**
+ * Analyze all folders inside `library/` and merge optional Firestore `events/` drafts.
+ */
+export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId = {}) {
+  const libFolders = [];
+  for (const raw of folders || []) {
+    if (!raw) continue;
+    const rp = String(raw.relPath || "").replace(/^\/+|\/+$/g, "");
+    const low = rp.toLowerCase();
+    if (low === "library" || low.startsWith("library/")) {
+      libFolders.push({ ...raw, id: String(raw.folderId || raw.id || ""), relPath: rp });
+    }
+  }
+
+  const yearsMap = new Map();
+  const nonYearTop = [];
+  const events = [];
+  const nested = [];
+
+  for (const f of libFolders) {
+    const parts = f.relPath.split("/");
+    if (parts.length === 2) {
+      const name = parts[1];
+      const files = Number(f.totalFileCount ?? f.directFileCount ?? 0);
+      if (/^\d{4}$/.test(name)) {
+        yearsMap.set(name, {
+          year: name,
+          folderId: f.id,
+          relPath: f.relPath,
+          totalFiles: files,
+          eventCount: 0,
+          canonicalCount: 0,
+          easySingleCount: 0,
+          easyRangeCount: 0,
+          monthOnlyCount: 0,
+          specialYearwideCount: 0,
+          manualCount: 0,
+          readmeReadyCount: 0,
+          readmeDraftCount: 0,
+          readmeMissingCount: 0,
+        });
+      } else {
+        nonYearTop.push({
+          folderId: f.id,
+          name,
+          relPath: f.relPath,
+          totalFiles: files,
+        });
+      }
+    }
+  }
+
+  for (const f of libFolders) {
+    const parts = f.relPath.split("/");
+    if (parts.length === 3 && /^\d{4}$/.test(parts[1])) {
+      const year = parts[1];
+      const folderName = parts[2];
+      const parsed = parseEventFolderName(folderName, year);
+      const draft = eventDraftsByFolderId[f.id] || null;
+      const totalFiles = Number(f.totalFileCount ?? f.directFileCount ?? 0);
+      const directFiles = Number(f.directFileCount ?? 0);
+      const totalBytes = Number(f.totalBytes ?? f.directBytes ?? 0);
+      const hasReadmeOnDrive = Boolean(f.hasReadme || (draft && draft.driveReadmeFileId));
+      const hasDraft = Boolean(draft);
+      const readmeStatus = hasReadmeOnDrive ? "ready" : hasDraft ? "draft" : "missing";
+
+      const targetName =
+        draft && draft.targetFolderName ? String(draft.targetFolderName).trim() : parsed.suggestedFolderName;
+      const targetIsCanonical = isCanonicalEventFolderName(targetName);
+      const visibility =
+        draft && VALID_VISIBILITIES.includes(String(draft.visibility || "").toLowerCase())
+          ? String(draft.visibility).toLowerCase()
+          : "private";
+
+      const dateStart = (draft && draft.date_start) || parsed.dateStart;
+      const dateEnd = (draft && draft.date_end) || parsed.dateEnd || dateStart;
+      const location = (draft && draft.location) || "";
+      const geo = (draft && draft.geo) || "";
+      const people = draft && Array.isArray(draft.people) ? draft.people : [];
+      const tags = draft && Array.isArray(draft.tags) ? draft.tags : [];
+      const durationDays = computeEventDurationDays(dateStart, dateEnd);
+
+      const entry = {
+        folderId: f.id,
+        parentId: f.parentId || "",
+        relPath: f.relPath,
+        year,
+        currentName: folderName,
+        totalFiles,
+        directFiles,
+        totalBytes,
+        parsed,
+        draft,
+        readmeStatus,
+        targetFolderName: targetName,
+        targetIsCanonical,
+        title: (draft && draft.title) || parsed.suggestedTitle,
+        eventId: (draft && draft.eventId) || parsed.eventId,
+        dateStart,
+        dateEnd,
+        durationDays,
+        location,
+        geo,
+        hasGeo: Boolean(geo.trim() || location.trim()),
+        people,
+        hasPeople: people.length > 0,
+        tags,
+        cover: (draft && draft.cover) || "",
+        visibility,
+        body: (draft && draft.body) || "",
+      };
+      events.push(entry);
+
+      const yr = yearsMap.get(year) || {
+        year,
+        folderId: f.parentId || "",
+        relPath: `library/${year}`,
+        totalFiles: 0,
+        eventCount: 0,
+        canonicalCount: 0,
+        easySingleCount: 0,
+        easyRangeCount: 0,
+        monthOnlyCount: 0,
+        specialYearwideCount: 0,
+        manualCount: 0,
+        readmeReadyCount: 0,
+        readmeDraftCount: 0,
+        readmeMissingCount: 0,
+      };
+      yr.eventCount += 1;
+      if (parsed.category === "canonical") yr.canonicalCount += 1;
+      else if (parsed.category === "easy_single") yr.easySingleCount += 1;
+      else if (parsed.category === "easy_range") yr.easyRangeCount += 1;
+      else if (parsed.category === "month_only") yr.monthOnlyCount += 1;
+      else if (parsed.category === "special_yearwide") yr.specialYearwideCount += 1;
+      else yr.manualCount += 1;
+
+      if (readmeStatus === "ready") yr.readmeReadyCount += 1;
+      else if (readmeStatus === "draft") yr.readmeDraftCount += 1;
+      else yr.readmeMissingCount += 1;
+      yearsMap.set(year, yr);
+    } else if (parts.length >= 4) {
+      nested.push({
+        folderId: f.id,
+        relPath: f.relPath,
+        year: /^\d{4}$/.test(parts[1]) ? parts[1] : parts[1],
+        name: parts[parts.length - 1],
+        depth: parts.length - 1,
+        totalFiles: Number(f.totalFileCount ?? f.directFileCount ?? 0),
+      });
+    }
+  }
+
+  events.sort((a, b) => {
+    if (a.year !== b.year) return b.year.localeCompare(a.year);
+    return a.currentName.localeCompare(b.currentName, undefined, { numeric: true, sensitivity: "base" });
+  });
+  nested.sort((a, b) => a.relPath.localeCompare(b.relPath, undefined, { numeric: true, sensitivity: "base" }));
+  nonYearTop.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+
+  const years = Array.from(yearsMap.values()).sort((a, b) => a.year.localeCompare(b.year));
+  const summary = {
+    totalYears: years.length,
+    nonEmptyYears: years.filter((y) => y.totalFiles > 0 || y.eventCount > 0).length,
+    emptyYears: years.filter((y) => y.totalFiles === 0 && y.eventCount === 0).map((y) => y.year),
+    nonYearTopCount: nonYearTop.length,
+    totalEvents: events.length,
+    nestedSubfolderCount: nested.length,
+    canonicalCount: events.filter((e) => e.parsed.category === "canonical").length,
+    autoTransferableCount: events.filter((e) => e.parsed.autoTransferable).length,
+    easySingleCount: events.filter((e) => e.parsed.category === "easy_single").length,
+    easyRangeCount: events.filter((e) => e.parsed.category === "easy_range").length,
+    monthOnlyCount: events.filter((e) => e.parsed.category === "month_only").length,
+    specialYearwideCount: events.filter((e) => e.parsed.category === "special_yearwide").length,
+    manualCount: events.filter((e) => e.parsed.category === "manual").length,
+    needsRenameCount: events.filter((e) => e.parsed.needsRename).length,
+    readmeReadyCount: events.filter((e) => e.readmeStatus === "ready").length,
+    readmeDraftCount: events.filter((e) => e.readmeStatus === "draft").length,
+    readmeMissingCount: events.filter((e) => e.readmeStatus === "missing").length,
+    geotaggedCount: events.filter((e) => e.hasGeo).length,
+    missingGeoCount: events.filter((e) => !e.hasGeo).length,
+    withPeopleCount: events.filter((e) => e.hasPeople).length,
+    missingPeopleCount: events.filter((e) => !e.hasPeople).length,
+    maxDurationDays: events.reduce((m, e) => Math.max(m, Number(e.durationDays || 0)), 0),
+    maxFiles: events.reduce((m, e) => Math.max(m, Number(e.totalFiles || 0)), 0),
+    maxPeople: events.reduce((m, e) => Math.max(m, Array.isArray(e.people) ? e.people.length : 0), 0),
+  };
+  summary.needsManualReviewCount =
+    summary.monthOnlyCount + summary.specialYearwideCount + summary.manualCount;
+
+  return { summary, years, nonYearTop, events, nested };
+}
+
+/**
+ * Build the portable `data/catalog.json` snapshot representing the curated event tree.
+ */
+export function buildEventCatalogJson(eventEntries = [], { now = new Date().toISOString() } = {}) {
+  const byVisibility = { public: 0, shared: 0, private: 0 };
+  const byStatus = { canonical: 0, auto_transferable: 0, manual_review: 0 };
+  const byReadme = { ready: 0, draft: 0, missing: 0 };
+
+  const events = (eventEntries || []).map((e) => {
+    const vis = VALID_VISIBILITIES.includes(e.visibility) ? e.visibility : "private";
+    byVisibility[vis] += 1;
+    if (e.parsed?.category === "canonical") byStatus.canonical += 1;
+    else if (e.parsed?.autoTransferable) byStatus.auto_transferable += 1;
+    else byStatus.manual_review += 1;
+    byReadme[e.readmeStatus || "missing"] = (byReadme[e.readmeStatus || "missing"] || 0) + 1;
+
+    return {
+      id: e.eventId,
+      folderId: e.folderId,
+      year: e.year,
+      currentPath: e.relPath,
+      targetPath: `library/${e.year}/${e.targetFolderName}`,
+      folderStatus: e.parsed?.category || "manual",
+      readmeStatus: e.readmeStatus || "missing",
+      fileCount: Number(e.totalFiles || 0),
+      totalBytes: Number(e.totalBytes || 0),
+      title: e.title || "",
+      date_start: e.dateStart || "",
+      date_end: e.dateEnd || "",
+      durationDays: e.durationDays || null,
+      location: e.location || "",
+      ...(e.geo ? { geo: e.geo } : {}),
+      people: Array.isArray(e.people) ? e.people : [],
+      tags: Array.isArray(e.tags) ? e.tags : [],
+      cover: e.cover || "",
+      visibility: vis,
+    };
+  });
+
+  const geotaggedCount = (eventEntries || []).filter((e) => e.hasGeo || e.geo || e.location).length;
+  const withPeopleCount = (eventEntries || []).filter((e) => Array.isArray(e.people) && e.people.length > 0).length;
+
+  return {
+    schema: "photo-gc-event-catalog-v1",
+    generatedAt: now,
+    appVersion: APP_VERSION,
+    summary: {
+      totalEvents: events.length,
+      geotaggedCount,
+      missingGeoCount: events.length - geotaggedCount,
+      withPeopleCount,
+      missingPeopleCount: events.length - withPeopleCount,
+      byFolderStatus: byStatus,
+      byReadmeStatus: byReadme,
+      byVisibility,
+    },
+    events,
+  };
+}
+
+/**
+ * Inclusive duration in days between two ISO YYYY-MM-DD dates.
+ */
+export function computeEventDurationDays(dateStart, dateEnd) {
+  const s = String(dateStart || "").trim();
+  const e = String(dateEnd || dateStart || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e)) return null;
+  const t0 = Date.parse(`${s}T00:00:00Z`);
+  const t1 = Date.parse(`${e}T00:00:00Z`);
+  if (Number.isNaN(t0) || Number.isNaN(t1) || t1 < t0) return null;
+  return Math.round((t1 - t0) / 86400000) + 1;
+}
+
+/**
+ * Sort curated event entries for Stats leaderboards & Insights tables.
+ */
+export function sortEventsForLeaderboard(events = [], sortBy = "files") {
+  const list = (events || []).slice();
+  list.sort((a, b) => {
+    if (sortBy === "people") {
+      const d = (b.people?.length || 0) - (a.people?.length || 0);
+      if (d !== 0) return d;
+    } else if (sortBy === "duration") {
+      const d = Number(b.durationDays || 0) - Number(a.durationDays || 0);
+      if (d !== 0) return d;
+    } else if (sortBy === "bytes") {
+      const d = Number(b.totalBytes || 0) - Number(a.totalBytes || 0);
+      if (d !== 0) return d;
+    } else if (sortBy === "newest") {
+      const d = String(b.dateStart || b.year || "").localeCompare(String(a.dateStart || a.year || ""));
+      if (d !== 0) return d;
+    } else if (sortBy === "oldest") {
+      const d = String(a.dateStart || a.year || "9999").localeCompare(String(b.dateStart || b.year || "9999"));
+      if (d !== 0) return d;
+    }
+    const f = Number(b.totalFiles || 0) - Number(a.totalFiles || 0);
+    if (f !== 0) return f;
+    return String(a.relPath || "").localeCompare(String(b.relPath || ""));
+  });
+  return list;
+}
+
+/**
+ * Find events matching today's MM-DD across any year (for "On This Day" landing strip).
+ */
+export function findOnThisDayEvents(events = [], dateObj = new Date()) {
+  const mm = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const dd = String(dateObj.getDate()).padStart(2, "0");
+  const target = `${mm}-${dd}`;
+  return (events || [])
+    .filter((e) => {
+      const s = String(e.dateStart || "");
+      const end = String(e.dateEnd || s);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+      const smd = s.slice(5, 10);
+      const emd = /^\d{4}-\d{2}-\d{2}$/.test(end) ? end.slice(5, 10) : smd;
+      return smd === target || (smd <= target && target <= emd);
+    })
+    .sort((a, b) => String(b.year || "").localeCompare(String(a.year || "")));
 }

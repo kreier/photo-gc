@@ -1418,6 +1418,111 @@ function recomputeRecursiveFolderCounts(folderMap) {
   return folderMap;
 }
 
+function validateDriveFolderName(name) {
+  const s = String(name || "").trim();
+  if (!s) return { valid: false, error: "Folder name cannot be empty." };
+  if (s === "." || s === "..") return { valid: false, error: "Folder name cannot be '.' or '..'." };
+  if (/[\\/\x00-\x1F\x7F]/.test(s)) {
+    return { valid: false, error: "Folder name cannot contain '/', '\\', or control characters." };
+  }
+  if (s.length > 200) return { valid: false, error: "Folder name is too long (max 200 chars)." };
+  return { valid: true, name: s };
+}
+
+function computeRenamedFolderRelPath(oldRelPath, newName) {
+  const cleaned = String(oldRelPath || "").replace(/^\/+|\/+$/g, "");
+  const parts = cleaned ? cleaned.split("/") : [];
+  if (!parts.length) return String(newName || "").trim();
+  parts[parts.length - 1] = String(newName || "").trim();
+  return parts.join("/");
+}
+
+function parseYamlScalarInline(raw) {
+  const s = String(raw || "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    const inner = s.slice(1, -1);
+    return s.startsWith('"') ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner;
+  }
+  return s;
+}
+
+function parseYamlArrayInline(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "[]") return [];
+  if (s.startsWith("[") && s.endsWith("]")) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const out = [];
+    let cur = "";
+    let quote = "";
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+          cur += inner[i + 1];
+          i += 1;
+        } else if (ch === quote) {
+          quote = "";
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ",") {
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  return s
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Pure YAML frontmatter parser for event `README.md` files (ADR-0010).
+ */
+function parseEventReadmeFrontmatter(markdown) {
+  const text = String(markdown || "").replace(/\r\n/g, "\n");
+  const match = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const result = {
+    id: "",
+    title: "",
+    date_start: "",
+    date_end: "",
+    location: "",
+    geo: "",
+    people: [],
+    tags: [],
+    cover: "",
+    visibility: "private",
+    body: text.trim(),
+  };
+  if (!match) return result;
+  const [, frontmatter, rest] = match;
+  result.body = rest.trim();
+  for (const line of frontmatter.split("\n")) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (key === "people" || key === "tags") {
+      result[key] = parseYamlArrayInline(val);
+    } else if (key === "visibility") {
+      const v = parseYamlScalarInline(val).toLowerCase();
+      result.visibility = v === "public" || v === "shared" || v === "private" ? v : "private";
+    } else if (key in result) {
+      result[key] = parseYamlScalarInline(val);
+    }
+  }
+  return result;
+}
+
 module.exports = {
   GOOGLE_FOLDER_MIME,
   GOOGLE_SHORTCUT_MIME,
@@ -1456,4 +1561,7 @@ module.exports = {
   detectBurstProposalsFromRecords,
   shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
+  validateDriveFolderName,
+  computeRenamedFolderRelPath,
+  parseEventReadmeFrontmatter,
 };

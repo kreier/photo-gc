@@ -47,6 +47,11 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private pre-aggregated Event curation & catalog.json snapshot metadata (ADR-0010).
+    match /stats/events {
+      allow read, write: if isAuthorizedUser();
+    }
+
     // Private sync watermarks and Drive changes.list tokens.
     match /syncState/{rootId} {
       allow read, write: if isAuthorizedUser();
@@ -129,6 +134,12 @@ service cloud.firestore {
     }
 
     match /exportItems/{exportItemId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    // Event curation drafts & README.md frontmatter metadata (ADR-0010).
+    // Stays allowlist-only until public/shared visibility projection rules are enabled.
+    match /events/{eventId} {
       allow read, write: if isAuthorizedUser();
     }
 

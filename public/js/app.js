@@ -5,26 +5,34 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.1.9";
+import { CatalogClient } from "./catalog.js?v=1.3.0";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
   DEFAULT_EXPORT_TAGS,
   DELETE_REASONS,
+  buildBlankReadmeTemplate,
+  buildEventCatalogJson,
   buildFolderTree,
+  classifyLibraryEventFolders,
   collapseBurstStacksForGrid,
+  computeEventDurationDays,
   esc,
   evaluateExportSubset,
+  findOnThisDayEvents,
   flattenVisibleFolderTree,
   formatBytes,
+  formatEventReadme,
   formatTimestamp,
+  isCanonicalEventFolderName,
   normalizeCameraMap,
   parseTagList,
   resolveEffectiveRootRole,
+  sortEventsForLeaderboard,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.1.9";
-import { PhotoLightbox } from "./lightbox.js?v=1.1.9";
+} from "./curation.js?v=1.3.0";
+import { PhotoLightbox } from "./lightbox.js?v=1.3.0";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -330,7 +338,7 @@ document.addEventListener("DOMContentLoaded", () => {
     library: {
       viewMode: "grid", // "grid" | "table"
       collapseStacks: true,
-      showHighlights: false,
+      showHighlights: true,
       highlightSeed: 0,
       selectMode: false,
       checkedIds: new Set(),
@@ -363,6 +371,26 @@ document.addEventListener("DOMContentLoaded", () => {
     operations: { items: [], cursor: null, filterStatus: "all" },
     findings: { items: [], cursor: null, filterState: "all" },
     events: { items: [], cursor: null, filterType: "all", filterRunId: "" },
+    eventCuration: {
+      draftsByFolderId: {},
+      draftsLoaded: false,
+      statsDoc: null,
+      statsLoaded: false,
+      driveEditConfig: { enabled: false, mode: "service_account_edit", updatedAt: null, updatedBy: null },
+      driveEditLoaded: false,
+      filterYear: "",
+      filterStatus: "all",
+      filterReadme: "all",
+      filterGeo: "all",
+      filterPeople: "all",
+      search: "",
+      showExtra: false,
+      showYears: true,
+      statsSortBy: "files",
+      statsLimit: 20,
+      page: 1,
+      pageSize: 50,
+    },
   };
 
   const lightbox = new PhotoLightbox({
@@ -1537,17 +1565,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function buildHighlightsStripHtml(items) {
     if (!state.library.showHighlights || !items.length) return "";
-    const pool = items.filter((x) => x.state === "present");
+    const withThumbs = items.filter((x) => x.state === "present" && x.thumbStatus === "ready" && x.thumbPath);
+    const pool = withThumbs.length >= 4 ? withThumbs : items.filter((x) => x.state === "present");
     if (!pool.length) return "";
     const offset = (state.library.highlightSeed * 7) % pool.length;
     const picks = [];
-    for (let i = 0; i < Math.min(8, pool.length); i++) {
-      picks.push(pool[(offset + i * 3) % pool.length]);
+    const seen = new Set();
+    for (let i = 0; i < pool.length && picks.length < 8; i++) {
+      const cand = pool[(offset + i * Math.max(1, Math.floor(pool.length / 8))) % pool.length];
+      const cid = cand.driveFileId || cand.id;
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      picks.push(cand);
     }
     return `
-      <div class="panel" style="padding:0.75rem 0.9rem;margin-bottom:0.85rem;">
-        <div class="item-row" style="margin-bottom:0.5rem;">
-          <strong style="font-size:0.84rem;">Rediscover Highlights</strong>
+      <div class="panel" style="padding:0.8rem 0.95rem;margin-bottom:0.9rem;">
+        <div class="item-row" style="margin-bottom:0.55rem;">
+          <strong style="font-size:0.86rem;">Rediscover Photos${withThumbs.length ? "" : ` <span class="muted" style="font-weight:400;font-size:0.76rem;">(generate thumbnails for richer previews)</span>`}</strong>
           <button type="button" class="secondary icon-btn" id="btnShuffleHighlights">Shuffle ↻</button>
         </div>
         <div class="highlights-strip">
@@ -1557,7 +1591,7 @@ document.addEventListener("DOMContentLoaded", () => {
               const thumb =
                 f.thumbStatus === "ready" && f.thumbPath
                   ? `<span data-thumb-path="${esc(f.thumbPath)}">${esc((f.ext || "img").slice(0, 4))}</span>`
-                  : `<span>${esc((f.ext || "img").slice(0, 4))}</span>`;
+                  : `<span style="font-size:0.72rem;">📷 ${esc((f.ext || "img").toUpperCase().slice(0, 4))}</span>`;
               return `
                 <div class="highlight-card" data-open-lightbox="${esc(fid)}">
                   <div class="highlight-card-img">${thumb}</div>
@@ -1570,6 +1604,113 @@ document.addEventListener("DOMContentLoaded", () => {
             .join("")}
         </div>
       </div>`;
+  }
+
+  function buildLibraryOverviewHtml() {
+    const isUnfiltered =
+      !state.files.filterParent &&
+      !state.files.filterYear &&
+      !state.files.filterCuration &&
+      state.files.filterState === "all";
+    if (!isUnfiltered || !state.folders.length) return "";
+
+    const analysis = classifyLibraryEventFolders(
+      state.folders,
+      state.eventCuration.draftsByFolderId
+    );
+    const { summary, events } = analysis;
+    const base = state.stats || {};
+    const zoneData = state.zoneStats?.zones?.[state.activeZone] || null;
+    const totalFiles = Number(zoneData?.totalFiles ?? base.totalFiles ?? 0);
+    const totalBytes = Number(zoneData?.totalBytes ?? base.totalBytes ?? 0);
+    const hasGps = Number(zoneData?.hasGpsCount ?? base.hasGpsCount ?? 0);
+    const gpsPct = totalFiles ? Math.round((hasGps / totalFiles) * 100) : 0;
+
+    const onThisDay = findOnThisDayEvents(events);
+    const recentEvents = events
+      .filter((e) => e.totalFiles > 0)
+      .slice()
+      .sort((a, b) => String(b.dateStart || b.year || "").localeCompare(String(a.dateStart || a.year || "")))
+      .slice(0, 8);
+
+    const renderEventCard = (e) => `
+      <article class="event-strip-card" data-open-event-folder="${esc(e.folderId)}" title="${esc(e.relPath)}">
+        <div class="event-strip-date">${esc(e.dateStart || e.year)}</div>
+        <div class="event-strip-title">${esc(e.title)}</div>
+        <div class="event-strip-meta">
+          <span>${e.totalFiles.toLocaleString()} photos</span>
+          ${e.location ? `<span>📍 ${esc(e.location)}</span>` : ""}
+          ${e.people.length ? `<span>👥 ${e.people.length}</span>` : ""}
+          ${e.readmeStatus === "ready" ? `<span class="badge ok" style="font-size:0.62rem;">README</span>` : ""}
+        </div>
+      </article>`;
+
+    const otdHtml = onThisDay.length
+      ? `<div class="panel" style="padding:0.8rem 0.95rem;margin-bottom:0.9rem;">
+           <div class="item-row" style="margin-bottom:0.55rem;">
+             <strong style="font-size:0.86rem;">On This Day (${onThisDay.length} event${onThisDay.length === 1 ? "" : "s"})</strong>
+             <button type="button" class="secondary icon-btn" data-jump-tab="events">Open Events</button>
+           </div>
+           <div class="event-strip">${onThisDay.slice(0, 8).map(renderEventCard).join("")}</div>
+         </div>`
+      : "";
+
+    const recentHtml = recentEvents.length
+      ? `<div class="panel" style="padding:0.8rem 0.95rem;margin-bottom:0.9rem;">
+           <div class="item-row" style="margin-bottom:0.55rem;">
+             <strong style="font-size:0.86rem;">Recent Events</strong>
+             <div class="chip-row">
+               <button type="button" class="secondary icon-btn" data-jump-tab="events">Curate Events (${summary.totalEvents})</button>
+               <button type="button" class="secondary icon-btn" data-jump-tab="stats">Event Stats</button>
+             </div>
+           </div>
+           <div class="event-strip">${recentEvents.map(renderEventCard).join("")}</div>
+         </div>`
+      : "";
+
+    return `
+      <section class="lib-hero" aria-label="Library overview">
+        <div class="lib-hero-top">
+          <div>
+            <div class="lib-hero-title">Photo Archive Overview</div>
+            <div class="lib-hero-sub">
+              <strong>${summary.totalEvents.toLocaleString()}</strong> curated event folders across <strong>${summary.nonEmptyYears}</strong> active years &middot;
+              ${summary.readmeReadyCount.toLocaleString()} with <span class="mono">README.md</span> &middot;
+              ${summary.canonicalCount.toLocaleString()} canonical names
+            </div>
+          </div>
+          <div class="chip-row">
+            <button type="button" class="icon-btn" data-jump-tab="events">Events (${summary.totalEvents})</button>
+            <button type="button" class="secondary icon-btn" data-jump-tab="places">Places Map</button>
+            <button type="button" class="secondary icon-btn" data-jump-tab="folders">Folders</button>
+            <button type="button" class="secondary icon-btn" data-jump-tab="stats">Stats</button>
+          </div>
+        </div>
+        <div class="lib-stat-pills">
+          <div class="lib-stat-pill">
+            <span class="lib-stat-pill-label">${esc(state.activeZone === "canonical" ? "LIBRARY" : "RAW")} Photos</span>
+            <span class="lib-stat-pill-val">${totalFiles.toLocaleString()}</span>
+            <span class="lib-stat-pill-sub">${esc(formatBytes(totalBytes))}</span>
+          </div>
+          <button type="button" class="lib-stat-pill" data-jump-tab="events">
+            <span class="lib-stat-pill-label">Events</span>
+            <span class="lib-stat-pill-val">${summary.totalEvents.toLocaleString()}</span>
+            <span class="lib-stat-pill-sub">${summary.canonicalCount}/${summary.totalEvents} canonical · ${summary.readmeReadyCount} README</span>
+          </button>
+          <button type="button" class="lib-stat-pill" data-jump-tab="events" data-ev-preset="missing_geo">
+            <span class="lib-stat-pill-label">Events Geotagged</span>
+            <span class="lib-stat-pill-val">${summary.geotaggedCount.toLocaleString()}</span>
+            <span class="lib-stat-pill-sub">${summary.missingGeoCount} missing · ${gpsPct}% photo GPS</span>
+          </button>
+          <button type="button" class="lib-stat-pill" data-jump-tab="events" data-ev-preset="missing_people">
+            <span class="lib-stat-pill-label">Events w/ People</span>
+            <span class="lib-stat-pill-val">${summary.withPeopleCount.toLocaleString()}</span>
+            <span class="lib-stat-pill-sub">${summary.missingPeopleCount} missing people</span>
+          </button>
+        </div>
+      </section>
+      ${otdHtml}
+      ${recentHtml}`;
   }
 
   function drawLibraryView() {
@@ -1655,8 +1796,8 @@ document.addEventListener("DOMContentLoaded", () => {
           const stackCount = f.stackId ? stackCountsById[f.stackId] || 0 : 0;
           const thumbInner =
             f.thumbStatus === "ready" && f.thumbPath
-              ? `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">${esc(f.ext || "img")}</span>`
-              : `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}">${esc(f.ext || "img")}</span>`;
+              ? `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}"><span>📷</span><span>${esc((f.ext || "img").toUpperCase())}</span></span>`
+              : `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}"><span>📷</span><span>${esc((f.ext || "img").toUpperCase())}</span></span>`;
 
           const leftPills = [];
           if (state.library.selectMode || checked) {
@@ -1758,6 +1899,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     viewContent.innerHTML = `
       ${promptHtml}
+      ${buildLibraryOverviewHtml()}
       ${buildHighlightsStripHtml(state.files.items)}
       <div class="toolbar" style="justify-content:space-between;">
         <div class="chip-row" style="align-items:center;">
@@ -1796,6 +1938,33 @@ document.addEventListener("DOMContentLoaded", () => {
 
     viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
       btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
+    });
+
+    viewContent.querySelectorAll("[data-jump-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.evPreset;
+        if (preset === "missing_geo") {
+          state.eventCuration.filterGeo = "missing";
+          state.eventCuration.filterPeople = "all";
+          state.eventCuration.page = 1;
+        } else if (preset === "missing_people") {
+          state.eventCuration.filterPeople = "missing";
+          state.eventCuration.filterGeo = "all";
+          state.eventCuration.page = 1;
+        }
+        switchTab(btn.dataset.jumpTab);
+      });
+    });
+
+    viewContent.querySelectorAll("[data-open-event-folder]").forEach((card) => {
+      card.addEventListener("click", () => {
+        state.files.filterParent = card.dataset.openEventFolder;
+        state.files.filterYear = "";
+        state.files.filterRole = "canonical";
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        loadFilesPage(false);
+      });
     });
 
     const resetOtherFilters = (keep) => {
@@ -2010,12 +2179,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function renderLibrary() {
     viewContent.innerHTML = `<p class="muted">Loading library…</p>`;
-    const [folders, roots] = await Promise.all([
+    const [folders, roots, drafts] = await Promise.all([
       state.folders.length ? Promise.resolve(state.folders) : catalog.fetchFolders(),
       state.roots.length ? Promise.resolve(state.roots) : catalog.fetchScanRoots().catch(() => []),
+      state.eventCuration.draftsLoaded
+        ? Promise.resolve(state.eventCuration.draftsByFolderId)
+        : catalog.fetchEventDrafts().catch(() => ({})),
     ]);
     state.folders = folders;
     state.roots = roots;
+    state.eventCuration.draftsByFolderId = drafts;
+    state.eventCuration.draftsLoaded = true;
     syncRootSelector();
     await loadFilesPage(false);
   }
@@ -2149,6 +2323,996 @@ document.addEventListener("DOMContentLoaded", () => {
     state.roots = roots;
     syncRootSelector();
     drawFoldersView();
+  }
+
+  // --- Tab 2b: Event Curation (Folder Standardization, README.md & catalog.json, ADR-0010) ---
+
+  function eventCategoryBadge(cat) {
+    switch (cat) {
+      case "canonical":
+        return `<span class="badge ok">Canonical</span>`;
+      case "easy_single":
+        return `<span class="badge info">Easy Single</span>`;
+      case "easy_range":
+        return `<span class="badge info">Easy Range</span>`;
+      case "month_only":
+        return `<span class="badge warn">Month Only</span>`;
+      case "special_yearwide":
+        return `<span class="badge warn">123x Year-Wide</span>`;
+      default:
+        return `<span class="badge err">Manual</span>`;
+    }
+  }
+
+  function readmeStatusBadge(status) {
+    if (status === "ready") return `<span class="badge ok">On Drive</span>`;
+    if (status === "draft") return `<span class="badge info">Draft Saved</span>`;
+    return `<span class="badge muted">Missing</span>`;
+  }
+
+  function visibilityBadge(vis) {
+    const v = String(vis || "private").toLowerCase();
+    if (v === "public") return `<span class="badge ok">Public</span>`;
+    if (v === "shared") return `<span class="badge info">Shared</span>`;
+    return `<span class="badge muted">Private</span>`;
+  }
+
+  function downloadTextFile(filename, content, mimeType = "text/markdown;charset=utf-8") {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function openEventEditorDrawer(entry, refreshCallback) {
+    const p = entry.parsed || {};
+    const buildCurrentMeta = () => ({
+      id: (document.getElementById("evId")?.value || "").trim(),
+      title: (document.getElementById("evTitle")?.value || "").trim(),
+      date_start: (document.getElementById("evDateStart")?.value || "").trim(),
+      date_end: (document.getElementById("evDateEnd")?.value || "").trim(),
+      location: (document.getElementById("evLocation")?.value || "").trim(),
+      geo: (document.getElementById("evGeo")?.value || "").trim(),
+      people: parseTagList(document.getElementById("evPeople")?.value || ""),
+      tags: parseTagList(document.getElementById("evTags")?.value || ""),
+      cover: (document.getElementById("evCover")?.value || "").trim(),
+      visibility: document.getElementById("evVisibility")?.value || "private",
+    });
+
+    const initialReadme = formatEventReadme(
+      {
+        id: entry.eventId,
+        title: entry.title,
+        date_start: entry.dateStart,
+        date_end: entry.dateEnd,
+        location: entry.location,
+        geo: entry.geo,
+        people: entry.people,
+        tags: entry.tags,
+        cover: entry.cover,
+        visibility: entry.visibility,
+      },
+      entry.body
+    );
+
+    const renameStateHtml = isCanonicalEventFolderName(entry.targetFolderName)
+      ? `<span class="badge ok">Valid canonical name</span>`
+      : `<span class="badge warn">Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug</span>`;
+
+    openDrawer(
+      `Curate Event: ${entry.currentName}`,
+      `<div class="kv-grid">
+         <div class="kv-key">Current Path</div><div class="kv-val mono">${esc(entry.relPath)}</div>
+         <div class="kv-key">Folder ID</div><div class="kv-val mono">${esc(entry.folderId)}</div>
+         <div class="kv-key">Files</div><div class="kv-val">${entry.totalFiles.toLocaleString()} (${esc(formatBytes(entry.totalBytes))})${entry.durationDays ? ` · ${entry.durationDays} day${entry.durationDays === 1 ? "" : "s"}` : ""}</div>
+         <div class="kv-key">Classification</div><div class="kv-val">${eventCategoryBadge(p.category)} <span class="muted" style="font-size:0.78rem;">${esc(p.note || "")}</span></div>
+         <div class="kv-key">README Status</div><div class="kv-val">${readmeStatusBadge(entry.readmeStatus)}</div>
+       </div>
+
+       <div class="form-stack">
+         <div class="form-field">
+           <label for="evTargetFolder" style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+             <span>Standardized Folder Name</span>
+             <span id="evTargetBadge">${renameStateHtml}</span>
+           </label>
+           <input id="evTargetFolder" type="text" class="mono" value="${esc(entry.targetFolderName)}" />
+         </div>
+
+         <div class="form-grid-2">
+           <div class="form-field">
+             <label for="evId">Frontmatter ID</label>
+             <input id="evId" type="text" class="mono" value="${esc(entry.eventId)}" />
+           </div>
+           <div class="form-field">
+             <label for="evVisibility">Visibility Tier</label>
+             <select id="evVisibility">
+               <option value="private" ${entry.visibility === "private" ? "selected" : ""}>private (Owner only)</option>
+               <option value="shared" ${entry.visibility === "shared" ? "selected" : ""}>shared (Allowlisted Gmail)</option>
+               <option value="public" ${entry.visibility === "public" ? "selected" : ""}>public (No login required)</option>
+             </select>
+           </div>
+         </div>
+
+         <div class="form-field">
+           <label for="evTitle">Title</label>
+           <input id="evTitle" type="text" value="${esc(entry.title)}" />
+         </div>
+
+         <div class="form-grid-2">
+           <div class="form-field">
+             <label for="evDateStart">date_start</label>
+             <input id="evDateStart" type="date" value="${esc(entry.dateStart)}" />
+           </div>
+           <div class="form-field">
+             <label for="evDateEnd">date_end</label>
+             <input id="evDateEnd" type="date" value="${esc(entry.dateEnd)}" />
+           </div>
+         </div>
+
+         <div class="form-grid-2">
+           <div class="form-field">
+             <label for="evLocation">Location</label>
+             <input id="evLocation" type="text" placeholder="e.g. Ho Chi Minh City, Vietnam" value="${esc(entry.location)}" />
+           </div>
+           <div class="form-field">
+             <label for="evGeo">Coordinates (lat, lng)</label>
+             <input id="evGeo" type="text" class="mono" placeholder="e.g. 10.7769, 106.7009" value="${esc(entry.geo || "")}" />
+           </div>
+         </div>
+
+         <div class="form-field">
+           <label for="evCover">Cover Filename</label>
+           <input id="evCover" type="text" placeholder="e.g. IMG_0042.JPG" value="${esc(entry.cover)}" />
+         </div>
+
+         <div class="form-grid-2">
+           <div class="form-field">
+             <label for="evPeople">People (comma-separated)</label>
+             <input id="evPeople" type="text" placeholder="e.g. Alice, Bob" value="${esc((entry.people || []).join(", "))}" />
+           </div>
+           <div class="form-field">
+             <label for="evTags">Tags (comma-separated)</label>
+             <input id="evTags" type="text" placeholder="e.g. travel, family" value="${esc((entry.tags || []).join(", "))}" />
+           </div>
+         </div>
+
+         <div class="form-field">
+           <label for="evBody">Markdown Notes (below frontmatter)</label>
+           <textarea id="evBody" placeholder="Optional event description or highlights…">${esc(entry.body || "")}</textarea>
+         </div>
+       </div>
+
+       <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+         <button id="evBtnSaveDraft" type="button">Save Draft</button>
+         <button id="evBtnSaveAndRename" type="button" class="secondary">Save &amp; Queue Rename</button>
+         ${
+           state.eventCuration.driveEditConfig.enabled
+             ? `<button id="evBtnRenameLive" type="button" class="secondary" ${entry.targetFolderName !== entry.currentName ? "" : "disabled"}>Rename Folder Now</button>
+                <button id="evBtnUpdateReadmeLive" type="button" class="secondary">Update README.md on Drive</button>`
+             : ""
+         }
+         <button id="evBtnOpenLibrary" type="button" class="secondary">Browse Photos</button>
+       </div>
+       <div id="evSaveMsg" class="muted" style="font-size:0.8rem;"></div>
+
+       <div>
+         <div class="section-heading" style="margin-bottom:0.4rem;">
+           <span>README.md Preview</span>
+           <span style="display:inline-flex;gap:0.35rem;">
+             <button id="evBtnCopyReadme" type="button" class="secondary icon-btn">Copy</button>
+             <button id="evBtnDlReadme" type="button" class="secondary icon-btn">Download README.md</button>
+           </span>
+         </div>
+         <pre id="evReadmePreview" class="event-readme-preview">${esc(initialReadme)}</pre>
+       </div>`
+    );
+
+    const refreshPreview = () => {
+      const targetVal = (document.getElementById("evTargetFolder")?.value || "").trim();
+      const badgeEl = document.getElementById("evTargetBadge");
+      if (badgeEl) {
+        badgeEl.innerHTML = isCanonicalEventFolderName(targetVal)
+          ? `<span class="badge ok">Valid canonical name</span>`
+          : `<span class="badge warn">Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug</span>`;
+      }
+      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
+      const pre = document.getElementById("evReadmePreview");
+      if (pre) pre.textContent = md;
+    };
+
+    ["evTargetFolder", "evId", "evVisibility", "evTitle", "evDateStart", "evDateEnd", "evLocation", "evGeo", "evCover", "evPeople", "evTags", "evBody"].forEach(
+      (id) => {
+        document.getElementById(id)?.addEventListener("input", refreshPreview);
+        document.getElementById(id)?.addEventListener("change", refreshPreview);
+      }
+    );
+
+    document.getElementById("evBtnCopyReadme")?.addEventListener("click", async () => {
+      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
+      try {
+        await navigator.clipboard.writeText(md);
+        const msg = document.getElementById("evSaveMsg");
+        if (msg) msg.textContent = "Copied README.md to clipboard.";
+      } catch (_err) {
+        const msg = document.getElementById("evSaveMsg");
+        if (msg) msg.textContent = "Clipboard unavailable — use Download README.md.";
+      }
+    });
+
+    document.getElementById("evBtnDlReadme")?.addEventListener("click", () => {
+      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
+      downloadTextFile("README.md", md);
+    });
+
+    document.getElementById("evBtnOpenLibrary")?.addEventListener("click", () => {
+      closeDrawer();
+      state.files.filterParent = entry.folderId;
+      state.files.filterYear = "";
+      state.files.filterRole = "canonical";
+      state.files.filterCuration = "";
+      state.files.filterState = "all";
+      state.files.items = [];
+      state.files.cursor = null;
+      switchTab("library");
+    });
+
+    const persistDraft = async (queueRename = false) => {
+      const msg = document.getElementById("evSaveMsg");
+      const meta = buildCurrentMeta();
+      const targetFolderName = (document.getElementById("evTargetFolder")?.value || "").trim();
+      const body = (document.getElementById("evBody")?.value || "").trim();
+      try {
+        const saved = await catalog.saveEventDraft(entry.folderId, {
+          ...meta,
+          eventId: meta.id || targetFolderName || entry.currentName,
+          relPath: entry.relPath,
+          year: entry.year,
+          currentName: entry.currentName,
+          targetFolderName,
+          body,
+        });
+        state.eventCuration.draftsByFolderId[entry.folderId] = saved;
+        let note = "Saved README draft to Firestore (events/).";
+        if (queueRename && targetFolderName && targetFolderName !== entry.currentName) {
+          const op = await catalog.queueOperation({
+            type: "rename",
+            targetType: "folder",
+            driveFileId: entry.folderId,
+            fromRootId: "primary",
+            fromRootRole: "canonical",
+            fromState: "present",
+            fromParentId: entry.parentId || "",
+            fromRelPath: entry.relPath,
+            fromName: entry.currentName,
+            targetName: targetFolderName,
+            targetRelPath: `library/${entry.year}/${targetFolderName}`,
+            reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${targetFolderName}`,
+            requestedBy: auth.currentUser?.email || null,
+          });
+          note += ` Queued folder rename op ${op.id} (Review → Operations).`;
+        } else if (queueRename && targetFolderName === entry.currentName) {
+          note += " Folder name unchanged — no rename queued.";
+        }
+        if (msg) msg.textContent = note;
+        if (refreshCallback) refreshCallback();
+      } catch (err) {
+        if (msg) msg.textContent = `Save failed: ${err.message}`;
+      }
+    };
+
+    document.getElementById("evBtnSaveDraft")?.addEventListener("click", () => persistDraft(false));
+    document.getElementById("evBtnSaveAndRename")?.addEventListener("click", () => persistDraft(true));
+
+    document.getElementById("evBtnRenameLive")?.addEventListener("click", async () => {
+      const msg = document.getElementById("evSaveMsg");
+      const targetFolderName = (document.getElementById("evTargetFolder")?.value || "").trim();
+      if (!targetFolderName || targetFolderName === entry.currentName) {
+        if (msg) msg.textContent = "Folder name unchanged.";
+        return;
+      }
+      const ok = window.confirm(
+        `Rename this folder directly on Google Drive?\n\n${entry.currentName}  →  ${targetFolderName}\n\nUses service account Edit Mode (indexer@photo-gc.iam.gserviceaccount.com).`
+      );
+      if (!ok) return;
+      if (msg) msg.textContent = "Renaming folder on Google Drive…";
+      try {
+        const res = await catalog.renameDriveFolderLive(entry.folderId, targetFolderName);
+        const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
+        if (fHit) {
+          const oldPrefix = fHit.relPath ? `${fHit.relPath}/` : "";
+          fHit.name = res.newName;
+          fHit.relPath = res.newRelPath;
+          if (oldPrefix && res.newRelPath) {
+            for (const c of state.folders) {
+              if (c !== fHit && typeof c.relPath === "string" && c.relPath.startsWith(oldPrefix)) {
+                c.relPath = `${res.newRelPath}/${c.relPath.slice(oldPrefix.length)}`;
+              }
+            }
+          }
+        }
+        entry.currentName = res.newName;
+        entry.relPath = res.newRelPath;
+        if (msg) msg.textContent = `Renamed on Drive: ${res.previousName} → ${res.newName}.`;
+        if (refreshCallback) refreshCallback();
+      } catch (err) {
+        if (msg) msg.textContent = `Live rename failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById("evBtnUpdateReadmeLive")?.addEventListener("click", async () => {
+      const msg = document.getElementById("evSaveMsg");
+      const meta = buildCurrentMeta();
+      const body = (document.getElementById("evBody")?.value || "").trim();
+      const md = formatEventReadme(meta, body);
+      const ok = window.confirm(
+        `Overwrite the existing README.md inside ${entry.relPath} on Google Drive?\n\n(Service account Edit Mode can update an existing README.md, but cannot create a new file.)`
+      );
+      if (!ok) return;
+      if (msg) msg.textContent = "Updating README.md on Google Drive…";
+      try {
+        const res = await catalog.updateDriveReadmeLive(entry.folderId, md);
+        const saved = await catalog.saveEventDraft(entry.folderId, {
+          ...meta,
+          eventId: meta.id || (document.getElementById("evTargetFolder")?.value || "").trim() || entry.currentName,
+          relPath: entry.relPath,
+          year: entry.year,
+          currentName: entry.currentName,
+          targetFolderName: (document.getElementById("evTargetFolder")?.value || "").trim(),
+          body,
+          driveReadmeFileId: res.readmeFileId,
+        });
+        state.eventCuration.draftsByFolderId[entry.folderId] = saved;
+        const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
+        if (fHit) fHit.hasReadme = true;
+        if (msg) msg.textContent = `Updated README.md on Google Drive (file ${res.readmeFileId}).`;
+        if (refreshCallback) refreshCallback();
+      } catch (err) {
+        if (msg) msg.textContent = `README update failed: ${err.message}`;
+      }
+    });
+  }
+
+  function drawEventCurationView() {
+    const ec = state.eventCuration;
+    const analysis = classifyLibraryEventFolders(state.folders, ec.draftsByFolderId);
+    const { summary, years, nonYearTop, events, nested } = analysis;
+
+    const canonPct = summary.totalEvents
+      ? Math.round((summary.canonicalCount / summary.totalEvents) * 100)
+      : 0;
+    const readmeDone = summary.readmeReadyCount + summary.readmeDraftCount;
+    const readmePct = summary.totalEvents ? Math.round((readmeDone / summary.totalEvents) * 100) : 0;
+    const geoPct = summary.totalEvents ? Math.round((summary.geotaggedCount / summary.totalEvents) * 100) : 0;
+    const peoplePct = summary.totalEvents ? Math.round((summary.withPeopleCount / summary.totalEvents) * 100) : 0;
+
+    const q = ec.search.trim().toLowerCase();
+    const filtered = events.filter((e) => {
+      if (ec.filterYear && e.year !== ec.filterYear) return false;
+      if (ec.filterStatus === "needs_rename" && !e.parsed.needsRename) return false;
+      if (ec.filterStatus === "auto" && !e.parsed.autoTransferable) return false;
+      if (ec.filterStatus === "easy_single" && e.parsed.category !== "easy_single") return false;
+      if (ec.filterStatus === "easy_range" && e.parsed.category !== "easy_range") return false;
+      if (ec.filterStatus === "month_only" && e.parsed.category !== "month_only") return false;
+      if (ec.filterStatus === "special_yearwide" && e.parsed.category !== "special_yearwide") return false;
+      if (ec.filterStatus === "manual" && e.parsed.category !== "manual") return false;
+      if (ec.filterStatus === "canonical" && e.parsed.category !== "canonical") return false;
+      if (ec.filterReadme === "missing" && e.readmeStatus !== "missing") return false;
+      if (ec.filterReadme === "draft" && e.readmeStatus !== "draft") return false;
+      if (ec.filterReadme === "ready" && e.readmeStatus !== "ready") return false;
+      if (ec.filterGeo === "has" && !e.hasGeo) return false;
+      if (ec.filterGeo === "missing" && e.hasGeo) return false;
+      if (ec.filterPeople === "has" && !e.hasPeople) return false;
+      if (ec.filterPeople === "missing" && e.hasPeople) return false;
+      if (q) {
+        const hay = `${e.relPath} ${e.targetFolderName} ${e.title} ${e.location} ${e.geo} ${(e.people || []).join(" ")} ${(e.tags || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const filteredAutoRename = filtered.filter(
+      (e) => e.parsed.autoTransferable && e.targetFolderName && e.targetFolderName !== e.currentName
+    );
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ec.pageSize));
+    if (ec.page > totalPages) ec.page = totalPages;
+    if (ec.page < 1) ec.page = 1;
+    const startIdx = (ec.page - 1) * ec.pageSize;
+    const pageRows = filtered.slice(startIdx, startIdx + ec.pageSize);
+
+    const yearsHtml = ec.showYears
+      ? `<div class="table-wrap" style="margin-bottom:0.9rem;max-height:280px;overflow:auto;">
+           <table class="event-year-grid">
+             <thead>
+               <tr>
+                 <th>Year</th>
+                 <th>Events</th>
+                 <th>Canonical</th>
+                 <th>Easy Single</th>
+                 <th>Easy Range</th>
+                 <th>Month Only</th>
+                 <th>123x / Manual</th>
+                 <th>README Done</th>
+                 <th>Missing README</th>
+                 <th>Files</th>
+               </tr>
+             </thead>
+             <tbody>
+               ${years
+                 .map((y) => {
+                   const activeCls = ec.filterYear === y.year ? " active" : "";
+                   const manualTot = y.specialYearwideCount + y.manualCount;
+                   const rmDone = y.readmeReadyCount + y.readmeDraftCount;
+                   return `<tr class="event-year-row${activeCls}" data-ev-year-row="${esc(y.year)}" title="Click to filter ${esc(y.year)}">
+                     <td class="mono"><strong>${esc(y.year)}</strong></td>
+                     <td>${y.eventCount}</td>
+                     <td>${y.canonicalCount ? `<span class="badge ok">${y.canonicalCount}</span>` : "0"}</td>
+                     <td>${y.easySingleCount || "—"}</td>
+                     <td>${y.easyRangeCount || "—"}</td>
+                     <td>${y.monthOnlyCount || "—"}</td>
+                     <td>${manualTot ? `<span class="badge warn">${manualTot}</span>` : "—"}</td>
+                     <td>${rmDone ? `<span class="badge info">${rmDone}</span>` : "0"}</td>
+                     <td>${y.readmeMissingCount}</td>
+                     <td class="muted">${y.totalFiles.toLocaleString()}</td>
+                   </tr>`;
+                 })
+                 .join("")}
+             </tbody>
+           </table>
+         </div>`
+      : "";
+
+    const extraHtml = ec.showExtra
+      ? `<div class="panel" style="margin-top:0.9rem;">
+           <div class="section-heading">
+             <span>Non-Year Top Folders (${nonYearTop.length}) &amp; Nested Sub-Folders (${nested.length})</span>
+           </div>
+           <p class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;">
+             These sit outside the standard <span class="mono">library/YYYY/&lt;event&gt;</span> level (multi-year collections, archives, or multi-day trip sub-folders) and are excluded from the main event rename count.
+           </p>
+           <div class="summary-chips" style="margin-bottom:0.65rem;">
+             ${nonYearTop
+               .map(
+                 (n) =>
+                   `<span class="summary-chip mono">${esc(n.relPath)} <strong>${n.totalFiles.toLocaleString()}</strong></span>`
+               )
+               .join("")}
+           </div>
+           <div class="table-wrap" style="max-height:260px;overflow:auto;">
+             <table>
+               <thead><tr><th>Nested Path</th><th>Depth</th><th>Files</th></tr></thead>
+               <tbody>
+                 ${nested
+                   .slice(0, 100)
+                   .map(
+                     (n) => `<tr>
+                       <td class="mono">${esc(n.relPath)}</td>
+                       <td class="muted">${n.depth}</td>
+                       <td>${n.totalFiles.toLocaleString()}</td>
+                     </tr>`
+                   )
+                   .join("")}
+               </tbody>
+             </table>
+           </div>
+           ${nested.length > 100 ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Showing first 100 of ${nested.length} nested sub-folders.</p>` : ""}
+         </div>`
+      : "";
+
+    viewContent.innerHTML = `
+      <div class="prompt-strip">
+        <span>
+          <strong>Event Curation (ADR-0010):</strong>
+          Standardize <span class="mono">library/YYYY/</span> folders to <span class="mono">YYYY-MM-DD_event-slug</span> or <span class="mono">YYYY-MM-DD_to_MM-DD_event-slug</span>, curate <span class="mono">README.md</span> frontmatter &amp; visibility, and export <span class="mono">data/catalog.json</span>.
+        </span>
+      </div>
+
+      <div class="edit-mode-bar${ec.driveEditConfig.enabled ? " enabled" : ""}">
+        <label class="switch-toggle" for="evDriveEditToggle">
+          <input id="evDriveEditToggle" type="checkbox" ${ec.driveEditConfig.enabled ? "checked" : ""} />
+          <span>Drive Edit Mode (Service Account): ${ec.driveEditConfig.enabled ? `<span class="badge warn">ON — Edit Enabled</span>` : `<span class="badge muted">OFF — Read-only</span>`}</span>
+        </label>
+        <span class="muted" style="font-size:0.78rem;">
+          ${
+            ec.driveEditConfig.enabled
+              ? `Active (enforced server-side via <span class="mono">syncState/drive_edit</span>). Can rename existing folders &amp; update existing <span class="mono">README.md</span> files when <span class="mono">indexer@photo-gc.iam.gserviceaccount.com</span> has <strong>Editor</strong> access. Cannot create new files.`
+              : `Read-only default. Enable deliberately to allow renaming existing folders and updating existing <span class="mono">README.md</span> files via the service account (cannot create new files).`
+          }
+        </span>
+      </div>
+
+      <section class="catalog-status-card" aria-label="catalog.json status and actions">
+        <div class="catalog-status-meta">
+          <strong style="font-size:0.9rem;">Sync &amp; <span class="mono">data/catalog.json</span></strong>
+          <div class="muted" style="font-size:0.78rem;">
+            ${
+              ec.statsDoc
+                ? `Last README sync: <strong>${esc(formatTimestamp(ec.statsDoc.lastReadmeSyncAt))}</strong> · Last folder check: <strong>${esc(formatTimestamp(ec.statsDoc.lastFolderCheckAt))}</strong> · Catalog snapshot: <strong>${esc(formatTimestamp(ec.statsDoc.lastCatalogUpdatedAt || ec.statsDoc.updatedAt))}</strong>`
+                : `No <span class="mono">stats/events</span> snapshot yet — click <strong>Check README.md on Drive</strong> to detect &amp; parse all existing <span class="mono">README.md</span> files.`
+            }
+          </div>
+          <div class="chip-row" style="margin-top:0.2rem;">
+            <span class="badge ok">README on Drive: ${summary.readmeReadyCount}</span>
+            <span class="badge info">Canonical: ${summary.canonicalCount}/${summary.totalEvents}</span>
+            <span class="badge ${summary.geotaggedCount ? "ok" : "warn"}">Geotagged: ${summary.geotaggedCount}/${summary.totalEvents}</span>
+            <span class="badge ${summary.withPeopleCount ? "ok" : "warn"}">People: ${summary.withPeopleCount}/${summary.totalEvents}</span>
+            <span class="badge muted">Public: ${events.filter((e) => e.visibility === "public").length} · Shared: ${events.filter((e) => e.visibility === "shared").length} · Private: ${events.filter((e) => e.visibility === "private").length}</span>
+          </div>
+        </div>
+        <div class="chip-row">
+          <button id="btnSyncReadmesDrive" type="button" class="icon-btn" title="Check all README.md files in Google Drive and parse their YAML frontmatter into Firestore (read-only)">Check README.md on Drive</button>
+          <button id="btnRefreshEventFoldersDrive" type="button" class="secondary icon-btn" title="Re-fetch folder names directly from Google Drive to refresh canonical naming status (read-only)">Check Folder Names</button>
+          <button id="btnUpdateEventCatalog" type="button" class="secondary icon-btn" title="Compute and save catalog summary snapshot to Firestore stats/events">Update catalog.json</button>
+          <button id="btnExportEventCatalog" type="button" class="secondary icon-btn" title="Download portable data/catalog.json">Download catalog.json</button>
+        </div>
+      </section>
+
+      <section class="kpi-grid" aria-label="Event curation statistics">
+        <div class="card">
+          <div class="card-label">Years in Library</div>
+          <div class="card-value">${summary.totalYears}</div>
+          <div class="card-sub">${summary.nonEmptyYears} with content &middot; ${summary.emptyYears.length} empty${summary.emptyYears.length ? ` (${esc(summary.emptyYears.join(", "))})` : ""}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Event Folders</div>
+          <div class="card-value">${summary.totalEvents.toLocaleString()}</div>
+          <div class="card-sub">${summary.nestedSubfolderCount} nested &middot; ${summary.nonYearTopCount} non-year top</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Canonical Names</div>
+          <div class="card-value">${summary.canonicalCount.toLocaleString()}</div>
+          <div class="card-sub">${summary.autoTransferableCount} easy &middot; ${summary.needsManualReviewCount} manual</div>
+        </div>
+        <div class="card">
+          <div class="card-label">README.md Ready</div>
+          <div class="card-value">${summary.readmeReadyCount.toLocaleString()}</div>
+          <div class="card-sub">${summary.readmeMissingCount} missing &middot; ${summary.readmeDraftCount} drafts</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Geotagged Events</div>
+          <div class="card-value">${summary.geotaggedCount.toLocaleString()}</div>
+          <div class="card-sub">${summary.missingGeoCount} missing location/geo (${geoPct}%)</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Events w/ People</div>
+          <div class="card-value">${summary.withPeopleCount.toLocaleString()}</div>
+          <div class="card-sub">${summary.missingPeopleCount} missing people (${peoplePct}%)</div>
+        </div>
+      </section>
+
+      <div class="event-progress-row">
+        <div class="card">
+          <div class="item-row" style="margin-bottom:0.35rem;">
+            <strong style="font-size:0.82rem;">Folder Standardization</strong>
+            <span class="mono muted">${summary.canonicalCount} / ${summary.totalEvents} (${canonPct}%)</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, canonPct)}%;"></div></div>
+        </div>
+        <div class="card">
+          <div class="item-row" style="margin-bottom:0.35rem;">
+            <strong style="font-size:0.82rem;">README.md Coverage (Draft + Drive)</strong>
+            <span class="mono muted">${readmeDone} / ${summary.totalEvents} (${readmePct}%)</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, readmePct)}%;"></div></div>
+        </div>
+        <div class="card">
+          <div class="item-row" style="margin-bottom:0.35rem;">
+            <strong style="font-size:0.82rem;">Geotagged (Location / Geo)</strong>
+            <span class="mono muted">${summary.geotaggedCount} / ${summary.totalEvents} (${geoPct}%)</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, geoPct)}%;"></div></div>
+        </div>
+        <div class="card">
+          <div class="item-row" style="margin-bottom:0.35rem;">
+            <strong style="font-size:0.82rem;">People Tagged</strong>
+            <span class="mono muted">${summary.withPeopleCount} / ${summary.totalEvents} (${peoplePct}%)</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, peoplePct)}%;"></div></div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <button id="btnToggleEventYears" type="button" class="secondary icon-btn">${ec.showYears ? "Hide" : "Show"} Year Breakdown</button>
+        <button id="btnToggleEventExtra" type="button" class="secondary icon-btn">${ec.showExtra ? "Hide" : "Show"} Non-Year &amp; Nested</button>
+        <button id="btnReloadEventsLocal" type="button" class="secondary icon-btn">Refresh Local</button>
+        <button id="btnDlReadmeTemplate" type="button" class="secondary icon-btn">Download README Template</button>
+        <button id="btnQueueFilteredRenames" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Queue Rename Ops (${filteredAutoRename.length})</button>
+      </div>
+      <div id="eventActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;"></div>
+
+      ${yearsHtml}
+
+      <div class="toolbar">
+        <select id="evFilterYear" aria-label="Filter by year">
+          <option value="">All years (${summary.totalYears})</option>
+          ${years
+            .slice()
+            .reverse()
+            .map(
+              (y) =>
+                `<option value="${esc(y.year)}" ${ec.filterYear === y.year ? "selected" : ""}>${esc(y.year)} (${y.eventCount})</option>`
+            )
+            .join("")}
+        </select>
+        <select id="evFilterStatus" aria-label="Filter by naming status">
+          <option value="all" ${ec.filterStatus === "all" ? "selected" : ""}>All statuses (${summary.totalEvents})</option>
+          <option value="needs_rename" ${ec.filterStatus === "needs_rename" ? "selected" : ""}>Needs rename (${summary.needsRenameCount})</option>
+          <option value="auto" ${ec.filterStatus === "auto" ? "selected" : ""}>Auto-transferable (${summary.autoTransferableCount})</option>
+          <option value="easy_single" ${ec.filterStatus === "easy_single" ? "selected" : ""}>Easy single (${summary.easySingleCount})</option>
+          <option value="easy_range" ${ec.filterStatus === "easy_range" ? "selected" : ""}>Easy range (${summary.easyRangeCount})</option>
+          <option value="month_only" ${ec.filterStatus === "month_only" ? "selected" : ""}>Month only (${summary.monthOnlyCount})</option>
+          <option value="special_yearwide" ${ec.filterStatus === "special_yearwide" ? "selected" : ""}>123x year-wide (${summary.specialYearwideCount})</option>
+          <option value="manual" ${ec.filterStatus === "manual" ? "selected" : ""}>Manual / other (${summary.manualCount})</option>
+          <option value="canonical" ${ec.filterStatus === "canonical" ? "selected" : ""}>Already canonical (${summary.canonicalCount})</option>
+        </select>
+        <select id="evFilterReadme" aria-label="Filter by README status">
+          <option value="all" ${ec.filterReadme === "all" ? "selected" : ""}>All README states</option>
+          <option value="missing" ${ec.filterReadme === "missing" ? "selected" : ""}>Missing README (${summary.readmeMissingCount})</option>
+          <option value="draft" ${ec.filterReadme === "draft" ? "selected" : ""}>Draft saved (${summary.readmeDraftCount})</option>
+          <option value="ready" ${ec.filterReadme === "ready" ? "selected" : ""}>On Drive (${summary.readmeReadyCount})</option>
+        </select>
+        <select id="evFilterGeo" aria-label="Filter by geotag status">
+          <option value="all" ${ec.filterGeo === "all" ? "selected" : ""}>All geo states</option>
+          <option value="has" ${ec.filterGeo === "has" ? "selected" : ""}>Geotagged (${summary.geotaggedCount})</option>
+          <option value="missing" ${ec.filterGeo === "missing" ? "selected" : ""}>Missing geo (${summary.missingGeoCount})</option>
+        </select>
+        <select id="evFilterPeople" aria-label="Filter by people status">
+          <option value="all" ${ec.filterPeople === "all" ? "selected" : ""}>All people states</option>
+          <option value="has" ${ec.filterPeople === "has" ? "selected" : ""}>Has people (${summary.withPeopleCount})</option>
+          <option value="missing" ${ec.filterPeople === "missing" ? "selected" : ""}>Missing people (${summary.missingPeopleCount})</option>
+        </select>
+        <input id="evSearch" type="search" placeholder="Search folder, title, location, people, tag…" value="${esc(ec.search)}" />
+        <span class="muted" style="font-size:0.8rem;">${filtered.length.toLocaleString()} matching</span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Current Folder</th>
+              <th>Status</th>
+              <th>Suggested Canonical Name</th>
+              <th>Title</th>
+              <th>Files</th>
+              <th>README</th>
+              <th>Visibility</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              pageRows.length
+                ? pageRows
+                    .map(
+                      (e) => `<tr>
+                        <td class="mono" style="word-break:break-word;">${esc(e.year)}/${esc(e.currentName)}</td>
+                        <td>${eventCategoryBadge(e.parsed.category)}</td>
+                        <td class="mono" style="word-break:break-word;">${esc(e.targetFolderName)}${e.targetIsCanonical ? "" : ` <span class="badge warn" title="Edit to valid YYYY-MM-DD_slug">!</span>`}</td>
+                        <td>${esc(e.title)}</td>
+                        <td>${e.totalFiles.toLocaleString()}</td>
+                        <td>${readmeStatusBadge(e.readmeStatus)}</td>
+                        <td>${visibilityBadge(e.visibility)}</td>
+                        <td style="white-space:nowrap;">
+                          <button type="button" class="secondary icon-btn" data-curate-event="${esc(e.folderId)}">Curate</button>
+                          ${
+                            e.targetFolderName !== e.currentName
+                              ? ec.driveEditConfig.enabled
+                                ? `<button type="button" class="icon-btn" data-live-rename-event="${esc(e.folderId)}" title="Rename directly on Google Drive via Service Account Edit Mode">Rename Now</button>`
+                                : `<button type="button" class="secondary icon-btn" data-queue-event-rename="${esc(e.folderId)}" title="Queue pending folder rename in Review → Operations">Rename</button>`
+                              : ""
+                          }
+                        </td>
+                      </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="8" class="muted" style="text-align:center;padding:1.5rem;">No event folders match your filter.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class="toolbar" style="justify-content:space-between;margin-top:0.75rem;">
+        <span class="muted" style="font-size:0.8rem;">Page ${ec.page} of ${totalPages} (${pageRows.length} shown)</span>
+        <div style="display:flex;gap:0.4rem;">
+          <button id="evPrevPage" type="button" class="secondary icon-btn" ${ec.page <= 1 ? "disabled" : ""}>Prev</button>
+          <button id="evNextPage" type="button" class="secondary icon-btn" ${ec.page >= totalPages ? "disabled" : ""}>Next</button>
+        </div>
+      </div>
+
+      ${extraHtml}`;
+
+    document.getElementById("evDriveEditToggle")?.addEventListener("change", async (e) => {
+      const nextEnabled = Boolean(e.target.checked);
+      const msg = document.getElementById("eventActionMsg");
+      if (nextEnabled) {
+        const confirmed = window.confirm(
+          "Activate Drive Edit Mode (Service Account)?\n\n" +
+            "• Allows renaming existing Drive folders and updating existing README.md files directly from the UI.\n" +
+            "• Enforced server-side via syncState/drive_edit.enabled.\n" +
+            "• Requires Editor permission for indexer@photo-gc.iam.gserviceaccount.com on the Drive folder.\n" +
+            "• Still CANNOT create new files in personal My Drive (0 GB SA quota)."
+        );
+        if (!confirmed) {
+          e.target.checked = false;
+          return;
+        }
+      }
+      try {
+        ec.driveEditConfig = await catalog.setDriveEditMode(nextEnabled, auth.currentUser?.email || null);
+        drawEventCurationView();
+        const afterMsg = document.getElementById("eventActionMsg");
+        if (afterMsg) {
+          afterMsg.textContent = nextEnabled
+            ? "Drive Edit Mode ON (enforced in syncState/drive_edit). Ready to rename folders and update existing README.md files."
+            : "Drive Edit Mode OFF — back to read-only.";
+        }
+      } catch (err) {
+        e.target.checked = !nextEnabled;
+        if (msg) msg.textContent = `Could not toggle Drive Edit Mode: ${err.message}`;
+      }
+    });
+
+    document.getElementById("btnSyncReadmesDrive")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btnSyncReadmesDrive");
+      const msg = document.getElementById("eventActionMsg");
+      if (btn) btn.disabled = true;
+      if (msg) msg.textContent = "Scanning Google Drive for README.md files and parsing YAML frontmatter…";
+      try {
+        const res = await catalog.syncEventReadmesFromDrive({ parseContent: true });
+        ec.draftsLoaded = false;
+        ec.statsLoaded = false;
+        ec.draftsByFolderId = await catalog.fetchEventDrafts().catch(() => ({}));
+        ec.draftsLoaded = true;
+        state.folders = await catalog.fetchFolders().catch(() => state.folders);
+        ec.statsDoc = await catalog.fetchEventStats().catch(() => res.summary || null);
+        ec.statsLoaded = true;
+        drawEventCurationView();
+        const afterMsg = document.getElementById("eventActionMsg");
+        const s = res.summary || {};
+        if (afterMsg) {
+          afterMsg.textContent = `README sync complete in ${((res.elapsedMs || 0) / 1000).toFixed(1)}s · Found ${s.readmeFoundCount || 0}/${s.totalEventFolders || 0} README.md (${s.readmeParsedCount || 0} parsed, ${s.geotaggedCount || 0} geotagged, ${s.withPeopleCount || 0} w/ people).`;
+        }
+      } catch (err) {
+        if (msg) msg.textContent = `README sync failed: ${err.message}`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById("btnRefreshEventFoldersDrive")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btnRefreshEventFoldersDrive");
+      const msg = document.getElementById("eventActionMsg");
+      if (btn) btn.disabled = true;
+      if (msg) msg.textContent = "Checking latest folder names directly on Google Drive…";
+      try {
+        const res = await catalog.refreshEventFoldersFromDrive();
+        state.folders = await catalog.fetchFolders().catch(() => state.folders);
+        ec.statsDoc = await catalog.fetchEventStats().catch(() => ec.statsDoc);
+        drawEventCurationView();
+        const afterMsg = document.getElementById("eventActionMsg");
+        if (afterMsg) {
+          afterMsg.textContent = `Folder check complete in ${((res.elapsedMs || 0) / 1000).toFixed(1)}s · ${res.renamedDetected || 0} renamed folder(s) synced (${res.foldersChecked || 0} checked).`;
+        }
+      } catch (err) {
+        if (msg) msg.textContent = `Folder check failed: ${err.message}`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById("btnReloadEventsLocal")?.addEventListener("click", async () => {
+      state.folders = await catalog.fetchFolders().catch(() => state.folders);
+      ec.draftsByFolderId = await catalog.fetchEventDrafts().catch(() => ec.draftsByFolderId);
+      ec.statsDoc = await catalog.fetchEventStats().catch(() => ec.statsDoc);
+      drawEventCurationView();
+    });
+
+    document.getElementById("btnUpdateEventCatalog")?.addEventListener("click", async () => {
+      const msg = document.getElementById("eventActionMsg");
+      const cat = buildEventCatalogJson(events);
+      const now = new Date().toISOString();
+      try {
+        ec.statsDoc = await catalog.saveEventStats({
+          ...cat.summary,
+          canonicalCount: summary.canonicalCount,
+          needsRenameCount: summary.needsRenameCount,
+          readmeReadyCount: summary.readmeReadyCount,
+          readmeMissingCount: summary.readmeMissingCount,
+          lastCatalogUpdatedAt: now,
+        });
+        drawEventCurationView();
+        const afterMsg = document.getElementById("eventActionMsg");
+        if (afterMsg) {
+          afterMsg.textContent = `Updated catalog.json summary in Firestore stats/events (${cat.events.length} events).`;
+        }
+      } catch (err) {
+        if (msg) msg.textContent = `Catalog update failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById("btnToggleEventYears")?.addEventListener("click", () => {
+      ec.showYears = !ec.showYears;
+      drawEventCurationView();
+    });
+    document.getElementById("btnToggleEventExtra")?.addEventListener("click", () => {
+      ec.showExtra = !ec.showExtra;
+      drawEventCurationView();
+    });
+    document.getElementById("btnDlReadmeTemplate")?.addEventListener("click", () => {
+      downloadTextFile("README.md", buildBlankReadmeTemplate());
+    });
+    document.getElementById("btnExportEventCatalog")?.addEventListener("click", () => {
+      const cat = buildEventCatalogJson(events);
+      downloadJsonFile("catalog.json", cat);
+      const msg = document.getElementById("eventActionMsg");
+      if (msg) msg.textContent = `Exported data/catalog.json (${cat.events.length} events).`;
+    });
+
+    document.getElementById("btnQueueFilteredRenames")?.addEventListener("click", async () => {
+      const msg = document.getElementById("eventActionMsg");
+      if (!filteredAutoRename.length) return;
+      const confirmed = window.confirm(
+        `Queue ${filteredAutoRename.length} pending folder rename operation(s) in Review → Operations?\n\nNothing is modified on Google Drive until you approve them and run \`photo-gc apply-ops\`.`
+      );
+      if (!confirmed) return;
+      try {
+        const count = await catalog.queueFolderRenamesBulk(filteredAutoRename, {
+          requestedBy: auth.currentUser?.email || null,
+        });
+        if (msg) {
+          msg.textContent = `Queued ${count} pending folder rename op(s). Review and approve in Review → Operations.`;
+        }
+      } catch (err) {
+        if (msg) msg.textContent = `Queue failed: ${err.message}`;
+      }
+    });
+
+    viewContent.querySelectorAll("[data-ev-year-row]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const yr = row.dataset.evYearRow;
+        ec.filterYear = ec.filterYear === yr ? "" : yr;
+        ec.page = 1;
+        drawEventCurationView();
+      });
+    });
+
+    document.getElementById("evFilterYear")?.addEventListener("change", (e) => {
+      ec.filterYear = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evFilterStatus")?.addEventListener("change", (e) => {
+      ec.filterStatus = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evFilterReadme")?.addEventListener("change", (e) => {
+      ec.filterReadme = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evFilterGeo")?.addEventListener("change", (e) => {
+      ec.filterGeo = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evFilterPeople")?.addEventListener("change", (e) => {
+      ec.filterPeople = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evSearch")?.addEventListener("input", (e) => {
+      ec.search = e.target.value;
+      ec.page = 1;
+      drawEventCurationView();
+    });
+    document.getElementById("evPrevPage")?.addEventListener("click", () => {
+      ec.page = Math.max(1, ec.page - 1);
+      drawEventCurationView();
+    });
+    document.getElementById("evNextPage")?.addEventListener("click", () => {
+      ec.page = Math.min(totalPages, ec.page + 1);
+      drawEventCurationView();
+    });
+
+    const entryById = new Map(events.map((e) => [e.folderId, e]));
+    viewContent.querySelectorAll("[data-curate-event]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const entry = entryById.get(btn.dataset.curateEvent);
+        if (entry) openEventEditorDrawer(entry, () => drawEventCurationView());
+      });
+    });
+    viewContent.querySelectorAll("[data-live-rename-event]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = entryById.get(btn.dataset.liveRenameEvent);
+        if (!entry) return;
+        const msg = document.getElementById("eventActionMsg");
+        const ok = window.confirm(
+          `Rename folder directly on Google Drive?\n\n${entry.currentName}  →  ${entry.targetFolderName}\n\nUses service account Edit Mode.`
+        );
+        if (!ok) return;
+        if (msg) msg.textContent = `Renaming ${entry.currentName}…`;
+        try {
+          const res = await catalog.renameDriveFolderLive(entry.folderId, entry.targetFolderName);
+          const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
+          if (fHit) {
+            const oldPrefix = fHit.relPath ? `${fHit.relPath}/` : "";
+            fHit.name = res.newName;
+            fHit.relPath = res.newRelPath;
+            if (oldPrefix && res.newRelPath) {
+              for (const c of state.folders) {
+                if (c !== fHit && typeof c.relPath === "string" && c.relPath.startsWith(oldPrefix)) {
+                  c.relPath = `${res.newRelPath}/${c.relPath.slice(oldPrefix.length)}`;
+                }
+              }
+            }
+          }
+          drawEventCurationView();
+          const afterMsg = document.getElementById("eventActionMsg");
+          if (afterMsg) {
+            afterMsg.textContent = `Renamed on Drive: ${res.previousName} → ${res.newName}.`;
+          }
+        } catch (err) {
+          if (msg) msg.textContent = `Live rename failed: ${err.message}`;
+        }
+      });
+    });
+
+    viewContent.querySelectorAll("[data-queue-event-rename]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = entryById.get(btn.dataset.queueEventRename);
+        if (!entry) return;
+        const msg = document.getElementById("eventActionMsg");
+        try {
+          const op = await catalog.queueOperation({
+            type: "rename",
+            targetType: "folder",
+            driveFileId: entry.folderId,
+            fromRootId: "primary",
+            fromRootRole: "canonical",
+            fromState: "present",
+            fromParentId: entry.parentId || "",
+            fromRelPath: entry.relPath,
+            fromName: entry.currentName,
+            targetName: entry.targetFolderName,
+            targetRelPath: `library/${entry.year}/${entry.targetFolderName}`,
+            reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${entry.targetFolderName}`,
+            requestedBy: auth.currentUser?.email || null,
+          });
+          if (msg) msg.textContent = `Queued rename op ${op.id} for ${entry.currentName} → ${entry.targetFolderName}.`;
+        } catch (err) {
+          if (msg) msg.textContent = `Queue failed: ${err.message}`;
+        }
+      });
+    });
+  }
+
+  async function renderEventCuration() {
+    viewContent.innerHTML = `<p class="muted">Loading library event folders &amp; README drafts…</p>`;
+    const [folders, drafts, editCfg, statsDoc] = await Promise.all([
+      state.folders.length ? Promise.resolve(state.folders) : catalog.fetchFolders(),
+      state.eventCuration.draftsLoaded
+        ? Promise.resolve(state.eventCuration.draftsByFolderId)
+        : catalog.fetchEventDrafts().catch(() => ({})),
+      state.eventCuration.driveEditLoaded
+        ? Promise.resolve(state.eventCuration.driveEditConfig)
+        : catalog.fetchDriveEditConfig().catch(() => ({ enabled: false, mode: "service_account_edit" })),
+      state.eventCuration.statsLoaded
+        ? Promise.resolve(state.eventCuration.statsDoc)
+        : catalog.fetchEventStats().catch(() => null),
+    ]);
+    state.folders = folders;
+    state.eventCuration.draftsByFolderId = drafts;
+    state.eventCuration.draftsLoaded = true;
+    state.eventCuration.driveEditConfig = editCfg;
+    state.eventCuration.driveEditLoaded = true;
+    state.eventCuration.statsDoc = statsDoc;
+    state.eventCuration.statsLoaded = true;
+    drawEventCurationView();
   }
 
   // --- Tab 3: Review (Duplicates / Bursts & Proposals / Quarantine / Tombstones / Findings / Operations) ---
@@ -3415,9 +4579,94 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!state.zoneStats) {
       state.zoneStats = await catalog.fetchZoneStats().catch(() => null);
     }
-    if (!state.folders.length && !state.zoneStats) {
+    if (!state.folders.length) {
       state.folders = await catalog.fetchFolders().catch(() => []);
     }
+    if (!state.eventCuration.draftsLoaded) {
+      state.eventCuration.draftsByFolderId = await catalog.fetchEventDrafts().catch(() => ({}));
+      state.eventCuration.draftsLoaded = true;
+    }
+
+    const eventAnalysis = classifyLibraryEventFolders(
+      state.folders,
+      state.eventCuration.draftsByFolderId
+    );
+    const buildEventsLeaderboardHtml = () => {
+      const es = eventAnalysis.summary;
+      const sortBy = state.eventCuration.statsSortBy || "files";
+      const limit = Number(state.eventCuration.statsLimit || 20);
+      const sorted = sortEventsForLeaderboard(eventAnalysis.events, sortBy).slice(0, limit);
+      const rows = sorted
+        .map(
+          (e, idx) => `<tr>
+            <td class="muted">${idx + 1}</td>
+            <td>
+              <button type="button" class="link-btn" data-stats-open-ev="${esc(e.folderId)}" style="font-weight:600;">${esc(e.title)}</button>
+              <div class="muted mono" style="font-size:0.72rem;">${esc(e.relPath)}</div>
+            </td>
+            <td class="mono">${esc(e.dateStart || e.year)}</td>
+            <td style="text-align:right;" class="mono"><strong>${e.totalFiles.toLocaleString()}</strong></td>
+            <td style="text-align:right;" class="mono">${e.people.length ? e.people.length : `<span class="muted">—</span>`}</td>
+            <td style="text-align:right;" class="mono">${e.durationDays ? `${e.durationDays}d` : `<span class="muted">—</span>`}</td>
+            <td style="text-align:right;" class="mono muted">${esc(formatBytes(e.totalBytes))}</td>
+            <td>
+              ${e.hasGeo ? `<span class="badge ok" title="${esc(e.location || e.geo)}">Geo</span>` : `<span class="badge muted">No geo</span>`}
+              ${e.readmeStatus === "ready" ? `<span class="badge info">README</span>` : ""}
+            </td>
+          </tr>`
+        )
+        .join("");
+
+      return `
+        <div class="panel" style="margin-top:0.85rem;">
+          <div class="section-heading" style="flex-wrap:wrap;">
+            <span>Events Insights &amp; Leaderboard (${es.totalEvents.toLocaleString()} events)</span>
+            <div class="chip-row">
+              <select id="statsEventSort" aria-label="Sort events leaderboard">
+                <option value="files" ${sortBy === "files" ? "selected" : ""}>Sort: Most Pictures</option>
+                <option value="people" ${sortBy === "people" ? "selected" : ""}>Sort: Most People</option>
+                <option value="duration" ${sortBy === "duration" ? "selected" : ""}>Sort: Longest Duration</option>
+                <option value="bytes" ${sortBy === "bytes" ? "selected" : ""}>Sort: Total Size</option>
+                <option value="newest" ${sortBy === "newest" ? "selected" : ""}>Sort: Newest</option>
+                <option value="oldest" ${sortBy === "oldest" ? "selected" : ""}>Sort: Oldest</option>
+              </select>
+              <button type="button" class="secondary icon-btn" data-jump-tab="events">Curate Events</button>
+            </div>
+          </div>
+          <div class="summary-chips" style="margin-bottom:0.7rem;">
+            <span class="summary-chip">Events: <strong>${es.totalEvents.toLocaleString()}</strong></span>
+            <span class="summary-chip">Canonical: <strong>${es.canonicalCount}/${es.totalEvents}</strong></span>
+            <span class="summary-chip">README on Drive: <strong>${es.readmeReadyCount}</strong></span>
+            <span class="summary-chip">Geotagged: <strong>${es.geotaggedCount}</strong> (${es.missingGeoCount} missing)</span>
+            <span class="summary-chip">With People: <strong>${es.withPeopleCount}</strong> (${es.missingPeopleCount} missing)</span>
+            <span class="summary-chip">Longest: <strong>${es.maxDurationDays || "—"}</strong>${es.maxDurationDays ? " days" : ""}</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Event</th>
+                  <th>Date</th>
+                  <th style="text-align:right;">Pictures</th>
+                  <th style="text-align:right;">People</th>
+                  <th style="text-align:right;">Duration</th>
+                  <th style="text-align:right;">Size</th>
+                  <th>Tags</th>
+                </tr>
+              </thead>
+              <tbody>${rows || `<tr><td colspan="8" class="muted">No events found.</td></tr>`}</tbody>
+            </table>
+          </div>
+          ${
+            eventAnalysis.events.length > limit
+              ? `<div style="margin-top:0.55rem;text-align:right;">
+                   <button type="button" class="secondary icon-btn" id="btnStatsMoreEvents">Show Top ${Math.min(50, eventAnalysis.events.length)}</button>
+                 </div>`
+              : ""
+          }
+        </div>`;
+    };
 
     const base = state.stats || {};
     const zoneKey = state.activeZone;
@@ -3584,10 +4833,71 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
         <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
       </section>
+      <div id="statsEventsLeaderboard">${buildEventsLeaderboardHtml()}</div>
       ${coverageHtml}`;
+
+    const wireStatsEventControls = () => {
+      document.getElementById("statsEventSort")?.addEventListener("change", (e) => {
+        state.eventCuration.statsSortBy = e.target.value;
+        const box = document.getElementById("statsEventsLeaderboard");
+        if (box) {
+          box.innerHTML = buildEventsLeaderboardHtml();
+          wireStatsEventControls();
+        }
+      });
+      document.getElementById("btnStatsMoreEvents")?.addEventListener("click", () => {
+        state.eventCuration.statsLimit = state.eventCuration.statsLimit >= 50 ? 20 : 50;
+        const box = document.getElementById("statsEventsLeaderboard");
+        if (box) {
+          box.innerHTML = buildEventsLeaderboardHtml();
+          wireStatsEventControls();
+        }
+      });
+      document.querySelectorAll("[data-stats-open-ev]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.files.filterParent = btn.dataset.statsOpenEv;
+          state.files.filterYear = "";
+          state.files.filterRole = "canonical";
+          state.files.filterCuration = "";
+          state.files.filterState = "all";
+          switchTab("library");
+        });
+      });
+      document.querySelectorAll("#statsEventsLeaderboard [data-jump-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.jumpTab));
+      });
+    };
+    wireStatsEventControls();
 
     viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {
       btn.addEventListener("click", () => triggerScanRequest(btn.dataset.triggerScan));
+    });
+
+    viewContent.querySelectorAll("[data-jump-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.evPreset;
+        if (preset === "missing_geo") {
+          state.eventCuration.filterGeo = "missing";
+          state.eventCuration.filterPeople = "all";
+          state.eventCuration.page = 1;
+        } else if (preset === "missing_people") {
+          state.eventCuration.filterPeople = "missing";
+          state.eventCuration.filterGeo = "all";
+          state.eventCuration.page = 1;
+        }
+        switchTab(btn.dataset.jumpTab);
+      });
+    });
+
+    viewContent.querySelectorAll("[data-open-event-folder]").forEach((card) => {
+      card.addEventListener("click", () => {
+        state.files.filterParent = card.dataset.openEventFolder;
+        state.files.filterYear = "";
+        state.files.filterRole = "canonical";
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        loadFilesPage(false);
+      });
     });
     const wireYearJump = () => {
       viewContent.querySelectorAll("[data-jump-year]").forEach((col) => {
@@ -4163,6 +5473,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
   const tabRenderers = {
     library: renderLibrary,
     folders: renderFolders,
+    events: renderEventCuration,
     review: renderReview,
     exports: renderExports,
     places: renderPlaces,

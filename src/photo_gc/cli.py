@@ -382,6 +382,8 @@ def _cmd_apply_ops(args: argparse.Namespace) -> int:
                 db.collection("operations").document(snap.id).set(res.op_update, merge=True)
             if res.file_update and file_id:
                 db.collection("files").document(file_id).set(res.file_update, merge=True)
+            if res.folder_update and file_id:
+                db.collection("folders").document(file_id).set(res.folder_update, merge=True)
             if res.event_doc:
                 db.collection("scanEvents").document(res.event_doc["eventId"]).set(res.event_doc)
 

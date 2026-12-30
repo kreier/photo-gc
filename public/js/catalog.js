@@ -9,12 +9,13 @@ import {
   APP_VERSION,
   VALID_PICK_STATUSES,
   VALID_ROOT_ROLES,
+  VALID_VISIBILITIES,
   buildCurationBackupSnapshot,
   formatBytes,
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.1.9";
+} from "./curation.js?v=1.3.0";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -341,6 +342,162 @@ export class CatalogClient {
       return (a.relPath || "").localeCompare(b.relPath || "");
     });
     return list;
+  }
+
+  async fetchDriveEditConfig() {
+    const snap = await this.db.collection("syncState").doc("drive_edit").get();
+    this._recordReads(1);
+    const d = snap.exists ? snap.data() || {} : {};
+    return {
+      enabled: d.enabled === true,
+      mode: d.mode || "service_account_edit",
+      updatedAt: d.updatedAt || null,
+      updatedBy: d.updatedBy || null,
+    };
+  }
+
+  async setDriveEditMode(enabled, updatedBy = null) {
+    const now = new Date().toISOString();
+    const doc = {
+      enabled: Boolean(enabled),
+      mode: "service_account_edit",
+      updatedAt: now,
+      updatedBy: updatedBy || null,
+    };
+    await this.db.collection("syncState").doc("drive_edit").set(doc, { merge: true });
+    this._recordWrites(1);
+    return doc;
+  }
+
+  async renameDriveFolderLive(folderId, newName) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("renameDriveFolder", { timeout: 60000 });
+    const res = await fn({ folderId, newName });
+    return res && res.data ? res.data : {};
+  }
+
+  async updateDriveReadmeLive(folderId, content) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("updateDriveReadme", { timeout: 60000 });
+    const res = await fn({ folderId, content });
+    return res && res.data ? res.data : {};
+  }
+
+  async fetchEventStats() {
+    const snap = await this.db.collection("stats").doc("events").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async saveEventStats(summary = {}) {
+    const now = new Date().toISOString();
+    const doc = {
+      ...summary,
+      updatedAt: now,
+    };
+    await this.db.collection("stats").doc("events").set(doc, { merge: true });
+    this._recordWrites(1);
+    return doc;
+  }
+
+  async syncEventReadmesFromDrive({ parseContent = true } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("syncEventReadmesFromDrive", { timeout: 300000 });
+    const res = await fn({ parseContent });
+    return res && res.data ? res.data : {};
+  }
+
+  async refreshEventFoldersFromDrive() {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("refreshEventFoldersFromDrive", { timeout: 120000 });
+    const res = await fn({});
+    return res && res.data ? res.data : {};
+  }
+
+  async fetchEventDrafts(limitCount = 2000) {
+    const snap = await this.db.collection("events").limit(limitCount).get();
+    this._recordReads(snap.size);
+    const byFolderId = {};
+    for (const d of snap.docs) {
+      byFolderId[d.id] = { id: d.id, ...d.data() };
+    }
+    return byFolderId;
+  }
+
+  async saveEventDraft(folderId, draft = {}) {
+    const fid = String(folderId || "").trim();
+    if (!fid) throw new Error("Valid folderId is required to save event metadata.");
+    const now = new Date().toISOString();
+    const vis = VALID_VISIBILITIES.includes(String(draft.visibility || "").toLowerCase())
+      ? String(draft.visibility).toLowerCase()
+      : "private";
+    const doc = {
+      folderId: fid,
+      eventId: String(draft.eventId || "").trim(),
+      relPath: String(draft.relPath || "").trim(),
+      year: String(draft.year || "").trim(),
+      currentName: String(draft.currentName || "").trim(),
+      targetFolderName: String(draft.targetFolderName || "").trim(),
+      title: String(draft.title || "").trim(),
+      date_start: String(draft.date_start || "").trim(),
+      date_end: String(draft.date_end || "").trim(),
+      location: String(draft.location || "").trim(),
+      geo: String(draft.geo || "").trim(),
+      people: parseTagList(draft.people),
+      tags: parseTagList(draft.tags),
+      cover: String(draft.cover || "").trim(),
+      visibility: vis,
+      body: String(draft.body || "").trim(),
+      updatedAt: now,
+    };
+    await this.db.collection("events").doc(fid).set(doc, { merge: true });
+    this._recordWrites(1);
+    return doc;
+  }
+
+  async queueFolderRenamesBulk(entries = [], { requestedBy = null } = {}) {
+    const valid = (entries || []).filter(
+      (e) => e && e.folderId && e.targetFolderName && e.targetFolderName !== e.currentName
+    );
+    if (!valid.length) return 0;
+    const now = new Date().toISOString();
+    const items = valid.map((e) => {
+      const ref = this.db.collection("operations").doc();
+      return {
+        ref,
+        merge: false,
+        data: {
+          type: "rename",
+          status: "pending",
+          targetType: "folder",
+          driveFileId: String(e.folderId),
+          fromRootId: e.scanRootId || "primary",
+          fromRootRole: "canonical",
+          fromState: "present",
+          fromParentId: e.parentId || "",
+          fromRelPath: e.relPath || "",
+          fromName: e.currentName || "",
+          originalRelPath: e.relPath || "",
+          originalName: e.currentName || "",
+          expectedSha256: null,
+          targetName: String(e.targetFolderName),
+          targetRelPath: `library/${e.year}/${e.targetFolderName}`,
+          reason: `Event folder standardization (ADR-0010): ${e.currentName} -> ${e.targetFolderName}`,
+          requestedBy: requestedBy || null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      };
+    });
+    return this._commitBatchItems(items);
   }
 
   async fetchFiles({
@@ -798,6 +955,7 @@ export class CatalogClient {
       targetParentId: op.targetParentId || null,
       targetRelPath: op.targetRelPath || null,
       targetName: op.targetName || null,
+      targetType: op.targetType || null,
       previousParentId: op.previousParentId || null,
       previousName: op.previousName || null,
       restoreState: op.restoreState || null,

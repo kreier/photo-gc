@@ -22,6 +22,9 @@ const {
 
 const PHOTO_GC_API_TOKEN = defineSecret("PHOTO_GC_API_TOKEN");
 const {
+  Readable,
+} = require("stream");
+const {
   GOOGLE_FOLDER_MIME,
   DEFAULT_EXCLUDE_PATTERNS,
   VALID_ROOT_ROLES,
@@ -45,6 +48,9 @@ const {
   detectBurstProposalsFromRecords,
   shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
+  validateDriveFolderName,
+  computeRenamedFolderRelPath,
+  parseEventReadmeFrontmatter,
 } = require("./scanner");
 
 admin.initializeApp();
@@ -61,10 +67,12 @@ const ALLOWED_EMAILS = new Set([
 const THUMB_MAX_EDGE = 400;
 const THUMB_WEBP_QUALITY = 78;
 const DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_WRITE_SCOPE = "https://www.googleapis.com/auth/drive";
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const DRIVE_ID_RE = /^[A-Za-z0-9_-]{10,128}$/;
 
 let driveClientPromise = null;
+let driveWriteClientPromise = null;
 
 async function getDriveClient() {
   if (!driveClientPromise) {
@@ -76,6 +84,38 @@ async function getDriveClient() {
     })();
   }
   return driveClientPromise;
+}
+
+/**
+ * Separate write-capable Drive client using the service account.
+ * Strictly gated behind `assertDriveEditEnabled()` so all read/scan/thumb
+ * paths remain on `drive.readonly`.
+ * Note: in personal My Drive, a service account with Editor role CAN rename/move
+ * existing folders & files and update existing file contents (e.g. README.md),
+ * but CANNOT create new files (0 GB personal quota).
+ */
+async function getDriveWriteClient() {
+  if (!driveWriteClientPromise) {
+    driveWriteClientPromise = (async () => {
+      const auth = new google.auth.GoogleAuth({
+        scopes: [DRIVE_WRITE_SCOPE],
+      });
+      return google.drive({ version: "v3", auth });
+    })();
+  }
+  return driveWriteClientPromise;
+}
+
+async function assertDriveEditEnabled() {
+  const snap = await db.collection("syncState").doc("drive_edit").get();
+  const data = snap.exists ? snap.data() || {} : {};
+  if (data.enabled !== true) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Drive Edit Mode is OFF. Activate the Drive Edit Mode switch in the Events tab to allow service-account edits."
+    );
+  }
+  return data;
 }
 
 function assertAuthorized(request) {
@@ -3046,6 +3086,525 @@ exports.indexApi = onRequest(
         error: "internal_error",
         message: "Failed to serve index response.",
       });
+    }
+  }
+);
+
+// --- Deliberately Activated Service-Account Drive Edit Functions (ADR-0002 / ADR-0010) ---
+
+function formatDriveEditError(err, actionLabel) {
+  const status = Number(
+    (err && (err.code || err.status || (err.response && err.response.status))) || 0
+  );
+  const msg = err && err.message ? err.message : String(err);
+  if (status === 403 && /insufficient|permission|forbidden/i.test(msg)) {
+    return `${actionLabel} denied: grant Editor role on this Drive folder to indexer@photo-gc.iam.gserviceaccount.com.`;
+  }
+  if (status === 403 && /quota/i.test(msg)) {
+    return `${actionLabel} blocked by Drive quota: service accounts cannot create new files in personal My Drive.`;
+  }
+  return `${actionLabel} failed: ${msg.slice(0, 240)}`;
+}
+
+/**
+ * Rename an existing Google Drive folder using the service account (Editor role).
+ * Requires `syncState/drive_edit.enabled === true` (deliberate UI switch).
+ */
+exports.renameDriveFolder = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    await assertDriveEditEnabled();
+
+    const folderId =
+      request.data && typeof request.data.folderId === "string"
+        ? request.data.folderId.trim()
+        : "";
+    if (!DRIVE_ID_RE.test(folderId)) {
+      throw new HttpsError("invalid-argument", "Valid folderId is required.");
+    }
+
+    const check = validateDriveFolderName(request.data && request.data.newName);
+    if (!check.valid) {
+      throw new HttpsError("invalid-argument", check.error);
+    }
+    const newName = check.name;
+
+    try {
+      const drive = await getDriveWriteClient();
+      const metaResp = await drive.files.get({
+        fileId: folderId,
+        fields: "id,name,mimeType,parents,trashed",
+        supportsAllDrives: true,
+      });
+      const before = metaResp && metaResp.data ? metaResp.data : {};
+      if (before.mimeType !== GOOGLE_FOLDER_MIME) {
+        throw new HttpsError("failed-precondition", "Target Drive ID is not a folder.");
+      }
+      if (before.trashed) {
+        throw new HttpsError("failed-precondition", "Target folder is in Drive Trash.");
+      }
+
+      const oldName = String(before.name || "");
+      const now = new Date().toISOString();
+      const folderRef = db.collection("folders").doc(folderId);
+      const folderSnap = await folderRef.get();
+      const folderData = folderSnap.exists ? folderSnap.data() || {} : {};
+      const oldRelPath = String(folderData.relPath || oldName);
+      const newRelPath = computeRenamedFolderRelPath(oldRelPath, newName);
+
+      if (oldName !== newName) {
+        await drive.files.update({
+          fileId: folderId,
+          requestBody: { name: newName },
+          fields: "id,name,parents",
+          supportsAllDrives: true,
+        });
+      }
+
+      const ops = [
+        {
+          path: `folders/${folderId}`,
+          data: { name: newName, relPath: newRelPath, lastSeenAt: now },
+          merge: true,
+        },
+        {
+          path: `events/${folderId}`,
+          data: { currentName: newName, relPath: newRelPath, targetFolderName: newName, updatedAt: now },
+          merge: true,
+        },
+        {
+          path: `scanEvents/edit_ren_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+          data: {
+            eventId: `edit_ren_${folderId}_${Date.now()}`,
+            scanRunId: `ui_edit_${now.slice(0, 10)}`,
+            seq: 0,
+            eventType: "op_rename_completed",
+            entityType: "folder",
+            entityId: folderId,
+            actor: (request.auth && request.auth.token && request.auth.token.email) || "authorized_user",
+            relPath: newRelPath,
+            occurredAt: now,
+            details: {
+              via: "service_account_edit",
+              previousName: oldName,
+              resultName: newName,
+              previousRelPath: oldRelPath,
+              resultRelPath: newRelPath,
+            },
+          },
+          merge: false,
+        },
+      ];
+
+      // Update immediate child folder relPath strings in Firestore so the Events view stays consistent.
+      const prefix = oldRelPath ? `${oldRelPath}/` : "";
+      if (prefix && oldRelPath !== newRelPath) {
+        const allFoldersSnap = await db.collection("folders").get();
+        for (const d of allFoldersSnap.docs) {
+          if (d.id === folderId) continue;
+          const rp = String((d.data() || {}).relPath || "");
+          if (rp.startsWith(prefix)) {
+            ops.push({
+              path: `folders/${d.id}`,
+              data: { relPath: `${newRelPath}/${rp.slice(prefix.length)}`, lastSeenAt: now },
+              merge: true,
+            });
+          }
+        }
+      }
+
+      await commitBatchedWrites(ops);
+      return {
+        status: "completed",
+        folderId,
+        previousName: oldName,
+        newName,
+        previousRelPath: oldRelPath,
+        newRelPath,
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
+      logger.error("renameDriveFolder failed", { folderId, newName, error: err && err.message });
+      throw new HttpsError("failed-precondition", formatDriveEditError(err, "Folder rename"));
+    }
+  }
+);
+
+/**
+ * Update the content of an EXISTING `README.md` file inside a Google Drive folder
+ * using the service account (Editor role). Refuses creation if no `README.md` exists
+ * because service accounts have 0 GB personal Drive quota.
+ */
+exports.updateDriveReadme = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    await assertDriveEditEnabled();
+
+    const folderId =
+      request.data && typeof request.data.folderId === "string"
+        ? request.data.folderId.trim()
+        : "";
+    if (!DRIVE_ID_RE.test(folderId)) {
+      throw new HttpsError("invalid-argument", "Valid folderId is required.");
+    }
+    const content =
+      request.data && typeof request.data.content === "string"
+        ? request.data.content
+        : "";
+    if (!content.trim()) {
+      throw new HttpsError("invalid-argument", "README.md content cannot be empty.");
+    }
+    if (content.length > 200000) {
+      throw new HttpsError("invalid-argument", "README.md content exceeds 200 KB limit.");
+    }
+
+    try {
+      const drive = await getDriveWriteClient();
+      const searchResp = await drive.files.list({
+        q: `'${folderId}' in parents and name = 'README.md' and trashed = false`,
+        pageSize: 5,
+        fields: "files(id,name,mimeType,modifiedTime)",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      const hits = (searchResp && searchResp.data && searchResp.data.files) || [];
+      if (!hits.length) {
+        throw new HttpsError(
+          "failed-precondition",
+          "No README.md exists in this folder yet. Service accounts cannot create new files in personal My Drive — create a template README.md first (Apps Script, local sync, or kreier.sync@gmail.com OAuth2), then update it here."
+        );
+      }
+
+      const readmeFile = hits[0];
+      await drive.files.update({
+        fileId: readmeFile.id,
+        media: {
+          mimeType: "text/markdown",
+          body: Readable.from([Buffer.from(content, "utf8")]),
+        },
+        fields: "id,name,modifiedTime",
+        supportsAllDrives: true,
+      });
+
+      const now = new Date().toISOString();
+      await commitBatchedWrites([
+        {
+          path: `folders/${folderId}`,
+          data: { hasReadme: true, readmeFileId: readmeFile.id, readmeUpdatedAt: now },
+          merge: true,
+        },
+        {
+          path: `events/${folderId}`,
+          data: { driveReadmeFileId: readmeFile.id, readmeUpdatedAt: now, updatedAt: now },
+          merge: true,
+        },
+      ]);
+
+      return {
+        status: "completed",
+        folderId,
+        readmeFileId: readmeFile.id,
+        updatedAt: now,
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
+      logger.error("updateDriveReadme failed", { folderId, error: err && err.message });
+      throw new HttpsError("failed-precondition", formatDriveEditError(err, "README.md update"));
+    }
+  }
+);
+
+/**
+ * Fast read-only check of all `README.md` files on Google Drive inside `library/`.
+ * Lists all README.md files in 1–2 queries, downloads & parses YAML frontmatter in
+ * parallel batches, and syncs `folders/{id}.hasReadme`, `events/{id}`, and `stats/events`.
+ */
+exports.syncEventReadmesFromDrive = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    maxInstances: 2,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const parseContent = !(request.data && request.data.parseContent === false);
+    const startedMs = Date.now();
+    const now = new Date().toISOString();
+
+    try {
+      const [drive, foldersSnap, existingEventsSnap] = await Promise.all([
+        getDriveClient(),
+        db.collection("folders").get(),
+        db.collection("events").get(),
+      ]);
+
+      const libraryEventFolders = new Map();
+      const previouslyMarked = new Set();
+      for (const d of foldersSnap.docs) {
+        const fd = d.data() || {};
+        const rp = String(fd.relPath || "");
+        const parts = rp.split("/");
+        if (parts.length === 3 && parts[0] === "library" && /^\d{4}$/.test(parts[1])) {
+          libraryEventFolders.set(d.id, { id: d.id, ...fd });
+        }
+        if (fd.hasReadme) previouslyMarked.add(d.id);
+      }
+
+      const existingEventsById = {};
+      for (const d of existingEventsSnap.docs) {
+        existingEventsById[d.id] = d.data() || {};
+      }
+
+      // Single bulk Drive query for all README.md files
+      const readmeFiles = await listAllByQuery(
+        drive,
+        "name = 'README.md' and trashed = false",
+        "id,name,parents,modifiedTime,size"
+      );
+
+      const matched = [];
+      const foundFolderIds = new Set();
+      for (const rf of readmeFiles) {
+        const parents = Array.isArray(rf.parents) ? rf.parents : [];
+        for (const pid of parents) {
+          if (libraryEventFolders.has(pid) && !foundFolderIds.has(pid)) {
+            foundFolderIds.add(pid);
+            matched.push({ folderId: pid, file: rf, folder: libraryEventFolders.get(pid) });
+          }
+        }
+      }
+
+      const ops = [];
+      let parsedCount = 0;
+      let parseErrors = 0;
+      let geotaggedCount = 0;
+      let withPeopleCount = 0;
+
+      const CONCURRENCY = 12;
+      for (let i = 0; i < matched.length; i += CONCURRENCY) {
+        const wave = matched.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          wave.map(async ({ folderId, file, folder }) => {
+            const rp = String(folder.relPath || "");
+            const parts = rp.split("/");
+            const year = parts[1] || "";
+            const currentName = parts[2] || folder.name || "";
+
+            ops.push({
+              path: `folders/${folderId}`,
+              data: {
+                hasReadme: true,
+                readmeFileId: file.id,
+                readmeModifiedAt: file.modifiedTime || now,
+              },
+              merge: true,
+            });
+
+            const evPatch = {
+              folderId,
+              relPath: rp,
+              year,
+              currentName,
+              driveReadmeFileId: file.id,
+              readmeModifiedAt: file.modifiedTime || now,
+              readmeSyncedAt: now,
+              updatedAt: now,
+            };
+
+            if (parseContent) {
+              try {
+                const resp = await drive.files.get(
+                  { fileId: file.id, alt: "media", supportsAllDrives: true },
+                  { responseType: "text" }
+                );
+                const rawText = typeof resp.data === "string" ? resp.data : String(resp.data || "");
+                const fm = parseEventReadmeFrontmatter(rawText);
+                const prev = existingEventsById[folderId] || {};
+
+                evPatch.eventId = fm.id || prev.eventId || "";
+                evPatch.title = fm.title || prev.title || "";
+                evPatch.date_start = fm.date_start || prev.date_start || "";
+                evPatch.date_end = fm.date_end || prev.date_end || evPatch.date_start;
+                evPatch.location = fm.location !== undefined ? fm.location : prev.location || "";
+                evPatch.geo = fm.geo !== undefined ? fm.geo : prev.geo || "";
+                evPatch.people = Array.isArray(fm.people) ? fm.people : [];
+                evPatch.tags = Array.isArray(fm.tags) ? fm.tags : [];
+                evPatch.cover = fm.cover !== undefined ? fm.cover : prev.cover || "";
+                evPatch.visibility = fm.visibility || "private";
+                evPatch.body = fm.body || "";
+                parsedCount += 1;
+                if (evPatch.location || evPatch.geo) geotaggedCount += 1;
+                if (evPatch.people.length > 0) withPeopleCount += 1;
+              } catch (err) {
+                parseErrors += 1;
+                logger.warn("Could not parse README.md", {
+                  folderId,
+                  fileId: file.id,
+                  error: err && err.message,
+                });
+              }
+            }
+
+            ops.push({ path: `events/${folderId}`, data: evPatch, merge: true });
+          })
+        );
+      }
+
+      // Clear stale hasReadme flags if README.md was removed from Drive
+      let clearedCount = 0;
+      for (const fid of previouslyMarked) {
+        if (!foundFolderIds.has(fid) && libraryEventFolders.has(fid)) {
+          ops.push({
+            path: `folders/${fid}`,
+            data: { hasReadme: false, readmeFileId: null },
+            merge: true,
+          });
+          clearedCount += 1;
+        }
+      }
+
+      const summary = {
+        totalEventFolders: libraryEventFolders.size,
+        readmeFoundCount: matched.length,
+        readmeMissingCount: Math.max(0, libraryEventFolders.size - matched.length),
+        readmeParsedCount: parsedCount,
+        readmeParseErrors: parseErrors,
+        clearedStaleFlags: clearedCount,
+        geotaggedCount,
+        withPeopleCount,
+        lastReadmeSyncAt: now,
+        updatedAt: now,
+      };
+      ops.push({ path: "stats/events", data: summary, merge: true });
+
+      await commitBatchedWrites(ops);
+      return {
+        status: "completed",
+        elapsedMs: Date.now() - startedMs,
+        totalDriveReadmesFound: readmeFiles.length,
+        summary,
+      };
+    } catch (err) {
+      logger.error("syncEventReadmesFromDrive failed", { error: err && err.message });
+      throw new HttpsError(
+        "internal",
+        `README.md sync failed: ${err && err.message ? err.message.slice(0, 220) : String(err)}`
+      );
+    }
+  }
+);
+
+/**
+ * Fast read-only refresh of `library/` folder names from Google Drive so
+ * canonical naming status updates immediately without running a full file scan.
+ */
+exports.refreshEventFoldersFromDrive = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 120,
+    maxInstances: 2,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    const startedMs = Date.now();
+    const now = new Date().toISOString();
+
+    try {
+      const [drive, foldersSnap] = await Promise.all([
+        getDriveClient(),
+        db.collection("folders").get(),
+      ]);
+
+      const existing = new Map();
+      for (const d of foldersSnap.docs) {
+        existing.set(d.id, d.data() || {});
+      }
+
+      // List all non-trashed folders in Drive (~3-7 pages)
+      const driveFolders = await listAllByQuery(
+        drive,
+        `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+        "id,name,parents"
+      );
+      const byId = new Map();
+      for (const df of driveFolders) byId.set(df.id, df);
+
+      const ops = [];
+      let renamedCount = 0;
+
+      // Resolve updated names & relPaths for known library folders
+      const resolveRelPath = (id, depth = 0) => {
+        if (depth > 15) return "";
+        const df = byId.get(id);
+        if (!df) return "";
+        const p = Array.isArray(df.parents) && df.parents[0] ? df.parents[0] : "";
+        if (!p || !byId.has(p) || String(df.name || "").toLowerCase() === "photo-gc") {
+          return String(df.name || "");
+        }
+        const parentRel = resolveRelPath(p, depth + 1);
+        if (!parentRel || parentRel.toLowerCase() === "photo-gc") return String(df.name || "");
+        return `${parentRel}/${df.name || ""}`;
+      };
+
+      for (const [fid, fd] of existing.entries()) {
+        const df = byId.get(fid);
+        if (!df) continue;
+        const oldName = String(fd.name || "");
+        const newName = String(df.name || "");
+        const oldRel = String(fd.relPath || "");
+        const computedRel = resolveRelPath(fid);
+        const isLib = oldRel.startsWith("library/") || computedRel.startsWith("library/");
+        if (!isLib) continue;
+
+        const nextRel = computedRel || oldRel;
+        if (oldName !== newName || oldRel !== nextRel) {
+          renamedCount += 1;
+          ops.push({
+            path: `folders/${fid}`,
+            data: { name: newName, relPath: nextRel, lastSeenAt: now },
+            merge: true,
+          });
+        }
+      }
+
+      ops.push({
+        path: "stats/events",
+        data: { lastFolderCheckAt: now, updatedAt: now },
+        merge: true,
+      });
+
+      await commitBatchedWrites(ops);
+      return {
+        status: "completed",
+        elapsedMs: Date.now() - startedMs,
+        renamedDetected: renamedCount,
+        foldersChecked: driveFolders.length,
+        checkedAt: now,
+      };
+    } catch (err) {
+      logger.error("refreshEventFoldersFromDrive failed", { error: err && err.message });
+      throw new HttpsError(
+        "internal",
+        `Folder refresh failed: ${err && err.message ? err.message.slice(0, 220) : String(err)}`
+      );
     }
   }
 );

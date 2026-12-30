@@ -15,10 +15,10 @@ Google Drive imposes specific limitations on **Service Accounts** when interacti
 
 We adopt a **two-tier Google Drive access model**:
 
-1. **Phase 1 — Google Cloud Service Account:**
-   - Create a dedicated Google Cloud Service Account.
+1. **Phase 1 — Google Cloud Service Account (`indexer@photo-gc.iam.gserviceaccount.com`):**
    - Share the dedicated Google Drive root photo folder (and its subfolders) with the service account's email address.
-   - Use the service account for non-interactive, read-only indexing, folder traversal, metadata extraction, and library statistics generation.
+   - All indexing, scanning, and thumbnail generation keep the strictly read-only `drive.readonly` scope.
+   - **Optional Edit Mode (`v1.2.1`):** If explicitly granted **Editor** access on the Drive folder AND deliberately activated via the UI switch (`syncState/drive_edit.enabled === true`), separate Cloud Functions (`renameDriveFolder`, `updateDriveReadme`) may use the `drive` scope to **rename existing folders** and **update the contents of existing `README.md` files** (owned by the user). New file creation remains impossible under a service account in personal My Drive (0 GB quota).
 
 2. **Phase 2+ — Dedicated Sync Account (`kreier.sync@gmail.com`):**
    - For actions that the service account cannot perform (such as creating files, certain moves, or ownership-bound organization tasks), later versions will authenticate as the dedicated Google account `kreier.sync@gmail.com` via OAuth2 (refresh token stored securely outside the repository).

@@ -251,6 +251,35 @@ class TestOpsWorker(unittest.TestCase):
         self.assertEqual(len(no_events.events), 0)
         self.assertEqual(with_events.estimated_writes - no_events.estimated_writes, 10)
 
+    def test_folder_rename_updates_folder_not_file(self) -> None:
+        self.drive.files["dir_ev1"] = {
+            "id": "dir_ev1",
+            "name": "0827_Heidepark",
+            "parents": ["yr_2011"],
+            "mimeType": GOOGLE_FOLDER_MIME,
+        }
+        res = execute_operation(
+            "op_ren_dir",
+            {
+                "type": "rename",
+                "status": "approved",
+                "targetType": "folder",
+                "driveFileId": "dir_ev1",
+                "fromRelPath": "library/2011/0827_Heidepark",
+                "targetName": "08-27_heidepark",
+                "targetRelPath": "library/2011/08-27_heidepark",
+            },
+            drive=self.drive,
+            root_folder_id="root",
+            dry_run=False,
+            now="2026-12-30T00:00:00+00:00",
+        )
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.file_update, {})
+        self.assertEqual(res.folder_update["name"], "08-27_heidepark")
+        self.assertEqual(res.folder_update["relPath"], "library/2011/08-27_heidepark")
+        self.assertEqual(res.event_doc["entityType"], "folder")
+
 
 if __name__ == "__main__":
     unittest.main()

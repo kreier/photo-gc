@@ -5,7 +5,7 @@
  * Adapted from kreier/bilder's PhotoGallery Lightbox as a zero-build ES module.
  */
 
-import { esc, formatBytes, parseTagList } from "./curation.js?v=1.1.9";
+import { esc, formatBytes, parseTagList } from "./curation.js?v=1.3.0";
 
 export class PhotoLightbox {
   constructor({ catalog, onFileUpdated, onOpenInspector }) {

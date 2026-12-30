@@ -5,6 +5,52 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **`kreier/bilder`-inspired Library landing Overview** (`public/js/app.js`, `public/css/styles.css`):
+  - Added an **Archive Overview** hero card showing total photos, **Events count**, canonical/README status, geotagged events, and events with people, plus quick navigation pills.
+  - Added **On This Day** and **Recent Events** horizontal strips and enabled **Rediscover Photos** by default (prioritizing photos with generated thumbnails).
+  - Polished empty-thumbnail grid tiles with a subtle gradient card placeholder.
+- **Event Drive Sync, `catalog.json` Control Card, Geotag & People Tracking** (`functions/scanner.js`, `functions/index.js`, `firestore.rules`, `public/js/curation.js`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added read-only `syncEventReadmesFromDrive` Cloud Function (bulk-lists all `README.md` files on Drive, parses YAML frontmatter including optional `geo`, updates `folders/{id}.hasReadme`, `events/{id}`, and `stats/events`).
+  - Added read-only `refreshEventFoldersFromDrive` Cloud Function to refresh canonical folder names directly from Drive without a full count scan.
+  - Added **`catalog.json` status & action card** (`Check README.md on Drive`, `Check Folder Names`, `Update catalog.json`, `Download catalog.json`), plus **Geotagged Events** and **Events w/ People** KPIs, progress bars, filters, and `geo` coordinates field in the Event Drawer.
+- **Events Insights & Leaderboard on Stats** (`public/js/app.js`, `public/js/curation.js`):
+  - Added sortable leaderboard (`Most Pictures`, `Most People`, `Longest Duration`, `Total Size`, `Newest`, `Oldest`) and summary chips (`Events`, `Canonical`, `README`, `Geotagged`, `With People`, `Longest`).
+- Bumped frontend version and PWA shell cache to `v1.3.0` (`photo-gc-shell-v31`).
+
+## [1.2.2] - 2026-12-30
+
+### Changed
+- **Standardized event folder schema to include year prefix** (`public/js/curation.js`, `public/js/app.js`, `docs/adr/0010-event-folders-readme-frontmatter-and-visibility-tiers.md`):
+  - Single-day folders now standardize to `YYYY-MM-DD_event-slug` (e.g. `2011-08-27_heidepark`).
+  - Multi-day folders now standardize to `YYYY-MM-DD_to_MM-DD_event-slug` (e.g. `2000-02-28_to_04-16_afrika`).
+  - Event frontmatter `id` uses `YYYY-MM-DD_event-slug` (no duplicate year prefix), and legacy `MM-DD_` folders are recognized and suggested with the `YYYY-` prefix added.
+- Bumped frontend version and PWA shell cache to `v1.2.2` (`photo-gc-shell-v30`).
+
+## [1.2.1] - 2026-12-30
+
+### Added
+- **Deliberate Service-Account Drive Edit Mode switch (`Events`)** (`functions/scanner.js`, `functions/index.js`, `public/js/catalog.js`, `public/js/app.js`, `public/css/styles.css`, ADR-0002, ADR-0010):
+  - Added a server-enforced toggle stored in `syncState/drive_edit` (`enabled: false` by default) with an explicit confirmation prompt before activating.
+  - Added `renameDriveFolder` and `updateDriveReadme` Cloud Functions (`us-west1`, `indexer@photo-gc.iam.gserviceaccount.com`) using a separate lazy `drive`-scope client strictly gated by `assertDriveEditEnabled()` (keeping all scan & thumbnail paths on `drive.readonly`).
+  - Supports renaming existing folders (updating child `relPath` entries in Firestore + `scanEvents` audit entry) and overwriting *existing* `README.md` files; refuses creation with a clear quota explanation when no `README.md` exists yet.
+  - Added `validateDriveFolderName` and `computeRenamedFolderRelPath` helpers + unit tests.
+- Bumped frontend version and PWA shell cache to `v1.2.1` (`photo-gc-shell-v29`).
+
+## [1.2.0] - 2026-12-30
+
+### Added
+- **Event Curation tab (`Events`) & ADR-0010** (`public/js/curation.js`, `public/js/catalog.js`, `public/js/app.js`, `public/index.html`, `public/css/styles.css`, `firestore.rules`, `docs/adr/0010-event-folders-readme-frontmatter-and-visibility-tiers.md`):
+  - Added pure helpers `slugifyEventSegment`, `humanizeEventTitle`, `isCanonicalEventFolderName`, `parseEventFolderName`, `formatEventReadme`, `parseEventReadme`, `buildBlankReadmeTemplate`, `classifyLibraryEventFolders`, and `buildEventCatalogJson`.
+  - Handles legacy `MMDD_EventSlug`, trailing `MMDD` and `DD` ranges (while avoiding false positives on hyphenated codes like `S-21` or `2014-15`), German umlauts (`ä/ö/ü/ß`), Vietnamese diacritics (`đ`/NFD), month-only `MM_event`, and `1232_–1234_` year-wide buckets.
+  - Built **Events** workspace tab with summary KPIs, folder/README progress bars, clickable per-year breakdown, filters/search, non-year & nested folder inspector, bulk approval-gated rename queueing, blank `README.md` template download, and `data/catalog.json` export.
+  - Built Event Drawer Editor with live canonical-name validation, full frontmatter editor (`id`, `title`, `date_start`, `date_end`, `location`, `people`, `tags`, `cover`, `visibility`), Markdown notes, live `README.md` preview (Copy / Download), Firestore draft persistence (`events/{folderId}` behind `isAuthorizedUser()`), and single-folder rename queueing.
+- **Folder rename support in `ops_worker.py` / `cli.py`**:
+  - Skips SHA-256 verification for `targetType: "folder"` / `GOOGLE_FOLDER_MIME` renames and writes updates to `folders/{folderId}` instead of `files/{folderId}`.
+- Bumped frontend version and PWA shell cache to `v1.2.0` (`photo-gc-shell-v28`).
+
 ## [1.1.9] - 2026-12-29
 
 ### Changed

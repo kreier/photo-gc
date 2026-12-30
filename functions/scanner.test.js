@@ -25,6 +25,9 @@ const {
   detectBurstProposalsFromRecords,
   shouldRunScheduledMetadataScan,
   recomputeRecursiveFolderCounts,
+  validateDriveFolderName,
+  computeRenamedFolderRelPath,
+  parseEventReadmeFrontmatter,
 } = require("./scanner");
 
 test("computeCountsResult rolls up folders and preserves existing metadata", () => {
@@ -437,7 +440,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v27");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v31");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -669,4 +672,189 @@ test("v1.1.8: computeLocationClusters aggregates GPS into compact 1-read tuples 
   assert.equal(doc.zones.staging.totalGeotagged, 1);
   assert.equal(doc.zones.staging.clusterCount, 1);
   assert.deepEqual(doc.zones.staging.clusters[0], [52.52, 13.41, 1, "a3", ""]);
+});
+
+test("v1.2.0: event folder parsing, README frontmatter round-trip & catalog.json", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  // Single-day legacy MMDD
+  const p1 = mod.parseEventFolderName("0827_Heidepark", "2011");
+  assert.equal(p1.category, "easy_single");
+  assert.equal(p1.autoTransferable, true);
+  assert.equal(p1.suggestedFolderName, "2011-08-27_heidepark");
+  assert.equal(p1.dateStart, "2011-08-27");
+  assert.equal(p1.dateEnd, "2011-08-27");
+  assert.equal(p1.eventId, "2011-08-27_heidepark");
+
+  // CamelCase + Vietnamese diacritics transliteration
+  const p2 = mod.parseEventFolderName("1124_Wedding Tẩn và Trang Liên", "2024");
+  assert.equal(p2.category, "easy_single");
+  assert.equal(p2.suggestedFolderName, "2024-11-24_wedding-tan-va-trang-lien");
+  assert.equal(p2.suggestedTitle, "Wedding Tẩn và Trang Liên");
+
+  // German umlauts + eszett
+  const p3 = mod.parseEventFolderName("0904_Scheeßel", "2015");
+  assert.equal(p3.suggestedFolderName, "2015-09-04_scheessel");
+
+  // Range: trailing MMDD
+  const p4 = mod.parseEventFolderName("0228_afrika_0416", "2000");
+  assert.equal(p4.category, "easy_range");
+  assert.equal(p4.suggestedFolderName, "2000-02-28_to_04-16_afrika");
+  assert.equal(p4.dateStart, "2000-02-28");
+  assert.equal(p4.dateEnd, "2000-04-16");
+
+  // Range: trailing DD
+  const p5 = mod.parseEventFolderName("0508_Ruegen_12", "2008");
+  assert.equal(p5.category, "easy_range");
+  assert.equal(p5.suggestedFolderName, "2008-05-08_to_05-12_ruegen");
+
+  // Hyphenated code must NOT become a date range
+  const p6 = mod.parseEventFolderName("1029_PhnomPenh_S-21", "2017");
+  assert.equal(p6.category, "easy_single");
+  assert.equal(p6.suggestedFolderName, "2017-10-29_phnom-penh-s-21");
+
+  const p7 = mod.parseEventFolderName("0825_IGS-HCMC_2014-15", "2016");
+  assert.equal(p7.category, "easy_single");
+  assert.equal(p7.suggestedFolderName, "2016-08-25_igs-hcmc-2014-15");
+
+  // Canonical check (and legacy MM-DD_ upgrade check)
+  const p8 = mod.parseEventFolderName("2022-04-14_school-power-consumption", "2022");
+  assert.equal(p8.category, "canonical");
+  assert.equal(p8.needsRename, false);
+
+  const p8b = mod.parseEventFolderName("04-14_school-power-consumption", "2022");
+  assert.equal(p8b.category, "easy_single");
+  assert.equal(p8b.suggestedFolderName, "2022-04-14_school-power-consumption");
+
+  // Special 1232-1234 year-wide buckets
+  const p9 = mod.parseEventFolderName("1232_Familie_WhatsApp", "2020");
+  assert.equal(p9.category, "special_yearwide");
+  assert.equal(p9.autoTransferable, false);
+  assert.equal(p9.suggestedFolderName, "2020-01-01_to_12-31_familie-whatsapp");
+
+  // Month-only
+  const p10 = mod.parseEventFolderName("05_kanutour_oder", "1999");
+  assert.equal(p10.category, "month_only");
+  assert.equal(p10.suggestedFolderName, "1999-05-01_kanutour-oder");
+
+  // README round-trip
+  const md = mod.formatEventReadme(
+    {
+      id: "2024-11-24_wedding-tan-va-trang-lien",
+      title: "Wedding Tẩn và Trang Liên",
+      date_start: "2024-11-24",
+      date_end: "2024-11-24",
+      location: "Ho Chi Minh City",
+      people: ["Tẩn", "Trang Liên"],
+      tags: ["wedding", "family"],
+      cover: "IMG_0001.JPG",
+      visibility: "shared",
+    },
+    "Great celebration."
+  );
+  const parsed = mod.parseEventReadme(md);
+  assert.equal(parsed.id, "2024-11-24_wedding-tan-va-trang-lien");
+  assert.equal(parsed.title, "Wedding Tẩn và Trang Liên");
+  assert.deepEqual(parsed.people, ["Tẩn", "Trang Liên"]);
+  assert.deepEqual(parsed.tags, ["wedding", "family"]);
+  assert.equal(parsed.visibility, "shared");
+  assert.equal(parsed.body, "Great celebration.");
+
+  // Library summary & catalog.json
+  const summaryRes = mod.classifyLibraryEventFolders(
+    [
+      { id: "lib", relPath: "library" },
+      { id: "y2011", relPath: "library/2011", totalFileCount: 10 },
+      { id: "e1", relPath: "library/2011/0827_Heidepark", totalFileCount: 10, totalBytes: 5000 },
+      { id: "y2022", relPath: "library/2022", totalFileCount: 5 },
+      { id: "e2", relPath: "library/2022/2022-04-14_school-power-consumption", totalFileCount: 5, totalBytes: 2000 },
+      { id: "y2026", relPath: "library/2026", totalFileCount: 0 },
+      { id: "col", relPath: "library/collections", totalFileCount: 20 },
+      { id: "sub", relPath: "library/2011/0827_Heidepark/raw_sub", totalFileCount: 2 },
+    ],
+    { e1: { title: "Heidepark Trip", visibility: "public", date_start: "2011-08-27", date_end: "2011-08-27" } }
+  );
+  assert.equal(summaryRes.summary.totalYears, 3);
+  assert.deepEqual(summaryRes.summary.emptyYears, ["2026"]);
+  assert.equal(summaryRes.summary.totalEvents, 2);
+  assert.equal(summaryRes.summary.canonicalCount, 1);
+  assert.equal(summaryRes.summary.autoTransferableCount, 1);
+  assert.equal(summaryRes.summary.readmeDraftCount, 1);
+  assert.equal(summaryRes.summary.readmeMissingCount, 1);
+
+  const catalogJson = mod.buildEventCatalogJson(summaryRes.events, { now: "2026-12-30T00:00:00.000Z" });
+  assert.equal(catalogJson.schema, "photo-gc-event-catalog-v1");
+  assert.equal(catalogJson.summary.byVisibility.public, 1);
+  assert.equal(catalogJson.summary.byVisibility.private, 1);
+});
+
+test("v1.2.1: validateDriveFolderName and computeRenamedFolderRelPath", () => {
+  assert.deepEqual(validateDriveFolderName(" 08-27_heidepark "), {
+    valid: true,
+    name: "08-27_heidepark",
+  });
+  assert.equal(validateDriveFolderName("").valid, false);
+  assert.equal(validateDriveFolderName("..").valid, false);
+  assert.equal(validateDriveFolderName("a/b").valid, false);
+  assert.equal(validateDriveFolderName("a\\b").valid, false);
+  assert.equal(
+    computeRenamedFolderRelPath("library/2011/0827_Heidepark", "08-27_heidepark"),
+    "library/2011/08-27_heidepark"
+  );
+  assert.equal(computeRenamedFolderRelPath("0827_Heidepark", "08-27_heidepark"), "08-27_heidepark");
+});
+
+test("v1.3.0: README geo frontmatter, duration, leaderboard sorting & On This Day", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  const md = mod.formatEventReadme(
+    {
+      id: "2024-02-14_to_02-19_mekongtrip",
+      title: "Mekong Trip",
+      date_start: "2024-02-14",
+      date_end: "2024-02-19",
+      location: "Mekong Delta, Vietnam",
+      geo: "10.0452, 105.7469",
+      people: ["Alice", "Bob", "Carol"],
+      tags: ["travel"],
+      cover: "IMG_1.JPG",
+      visibility: "shared",
+    },
+    "Great boat trip."
+  );
+  const fnParsed = parseEventReadmeFrontmatter(md);
+  assert.equal(fnParsed.id, "2024-02-14_to_02-19_mekongtrip");
+  assert.equal(fnParsed.geo, "10.0452, 105.7469");
+  assert.deepEqual(fnParsed.people, ["Alice", "Bob", "Carol"]);
+  assert.equal(fnParsed.visibility, "shared");
+
+  const uiParsed = mod.parseEventReadme(md);
+  assert.equal(uiParsed.geo, "10.0452, 105.7469");
+
+  assert.equal(mod.computeEventDurationDays("2024-02-14", "2024-02-19"), 6);
+  assert.equal(mod.computeEventDurationDays("2024-02-14", "2024-02-14"), 1);
+  assert.equal(mod.computeEventDurationDays("", ""), null);
+
+  const evs = [
+    { relPath: "a", totalFiles: 100, people: ["A"], durationDays: 1, totalBytes: 500, dateStart: "2025-12-30", dateEnd: "2025-12-30", year: "2025" },
+    { relPath: "b", totalFiles: 25, people: ["A", "B", "C"], durationDays: 10, totalBytes: 2000, dateStart: "2020-05-01", dateEnd: "2020-05-10", year: "2020" },
+  ];
+  assert.equal(mod.sortEventsForLeaderboard(evs, "files")[0].relPath, "a");
+  assert.equal(mod.sortEventsForLeaderboard(evs, "people")[0].relPath, "b");
+  assert.equal(mod.sortEventsForLeaderboard(evs, "duration")[0].relPath, "b");
+  assert.equal(mod.sortEventsForLeaderboard(evs, "bytes")[0].relPath, "b");
+  assert.equal(mod.sortEventsForLeaderboard(evs, "newest")[0].relPath, "a");
+  assert.equal(mod.sortEventsForLeaderboard(evs, "oldest")[0].relPath, "b");
+
+  const otd = mod.findOnThisDayEvents(evs, new Date("2026-12-30T12:00:00Z"));
+  assert.equal(otd.length, 1);
+  assert.equal(otd[0].relPath, "a");
 });

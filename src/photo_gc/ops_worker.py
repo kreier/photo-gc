@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .config import GOOGLE_FOLDER_MIME
 from .oauth_drive import DriveMutator
 
 ALLOWED_OP_TYPES = frozenset(
@@ -155,6 +156,7 @@ class OpResult:
     message: str
     op_update: dict[str, Any] = field(default_factory=dict)
     file_update: dict[str, Any] = field(default_factory=dict)
+    folder_update: dict[str, Any] = field(default_factory=dict)
     event_doc: dict[str, Any] | None = None
     quarantine_doc: tuple[str, dict[str, Any]] | None = None
     tombstone_doc: tuple[str, dict[str, Any]] | None = None
@@ -338,12 +340,26 @@ def execute_operation(
         )
 
     before_sha = before.get("sha256Checksum")
+    is_folder = (
+        str(op.get("targetType") or "").lower() == "folder"
+        or before.get("mimeType") == GOOGLE_FOLDER_MIME
+    )
     expected_sha = op.get("expectedSha256")
-    if expected_sha and before_sha != expected_sha:
+    if not is_folder and expected_sha and before_sha != expected_sha:
         err = (
             f"SHA-256 mismatch before {op_type}: "
             f"expected {expected_sha[:12]}..., got {str(before_sha)[:12]}..."
         )
+        return OpResult(
+            op_id=op_id,
+            op_type=op_type,
+            status="failed",
+            message=err,
+            op_update={"status": "failed", "error": err, "updatedAt": ts},
+        )
+
+    if op_type == "purge_quarantined" and is_folder:
+        err = "purge_quarantined only supports files, not folders."
         return OpResult(
             op_id=op_id,
             op_type=op_type,
@@ -612,6 +628,42 @@ def execute_operation(
             )
     elif op.get("targetRelPath"):
         file_update["relPath"] = str(op["targetRelPath"])
+
+    if is_folder and op_type == "rename":
+        folder_update: dict[str, Any] = {
+            "name": after_name,
+            "parentId": after_parent,
+            "lastSeenAt": ts,
+        }
+        if op.get("targetRelPath"):
+            folder_update["relPath"] = str(op["targetRelPath"])
+        return OpResult(
+            op_id=op_id,
+            op_type=op_type,
+            status="completed",
+            message=f"Verified folder rename on {file_id} -> '{after_name}'.",
+            op_update=op_update,
+            file_update={},
+            folder_update=folder_update,
+            event_doc={
+                "eventId": f"op_{op_id}",
+                "scanRunId": f"ops_{date_part}",
+                "seq": 0,
+                "eventType": "op_rename_completed",
+                "entityType": "folder",
+                "entityId": file_id,
+                "actor": "ops_worker",
+                "relPath": folder_update.get("relPath", str(op.get("fromRelPath", after_name))),
+                "occurredAt": ts,
+                "details": {
+                    "opId": op_id,
+                    "previousParentId": before_parent,
+                    "resultParentId": after_parent,
+                    "previousName": before_name,
+                    "resultName": after_name,
+                },
+            },
+        )
 
     event_doc: dict[str, Any] = {
         "eventId": f"op_{op_id}",
