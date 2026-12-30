@@ -17,6 +17,7 @@ const {
   computeZoneStatsAndOverlap,
   computeLocationClusters,
   computeImportPiles,
+  computeArchiveCoherenceReport,
   findStaleFolderIds,
   computeFullPublicStats,
   computeFolderFingerprint,
@@ -442,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v38");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v39");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1122,4 +1123,47 @@ test("v1.5.2: copy multiplicity, source parity & imported_copy vs canonical_dup"
   assert.equal(dups.aaa.relation, "canonical_dup");
   assert.equal(dups.bbb.relation, "imported_copy");
   assert.equal(dups.ccc.relation, "staging_dup");
+});
+
+test("v1.5.6: Google Maps URL parser & archive coherence report (checks 1–6)", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  // Google Maps / OSM paste parser
+  assert.deepEqual(
+    mod.parseGoogleMapsInput("10.7769, 106.7009"),
+    { valid: true, empty: false, lat: 10.7769, lng: 106.7009, source: "coords" }
+  );
+  assert.deepEqual(
+    mod.parseGoogleMapsInput("https://www.google.com/maps/place/Marina+Bay/@1.2834,103.8607,15z/data=!3d1.28355!4d103.86088"),
+    { valid: true, empty: false, lat: 1.28355, lng: 103.86088, source: "gmaps_pin" }
+  );
+  assert.deepEqual(
+    mod.parseGoogleMapsInput("https://www.google.com/maps/@48.13715,11.57612,17z"),
+    { valid: true, empty: false, lat: 48.13715, lng: 11.57612, source: "gmaps_at" }
+  );
+  assert.deepEqual(
+    mod.parseGoogleMapsInput("https://www.google.com/maps?q=35.6895,139.6917"),
+    { valid: true, empty: false, lat: 35.6895, lng: 139.6917, source: "gmaps_query" }
+  );
+  assert.equal(mod.parseGoogleMapsInput("not a map link").valid, false);
+
+  // Archive coherence report
+  const coh = computeArchiveCoherenceReport({
+    fileRecords: {
+      f1: { driveFileId: "f1", parentId: "ev1", name: "IMG_1.JPG", relPath: "library/2016/2016-01-01_a/IMG_1.JPG", rootRole: "canonical", state: "present", mimeType: "image/jpeg", takenAt: "2006-08-01T10:00:00Z", takenAtSource: "exif", thumbStatus: "ready", thumbPath: "thumbs/a.webp" },
+      f2: { driveFileId: "f2", parentId: "ev1", name: "IMG_2.JPG", relPath: "library/2016/2016-01-01_a/IMG_2.JPG", rootRole: "staging", state: "present", mimeType: "image/jpeg", takenAt: "", thumbStatus: "none" },
+    },
+    folderMap: { ev1: { relPath: "library/2016/2016-01-01_a" } },
+    eventDrafts: { ev1: { cover: "MISSING.JPG" } },
+  });
+  assert.equal(coh.brokenCoverCount, 1);
+  assert.equal(coh.exifYearMismatchCount, 1);
+  assert.equal(coh.missingExifDateCount, 1);
+  assert.equal(coh.missingThumbCount, 1);
+  assert.equal(coh.invalidRootRoleCount, 1);
+  assert.equal(coh.validImageCount, 2);
 });

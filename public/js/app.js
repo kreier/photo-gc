@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.5";
+import { CatalogClient } from "./catalog.js?v=1.5.6";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -33,6 +33,7 @@ import {
   normalizeCameraMap,
   parseEventFolderName,
   parseGeoCoords,
+  parseGoogleMapsInput,
   parseTagList,
   resolveEffectiveRootRole,
   slugifyEventSegment,
@@ -45,8 +46,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.5";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.5";
+} from "./curation.js?v=1.5.6";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.6";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -341,6 +342,7 @@ document.addEventListener("DOMContentLoaded", () => {
     zoneStats: null,
     locationsDoc: null,
     importsDoc: null,
+    coherenceDoc: null,
     dbStats: null,
     thumbAutoRunning: false,
     thumbStopRequested: false,
@@ -418,6 +420,7 @@ document.addEventListener("DOMContentLoaded", () => {
       filterPeople: "all",
       search: "",
       showExtra: false,
+      showCoherence: false,
       showYears: true,
       statsSortBy: "files",
       statsLimit: 20,
@@ -2587,6 +2590,389 @@ document.addEventListener("DOMContentLoaded", () => {
    * - Editable title synced into BOTH YAML frontmatter and Markdown `# Heading`.
    * - Fetches up to 5 geotagged files, computes Haversine distances & spread, and renders a zoomed-in Leaflet confirmation map.
    */
+  function openGeotagFixModal(queue = [], startIndex = 0, refreshCallback = null) {
+    if (!queue.length) return;
+    let idx = Math.max(0, Math.min(startIndex, queue.length - 1));
+    let geoMap = null;
+    let geoMarker = null;
+    let photoMarkers = [];
+    let geoStepToken = 0;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "ev-modal-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    document.body.appendChild(backdrop);
+
+    const destroyMap = () => {
+      photoMarkers = [];
+      if (geoMap) {
+        try { geoMap.remove(); } catch (_e) {}
+        geoMap = null;
+        geoMarker = null;
+      }
+    };
+    const closeModal = () => {
+      geoStepToken += 1;
+      document.removeEventListener("keydown", onKey);
+      destroyMap();
+      backdrop.remove();
+      if (typeof refreshCallback === "function") refreshCallback();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeModal();
+        return;
+      }
+      const tag = ev.target?.tagName?.toLowerCase() || "";
+      if (tag === "input" || tag === "textarea") return;
+      if (ev.key.toLowerCase() === "s" || ev.key === "ArrowRight") {
+        ev.preventDefault();
+        if (idx < queue.length - 1) { idx += 1; renderStep(); }
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        if (idx > 0) { idx -= 1; renderStep(); }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+
+    const renderStep = () => {
+      destroyMap();
+      const stepToken = ++geoStepToken;
+      const entry = queue[idx];
+      const editEnabled = Boolean(state.eventCuration.driveEditConfig?.enabled);
+      const initialGeo = parseGeoCoords(entry.geo || "");
+      let selectedAnchor = initialGeo.valid && !initialGeo.empty ? { lat: initialGeo.lat, lng: initialGeo.lng } : null;
+      let activeGpsPoints = [];
+
+      backdrop.innerHTML = `
+        <div class="ev-modal geo-studio-modal">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.6rem;min-width:0;flex-wrap:wrap;">
+              <strong style="font-size:0.98rem;">Geotag Studio</strong>
+              <span class="badge info">${idx + 1} / ${queue.length}</span>
+              <span class="mono muted" style="font-size:0.8rem;">${esc(entry.relPath)}</span>
+            </div>
+            <button id="gtClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+          </div>
+          <div class="ev-modal-body" style="padding:0.85rem;">
+            <div class="geo-studio-grid">
+              <div style="display:flex;flex-direction:column;gap:0.7rem;min-width:0;">
+                <div class="panel" style="margin:0;padding:0.7rem;">
+                  <div style="font-weight:700;font-size:0.9rem;">${esc(entry.title)}</div>
+                  <div class="muted mono" style="font-size:0.76rem;margin-top:0.15rem;">${esc(entry.dateStart || entry.year)} · ${entry.totalFiles.toLocaleString()} photo${entry.totalFiles === 1 ? "" : "s"}</div>
+                </div>
+
+                <div class="form-field">
+                  <label for="gtPasteInput">Paste Google Maps URL or Coordinates</label>
+                  <div style="display:flex;gap:0.35rem;">
+                    <input id="gtPasteInput" type="text" class="mono" placeholder="https://maps.google.com/... or 10.7769, 106.7009" style="flex:1;" />
+                    <button id="gtPasteApply" type="button" class="secondary icon-btn">Parse</button>
+                  </div>
+                  <div id="gtPasteMsg" class="ev-val-msg"></div>
+                </div>
+
+                <div class="form-field">
+                  <label for="gtSearchInput">Search Place (OpenStreetMap)</label>
+                  <div style="display:flex;gap:0.35rem;">
+                    <input id="gtSearchInput" type="search" placeholder="e.g. Marienplatz Munich or Marina Bay" style="flex:1;" />
+                    <button id="gtSearchBtn" type="button" class="secondary icon-btn">Search</button>
+                  </div>
+                  <div id="gtSearchResults" class="geo-search-results"></div>
+                </div>
+
+                <div class="form-field">
+                  <label for="gtLocation">Location Name</label>
+                  <input id="gtLocation" type="text" value="${esc(entry.location || "")}" placeholder="e.g. Singapore" />
+                </div>
+
+                <div class="form-field">
+                  <label for="gtGeo" style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>Coordinates (lat, lng)</span>
+                    <button id="gtUseCentroid" type="button" class="secondary icon-btn" style="padding:0.08rem 0.4rem;font-size:0.7rem;" disabled>Use centroid</button>
+                  </label>
+                  <input id="gtGeo" type="text" class="mono" value="${esc(entry.geo || "")}" placeholder="e.g. 1.28340, 103.86070" />
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.3rem;font-size:0.78rem;">
+                    <span>Folder Preview</span>
+                    <span id="gtGpsBadge" class="badge muted">Checking GPS…</span>
+                  </div>
+                  <div id="gtPreviewStrip" class="rm-preview-strip"></div>
+                </div>
+
+                <div id="gtSaveMsg" class="muted" style="font-size:0.78rem;"></div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:0.4rem;min-width:0;">
+                <div class="muted" style="font-size:0.76rem;">Click anywhere on the map to set the pin · Blue markers show geotagged photos from this folder</div>
+                <div id="gtMapBox" class="geo-studio-map"></div>
+              </div>
+            </div>
+          </div>
+          <div class="ev-modal-footer">
+            <div style="display:flex;gap:0.45rem;align-items:center;">
+              <button id="gtPrev" type="button" class="secondary" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
+              <span class="muted" style="font-size:0.78rem;">${editEnabled && entry.readmeStatus === "ready" ? "Updates draft + existing README.md on Drive" : "Saves draft to Firestore"}</span>
+            </div>
+            <div style="display:flex;gap:0.45rem;">
+              <button id="gtSkip" type="button" class="secondary">Skip (S)</button>
+              <button id="gtSaveNext" type="button">${idx < queue.length - 1 ? "Save &amp; Next →" : "Save &amp; Close"}</button>
+            </div>
+          </div>
+        </div>`;
+
+      const locInput = document.getElementById("gtLocation");
+      const geoInput = document.getElementById("gtGeo");
+      const pasteInput = document.getElementById("gtPasteInput");
+      const pasteMsg = document.getElementById("gtPasteMsg");
+      const searchInput = document.getElementById("gtSearchInput");
+      const searchResults = document.getElementById("gtSearchResults");
+      const centroidBtn = document.getElementById("gtUseCentroid");
+      const gpsBadge = document.getElementById("gtGpsBadge");
+      const saveMsg = document.getElementById("gtSaveMsg");
+
+      const setPin = (lat, lng, zoom = null) => {
+        const latF = Number(lat).toFixed(5);
+        const lngF = Number(lng).toFixed(5);
+        selectedAnchor = { lat: Number(latF), lng: Number(lngF) };
+        if (geoInput) geoInput.value = `${latF}, ${lngF}`;
+        if (geoMap && typeof L !== "undefined") {
+          if (geoMarker) geoMarker.setLatLng([Number(latF), Number(lngF)]);
+          else geoMarker = L.marker([Number(latF), Number(lngF)]).addTo(geoMap);
+          if (zoom) geoMap.setView([Number(latF), Number(lngF)], zoom);
+        }
+      };
+
+      const reverseLookup = async (lat, lng) => {
+        try {
+          const resp = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}`,
+            { headers: { Accept: "application/json" } }
+          );
+          if (!resp.ok) return "";
+          const data = await resp.json();
+          const a = data.address || {};
+          const city = a.city || a.town || a.village || a.suburb || a.county || "";
+          const country = a.country || "";
+          return [city, country].filter(Boolean).join(", ") || data.display_name || "";
+        } catch (_e) {
+          return "";
+        }
+      };
+
+      const applyPaste = async () => {
+        const parsed = parseGoogleMapsInput(pasteInput?.value || "");
+        if (!parsed.valid || parsed.empty) {
+          if (pasteMsg) {
+            pasteMsg.className = "ev-val-msg err";
+            pasteMsg.textContent = parsed.error || "Paste a Google Maps URL or lat, lng.";
+          }
+          return;
+        }
+        setPin(parsed.lat, parsed.lng, 14);
+        if (pasteMsg) {
+          pasteMsg.className = "ev-val-msg ok";
+          pasteMsg.textContent = `✓ Parsed (${parsed.source}): ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}`;
+        }
+        if (locInput && !locInput.value.trim()) {
+          const name = await reverseLookup(parsed.lat, parsed.lng);
+          if (name && stepToken === geoStepToken && !locInput.value.trim()) locInput.value = name;
+        }
+      };
+
+      const runSearch = async () => {
+        const q = (searchInput?.value || "").trim();
+        if (!q || !searchResults) return;
+        searchResults.innerHTML = `<div class="muted" style="font-size:0.76rem;padding:0.25rem 0;">Searching…</div>`;
+        try {
+          const resp = await fetch(
+            `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(q)}`,
+            { headers: { Accept: "application/json" } }
+          );
+          const list = resp.ok ? await resp.json() : [];
+          if (stepToken !== geoStepToken) return;
+          if (!Array.isArray(list) || !list.length) {
+            searchResults.innerHTML = `<div class="muted" style="font-size:0.76rem;padding:0.25rem 0;">No places found.</div>`;
+            return;
+          }
+          searchResults.innerHTML = list
+            .map(
+              (r, i) => `<button type="button" class="geo-search-item" data-gt-res="${i}">
+                <strong>${esc(r.name || (r.display_name || "").split(",")[0])}</strong>
+                <span class="muted" style="font-size:0.72rem;">${esc(r.display_name || "")}</span>
+              </button>`
+            )
+            .join("");
+          searchResults.querySelectorAll("[data-gt-res]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const r = list[Number(btn.dataset.gtRes)];
+              if (!r) return;
+              setPin(Number(r.lat), Number(r.lon), 14);
+              if (locInput) {
+                const parts = String(r.display_name || "").split(",").map((x) => x.trim());
+                locInput.value = parts.length >= 2 ? `${parts[0]}, ${parts[parts.length - 1]}` : parts[0];
+              }
+              searchResults.innerHTML = "";
+            });
+          });
+        } catch (_e) {
+          if (stepToken === geoStepToken) {
+            searchResults.innerHTML = `<div class="muted" style="font-size:0.76rem;">Search failed (offline or rate-limited).</div>`;
+          }
+        }
+      };
+
+      const box = document.getElementById("gtMapBox");
+      if (box && typeof L !== "undefined") {
+        geoMap = L.map(box, { zoomControl: true }).setView(
+          selectedAnchor ? [selectedAnchor.lat, selectedAnchor.lng] : [20, 10],
+          selectedAnchor ? 13 : 2
+        );
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          attribution: "&copy; OpenStreetMap contributors",
+        }).addTo(geoMap);
+        if (selectedAnchor) {
+          geoMarker = L.marker([selectedAnchor.lat, selectedAnchor.lng]).addTo(geoMap);
+        }
+        geoMap.on("click", (ev) => setPin(ev.latlng.lat, ev.latlng.lng));
+        setTimeout(() => { if (geoMap) geoMap.invalidateSize(); }, 80);
+      }
+
+      document.getElementById("gtClose")?.addEventListener("click", closeModal);
+      document.getElementById("gtPrev")?.addEventListener("click", () => {
+        if (idx > 0) { idx -= 1; renderStep(); }
+      });
+      document.getElementById("gtSkip")?.addEventListener("click", () => {
+        if (idx < queue.length - 1) { idx += 1; renderStep(); }
+        else closeModal();
+      });
+      document.getElementById("gtPasteApply")?.addEventListener("click", applyPaste);
+      pasteInput?.addEventListener("paste", () => setTimeout(applyPaste, 20));
+      pasteInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); applyPaste(); } });
+      document.getElementById("gtSearchBtn")?.addEventListener("click", runSearch);
+      searchInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runSearch(); } });
+
+      centroidBtn?.addEventListener("click", async () => {
+        const sum = summarizeGeotaggedPoints(activeGpsPoints, null);
+        if (!sum.centroid) return;
+        setPin(sum.centroid.lat, sum.centroid.lng, 13);
+        if (locInput && !locInput.value.trim()) {
+          const name = await reverseLookup(sum.centroid.lat, sum.centroid.lng);
+          if (name && stepToken === geoStepToken && !locInput.value.trim()) locInput.value = name;
+        }
+      });
+
+      document.getElementById("gtSaveNext")?.addEventListener("click", async () => {
+        const nextLoc = (locInput?.value || "").trim();
+        const nextGeo = (geoInput?.value || "").trim();
+        const gCheck = parseGeoCoords(nextGeo);
+        if (!gCheck.valid) {
+          if (saveMsg) saveMsg.textContent = gCheck.error;
+          return;
+        }
+        const meta = {
+          id: entry.eventId || entry.targetFolderName,
+          title: entry.title || entry.currentName,
+          date_start: entry.dateStart,
+          date_end: entry.dateEnd,
+          location: nextLoc,
+          geo: nextGeo,
+          people: entry.people || [],
+          tags: entry.tags || [],
+          cover: entry.cover || "",
+          visibility: entry.visibility || "private",
+        };
+        const body = entry.body || "";
+        const savedDraft = {
+          folderId: entry.folderId,
+          relPath: entry.relPath,
+          year: entry.year,
+          targetFolderName: entry.targetFolderName,
+          eventId: meta.id,
+          title: meta.title,
+          date_start: meta.date_start,
+          date_end: meta.date_end,
+          location: nextLoc,
+          geo: nextGeo,
+          people: meta.people,
+          tags: meta.tags,
+          cover: meta.cover,
+          visibility: meta.visibility,
+          body,
+        };
+        try {
+          await catalog.saveEventDraft(entry.folderId, savedDraft);
+          state.eventCuration.draftsByFolderId[entry.folderId] = savedDraft;
+          entry.location = nextLoc;
+          entry.geo = nextGeo;
+          entry.hasGeo = Boolean(nextGeo || nextLoc);
+          if (editEnabled && entry.readmeStatus === "ready") {
+            catalog.updateDriveReadmeLive(entry.folderId, formatEventReadme(meta, body)).catch(() => {});
+          }
+          if (idx < queue.length - 1) { idx += 1; renderStep(); }
+          else closeModal();
+        } catch (err) {
+          if (saveMsg) saveMsg.textContent = `Save failed: ${err.message}`;
+        }
+      });
+
+      // Load up to 5 preview photos + existing geotagged photos from Firestore
+      catalog
+        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 40 })
+        .then(({ previewFiles, gpsFiles }) => {
+          if (stepToken !== geoStepToken) return;
+          const strip = document.getElementById("gtPreviewStrip");
+          if (strip) {
+            strip.innerHTML = previewFiles.length
+              ? previewFiles
+                  .map((f) => {
+                    const fid = f.driveFileId || f.id;
+                    const ph =
+                      f.thumbStatus === "ready" && f.thumbPath
+                        ? `<span data-thumb-path="${esc(f.thumbPath)}">…</span>`
+                        : `<span class="mono muted" style="font-size:0.65rem;">${esc((f.ext || "img").toUpperCase())}</span>`;
+                    return `<button type="button" class="rm-preview-tile" data-gt-open-file="${esc(fid)}" title="${esc(f.name || fid)}">${ph}</button>`;
+                  })
+                  .join("")
+              : `<div class="muted" style="font-size:0.74rem;padding:0.35rem 0;">No indexed images yet.</div>`;
+            hydrateThumbPlaceholders(strip);
+            strip.querySelectorAll("[data-gt-open-file]").forEach((btn) => {
+              btn.addEventListener("click", () => lightbox.open(previewFiles, previewFiles.findIndex((x) => (x.driveFileId || x.id) === btn.dataset.gtOpenFile)));
+            });
+          }
+          activeGpsPoints = gpsFiles.map((f) => ({ name: f.name || f.id, lat: Number(f.gps.lat), lng: Number(f.gps.lng) }));
+          if (gpsBadge) {
+            gpsBadge.className = activeGpsPoints.length ? "badge ok" : "badge muted";
+            gpsBadge.textContent = activeGpsPoints.length ? `${activeGpsPoints.length} geotagged photo(s)` : "No EXIF GPS";
+          }
+          if (centroidBtn) centroidBtn.disabled = !activeGpsPoints.length;
+          if (geoMap && typeof L !== "undefined" && activeGpsPoints.length) {
+            const b = [];
+            for (const p of activeGpsPoints) {
+              const cm = L.circleMarker([p.lat, p.lng], { radius: 7, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.75 }).addTo(geoMap);
+              cm.bindTooltip(esc(p.name));
+              cm.on("click", () => setPin(p.lat, p.lng, 14));
+              photoMarkers.push(cm);
+              b.push([p.lat, p.lng]);
+            }
+            if (!selectedAnchor) {
+              if (b.length === 1) geoMap.setView(b[0], 13);
+              else geoMap.fitBounds(b, { padding: [36, 36], maxZoom: 14 });
+            }
+          }
+        })
+        .catch(() => {
+          if (gpsBadge && stepToken === geoStepToken) gpsBadge.textContent = "GPS lookup failed";
+        });
+    };
+
+    renderStep();
+  }
+
   function openRenameReviewModal(queue = [], startIndex = 0, refreshCallback = null) {
     const items = (queue || []).slice();
     if (!items.length) return;
@@ -3825,6 +4211,7 @@ document.addEventListener("DOMContentLoaded", () => {
     );
     const allNeedsRename = events.filter((e) => e.parsed.needsRename);
     const allMissingReadme = events.filter((e) => e.readmeStatus === "missing");
+    const allMissingGeo = events.filter((e) => !e.hasGeo);
     const yearMismatchEntries = events.filter(
       (e) => e.dateStart && /^\d{4}/.test(e.dateStart) && e.dateStart.slice(0, 4) !== e.year
     );
@@ -4050,9 +4437,12 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, readmePct)}%;"></div></div>
         </div>
         <div class="card">
-          <div class="item-row" style="margin-bottom:0.35rem;">
+          <div class="item-row" style="margin-bottom:0.35rem;gap:0.35rem;flex-wrap:wrap;">
             <strong style="font-size:0.82rem;">Geotagged (Location / Geo)</strong>
-            <span class="mono muted">${summary.geotaggedCount} / ${summary.totalFolders} (${geoPct}%)</span>
+            <span style="display:inline-flex;gap:0.35rem;align-items:center;">
+              <button type="button" class="link-btn mono muted" data-ev-quick-filter="missing_geo" title="Show folders missing location or GPS">${summary.geotaggedCount} / ${summary.totalFolders} (${geoPct}%)</button>
+              ${allMissingGeo.length ? `<button id="btnFixMissingGeoCard" type="button" class="icon-btn" style="padding:0.12rem 0.48rem;font-size:0.72rem;" title="Open large Geotag Studio with map, Google Maps paste &amp; place search">Fix (${allMissingGeo.length})</button>` : ""}
+            </span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, geoPct)}%;"></div></div>
         </div>
@@ -4077,7 +4467,35 @@ document.addEventListener("DOMContentLoaded", () => {
         <span class="summary-chip">Year mismatch: <strong>${yearMismatchEntries.length}</strong></span>
         <span class="summary-chip">ID mismatch: <strong>${idMismatchEntries.length}</strong></span>
         <span class="summary-chip">Empty years: <strong>${summary.emptyYears.length}</strong></span>
+        <button id="btnToggleCoherencePanel" type="button" class="secondary icon-btn" style="padding:0.15rem 0.55rem;font-size:0.74rem;">${ec.showCoherence ? "Hide" : "Check"} Coherence (6 checks)</button>
       </div>
+      ${
+        ec.showCoherence
+          ? (() => {
+              const c = state.coherenceDoc;
+              const libDups = state.zoneStats?.zones?.canonical?.multiplicity?.duplicateGroupCount ?? null;
+              return `<div class="panel" style="margin-bottom:0.75rem;padding:0.85rem;">
+                <div class="section-heading" style="flex-wrap:wrap;gap:0.4rem;">
+                  <span>Archive Coherence Checks (1–6)</span>
+                  <button id="btnRunCoherenceCheck" type="button" class="icon-btn">Run Coherence Check (Firestore only)</button>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>#</th><th>Check</th><th>Status</th><th>Action</th></tr></thead>
+                    <tbody>
+                      <tr><td>1</td><td>Stale Firestore folders vs Drive</td><td class="muted">Auto-pruned on refresh</td><td><button type="button" class="secondary icon-btn" id="btnCohFolders">Check Folder Names</button></td></tr>
+                      <tr><td>2</td><td>Broken <code>cover:</code> references in README drafts</td><td>${c ? `<span class="badge ${c.brokenCoverCount ? "warn" : "ok"}">${c.brokenCoverCount} broken</span>` : `<span class="muted">Not run</span>`}</td><td class="muted">${c?.brokenCoverSamples?.slice(0, 2).map((s) => esc(`${s.relPath} (${s.cover})`)).join(", ") || "—"}</td></tr>
+                      <tr><td>3</td><td>YAML frontmatter (<code>id</code> / year mismatch)</td><td><span class="badge ${yearMismatchEntries.length + idMismatchEntries.length ? "warn" : "ok"}">${yearMismatchEntries.length} year · ${idMismatchEntries.length} id</span></td><td><button type="button" class="secondary icon-btn" data-ev-quick-filter="needs_rename">Review</button></td></tr>
+                      <tr><td>4</td><td>EXIF <code>takenAt</code> year vs folder <code>library/YYYY/</code></td><td>${c ? `<span class="badge ${c.exifYearMismatchCount ? "warn" : "ok"}">${c.exifYearMismatchCount.toLocaleString()} mismatch</span> · <span class="badge muted">${c.missingExifDateCount.toLocaleString()} undated</span>` : `<span class="muted">Not run</span>`}</td><td class="muted" style="font-size:0.74rem;">${c?.exifYearMismatchSamples?.slice(0, 2).map((s) => esc(`${s.relPath} (EXIF ${s.takenYear} vs ${s.folderYear})`)).join(" · ") || "—"}</td></tr>
+                      <tr><td>5</td><td>Library exact SHA-256 duplicates</td><td>${libDups !== null ? `<span class="badge ${libDups ? "warn" : "ok"}">${libDups.toLocaleString()} groups</span>` : `<span class="muted">Run Analyze Overlap</span>`}</td><td><button type="button" class="secondary icon-btn" id="btnCohDups">Open Duplicates</button></td></tr>
+                      <tr><td>6</td><td>Missing thumbnails &amp; <code>rootRole</code> integrity</td><td>${c ? `<span class="badge ${c.missingThumbCount ? "info" : "ok"}">${c.missingThumbCount.toLocaleString()} missing thumbs</span> · <span class="badge ${c.invalidRootRoleCount ? "err" : "ok"}">${c.invalidRootRoleCount} bad role</span>` : `<span class="muted">Not run</span>`}</td><td class="muted">${c ? `of ${c.validImageCount.toLocaleString()} images` : "—"}</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
       <div id="eventActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;"></div>
 
       ${yearsHtml}
@@ -4303,6 +4721,27 @@ document.addEventListener("DOMContentLoaded", () => {
         openEventEditorDrawer(allMissingReadme, 0, () => drawEventCurationView());
       }
     });
+    document.getElementById("btnFixMissingGeoCard")?.addEventListener("click", () => {
+      if (allMissingGeo.length) {
+        openGeotagFixModal(allMissingGeo, 0, () => drawEventCurationView());
+      }
+    });
+    document.getElementById("btnToggleCoherencePanel")?.addEventListener("click", async () => {
+      ec.showCoherence = !ec.showCoherence;
+      if (ec.showCoherence && !state.coherenceDoc) {
+        state.coherenceDoc = await catalog.fetchCoherenceReport().catch(() => null);
+      }
+      if (ec.showCoherence && !state.zoneStats) {
+        state.zoneStats = await catalog.fetchZoneStats().catch(() => null);
+      }
+      drawEventCurationView();
+    });
+    document.getElementById("btnRunCoherenceCheck")?.addEventListener("click", () => triggerScanRequest("curation"));
+    document.getElementById("btnCohFolders")?.addEventListener("click", () => document.getElementById("btnRefreshEventFoldersDrive")?.click());
+    document.getElementById("btnCohDups")?.addEventListener("click", () => {
+      state.reviewSubTab = "duplicates";
+      switchTab("review");
+    });
     document.getElementById("btnJumpSubfolderAudit")?.addEventListener("click", () => {
       ec.showExtra = true;
       drawEventCurationView();
@@ -4438,6 +4877,9 @@ document.addEventListener("DOMContentLoaded", () => {
           ec.filterReadme = "all";
         } else if (mode === "readme_missing") {
           ec.filterReadme = "missing";
+          ec.filterStatus = "all";
+        } else if (mode === "missing_geo") {
+          ec.filterGeo = "missing";
           ec.filterStatus = "all";
         }
         ec.page = 1;

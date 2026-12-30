@@ -53,6 +53,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private pre-aggregated archive coherence check report (1 Firestore read).
+    match /stats/coherence {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private pre-aggregated Event curation & catalog.json snapshot metadata (ADR-0010).
     match /stats/events {
       allow read, write: if isAuthorizedUser();

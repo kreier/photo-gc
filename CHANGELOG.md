@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.6] - 2026-12-30
+
+### Added
+- **Large Geotag Studio modal (`Geotagged (Location / Geo) → Fix (N)`)** (`public/js/curation.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Full-width 2-column modal with a large interactive Leaflet map (`min(68vh, 620px)`), clickable photo GPS markers, **`Use centroid`**, and folder preview strip.
+  - Added `parseGoogleMapsInput` accepting plain coordinates, Google Maps `!3d…!4d…` pin URLs, `@lat,lng` URLs, `?q=` / `ll=` URLs, and OpenStreetMap URLs with auto reverse-geocoding.
+  - Added built-in **OpenStreetMap Nominatim place search** with clickable results dropdown to jump the map and fill `location` & `geo`.
+- **Archive Coherence Check Suite (checks 1–6)** (`functions/scanner.js`, `functions/index.js`, `firestore.rules`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added `computeArchiveCoherenceReport` persisted to 1-read `stats/coherence` during `analyzeLibraryCuration` (zero Drive calls), checking **broken `cover:` references**, **EXIF `takenAt` year vs folder `library/YYYY/` mismatches**, **missing EXIF dates** (with `createdTime` / `modifiedTime` context), **missing WebP thumbnails**, and **`rootRole` integrity**.
+  - Added collapsible **Archive Coherence Checks (1–6)** table right inside **Events** with one-click shortcuts to each check/fix.
+- Bumped frontend version and PWA shell cache to `v1.5.6` (`photo-gc-shell-v39`).
+
 ## [1.5.5] - 2026-12-30
 
 ### Changed

@@ -1927,6 +1927,124 @@ function parseEventReadmeFrontmatter(markdown) {
   return result;
 }
 
+/**
+ * Evaluate archive coherence across `files/`, `folders/`, and `events/` (checks 1–6):
+ *  - Check 2: Broken `cover:` references inside event README drafts
+ *  - Check 4: EXIF `takenAt` year vs parent `library/YYYY/` folder year mismatch
+ *  - Check 6: Missing WebP thumbnails on present image files & invalid `rootRole`
+ * Returns compact summary + capped samples guaranteed to fit in `stats/coherence`.
+ */
+function computeArchiveCoherenceReport({
+  fileRecords = {},
+  folderMap = {},
+  eventDrafts = {},
+  now = new Date().toISOString(),
+  maxSamples = 50,
+}) {
+  let exifYearMismatchCount = 0;
+  const exifYearMismatchSamples = [];
+  let missingExifDateCount = 0;
+  const missingExifDateSamples = [];
+  let missingThumbCount = 0;
+  let invalidRootRoleCount = 0;
+  const invalidRootRoleSamples = [];
+  let validImageCount = 0;
+  let brokenCoverCount = 0;
+  const brokenCoverSamples = [];
+  const filesByParentName = new Map(); // folderId -> Set<lowercase name>
+
+  for (const [docId, rec] of Object.entries(fileRecords || {})) {
+    if (!rec || rec.state !== "present") continue;
+    const rp = String(rec.relPath || "").replace(/^\/+|\/+$/g, "");
+    const fid = String(rec.parentId || "");
+    const fname = String(rec.name || "").trim().toLowerCase();
+    if (fid && fname) {
+      if (!filesByParentName.has(fid)) filesByParentName.set(fid, new Set());
+      filesByParentName.get(fid).add(fname);
+    }
+
+    const expectedRole = resolveEffectiveRootRole(rp, rec.rootRole || "staging");
+    if (rec.rootRole !== expectedRole && (rp.toLowerCase().startsWith("library/") || rp.toLowerCase().startsWith("raw/"))) {
+      invalidRootRoleCount += 1;
+      if (invalidRootRoleSamples.length < maxSamples) {
+        invalidRootRoleSamples.push({ id: docId, relPath: rp, actual: rec.rootRole || "", expected: expectedRole });
+      }
+    }
+
+    if (String(rec.mimeType || "").startsWith("image/")) {
+      validImageCount += 1;
+      if (rec.thumbStatus !== "ready" || !rec.thumbPath) {
+        missingThumbCount += 1;
+      }
+    }
+
+    // Check EXIF takenAt year vs `library/YYYY/...` folder year
+    const parts = rp.split("/");
+    if (parts[0]?.toLowerCase() === "library" && /^\d{4}$/.test(parts[1] || "")) {
+      const folderYear = parts[1];
+      const taken = String(rec.manual?.takenAt || rec.takenAt || "").trim();
+      const takenYearMatch = taken.match(/^(\d{4})/);
+      if (!takenYearMatch) {
+        missingExifDateCount += 1;
+        if (missingExifDateSamples.length < maxSamples) {
+          missingExifDateSamples.push({
+            id: docId,
+            relPath: rp,
+            folderYear,
+            createdTime: rec.createdTime || null,
+            modifiedTime: rec.modifiedTime || null,
+          });
+        }
+      } else if (takenYearMatch[1] !== folderYear) {
+        exifYearMismatchCount += 1;
+        if (exifYearMismatchSamples.length < maxSamples) {
+          exifYearMismatchSamples.push({
+            id: docId,
+            relPath: rp,
+            folderYear,
+            takenYear: takenYearMatch[1],
+            takenAt: taken,
+            takenAtSource: rec.takenAtSource || "",
+            createdTime: rec.createdTime || null,
+            modifiedTime: rec.modifiedTime || null,
+          });
+        }
+      }
+    }
+  }
+
+  for (const [folderId, draft] of Object.entries(eventDrafts || {})) {
+    const cover = String(draft?.cover || "").trim();
+    if (!cover) continue;
+    const set = filesByParentName.get(folderId);
+    if (!set || !set.has(cover.toLowerCase())) {
+      brokenCoverCount += 1;
+      if (brokenCoverSamples.length < maxSamples) {
+        brokenCoverSamples.push({
+          folderId,
+          relPath: folderMap[folderId]?.relPath || draft.relPath || folderId,
+          cover,
+        });
+      }
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    updatedAt: now,
+    brokenCoverCount,
+    brokenCoverSamples,
+    exifYearMismatchCount,
+    exifYearMismatchSamples,
+    missingExifDateCount,
+    missingExifDateSamples,
+    missingThumbCount,
+    validImageCount,
+    invalidRootRoleCount,
+    invalidRootRoleSamples,
+  };
+}
+
 module.exports = {
   GOOGLE_FOLDER_MIME,
   GOOGLE_SHORTCUT_MIME,
@@ -1957,6 +2075,7 @@ module.exports = {
   computeZoneStatsAndOverlap,
   computeLocationClusters,
   computeImportPiles,
+  computeArchiveCoherenceReport,
   findStaleFolderIds,
   computeFullPublicStats,
   computeFolderFingerprint,

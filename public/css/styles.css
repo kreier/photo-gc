@@ -1212,6 +1212,61 @@ pre.json-box {
   color: var(--accent);
 }
 
+.geo-studio-modal {
+  width: min(1480px, 97vw);
+  max-height: 95vh;
+}
+
+.geo-studio-grid {
+  display: grid;
+  grid-template-columns: 370px 1fr;
+  gap: 0.9rem;
+  align-items: start;
+}
+
+.geo-studio-map {
+  width: 100%;
+  height: min(68vh, 620px);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.geo-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.3rem;
+}
+
+.geo-search-item {
+  text-align: left;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  cursor: pointer;
+  font-size: 0.78rem;
+}
+
+.geo-search-item:hover {
+  border-color: var(--accent);
+}
+
+@media (max-width: 900px) {
+  .geo-studio-grid {
+    grid-template-columns: 1fr;
+  }
+  .geo-studio-map {
+    height: 360px;
+  }
+}
+
 .preview-iframe {
   width: 100%;
   height: 290px;

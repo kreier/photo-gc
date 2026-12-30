@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.5";
+} from "./curation.js?v=1.5.6";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -113,6 +113,12 @@ export class CatalogClient {
 
   async fetchImportStats() {
     const snap = await this.db.collection("stats").doc("imports").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async fetchCoherenceReport() {
+    const snap = await this.db.collection("stats").doc("coherence").get();
     this._recordReads(1);
     return snap.exists ? snap.data() : null;
   }

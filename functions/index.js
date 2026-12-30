@@ -41,6 +41,7 @@ const {
   computeZoneStatsAndOverlap,
   computeLocationClusters,
   computeImportPiles,
+  computeArchiveCoherenceReport,
   findStaleFolderIds,
   computeFolderFingerprint,
   buildFolderDirectSummary,
@@ -2692,6 +2693,7 @@ exports.analyzeLibraryCuration = onCall(
     try {
       const [
         foldersSnap,
+        eventsDraftSnap,
         existingDupSnap,
         existingPropSnap,
         tombstonesCount,
@@ -2699,6 +2701,7 @@ exports.analyzeLibraryCuration = onCall(
         statsSnap,
       ] = await Promise.all([
         db.collection("folders").select("relPath", "rootRole").get(),
+        db.collection("events").select("cover", "relPath").get(),
         db.collection("duplicateGroups").select("sha256").get(),
         db.collection("proposals").select("dedupeKey", "status").get(),
         safeCount(db.collection("tombstones")),
@@ -2709,6 +2712,10 @@ exports.analyzeLibraryCuration = onCall(
       const folderMap = {};
       for (const fDoc of foldersSnap.docs) {
         folderMap[fDoc.id] = fDoc.data() || {};
+      }
+      const eventDrafts = {};
+      for (const eDoc of eventsDraftSnap.docs) {
+        eventDrafts[eDoc.id] = eDoc.data() || {};
       }
 
       // Paginate `files/` in 2,000-doc chunks so large 100k+ archives never spike memory.
@@ -2727,6 +2734,8 @@ exports.analyzeLibraryCuration = onCall(
         "sha256",
         "takenAt",
         "takenAtSource",
+        "createdTime",
+        "modifiedTime",
         "year",
         "hasGps",
         "gps",
@@ -2806,6 +2815,12 @@ exports.analyzeLibraryCuration = onCall(
       const zoneSummary = computeZoneStatsAndOverlap({ fileRecords, folderMap, now });
       const locationClusters = computeLocationClusters({ fileRecords, now });
       const importSummary = computeImportPiles({ fileRecords, now });
+      const coherenceReport = computeArchiveCoherenceReport({
+        fileRecords,
+        folderMap,
+        eventDrafts,
+        now,
+      });
       const dupGroups = computeDuplicateGroups(fileRecords, now);
       const dupExtraBytes = Object.values(dupGroups).reduce(
         (sum, g) => sum + Number(g.extraBytes || 0),
@@ -2887,6 +2902,11 @@ exports.analyzeLibraryCuration = onCall(
       ops.push({
         path: "stats/imports",
         data: importSummary,
+      });
+
+      ops.push({
+        path: "stats/coherence",
+        data: coherenceReport,
       });
 
       ops.push({

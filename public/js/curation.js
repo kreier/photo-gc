@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.5";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v38";
+export const APP_VERSION = "1.5.6";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v39";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2235,6 +2235,59 @@ export function sortLibraryYears(years = [], sortBy = "year_desc") {
     });
   }
   return arr.sort((a, b) => String(b.year).localeCompare(String(a.year)));
+}
+
+export function parseGoogleMapsInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return { valid: false, empty: true, error: "" };
+
+  // 1. Direct "lat, lng" (delegates to parseGeoCoords for range checks)
+  const direct = parseGeoCoords(s);
+  if (direct.valid && !direct.empty) {
+    return { valid: true, empty: false, lat: direct.lat, lng: direct.lng, source: "coords" };
+  }
+
+  // 2. Google Maps !3d<lat>!4d<lng> exact pin coordinates (highest precision in place URLs)
+  let m = s.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
+  if (m) {
+    const lat = Number(m[1]);
+    const lng = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { valid: true, empty: false, lat, lng, source: "gmaps_pin" };
+    }
+  }
+
+  // 3. Google Maps @<lat>,<lng> viewport center
+  m = s.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+  if (m) {
+    const lat = Number(m[1]);
+    const lng = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { valid: true, empty: false, lat, lng, source: "gmaps_at" };
+    }
+  }
+
+  // 4. Query parameter ?q=<lat>,<lng> or ll=<lat>,<lng> or query=<lat>,<lng>
+  m = s.match(/[?&](?:q|ll|query)=(-?\d+(?:\.\d+)?)(?:%2C|,)\s*(-?\d+(?:\.\d+)?)/i);
+  if (m) {
+    const lat = Number(m[1]);
+    const lng = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { valid: true, empty: false, lat, lng, source: "gmaps_query" };
+    }
+  }
+
+  // 5. OpenStreetMap URL #map=zoom/lat/lng or mlat/mlon
+  m = s.match(/mlat=(-?\d+(?:\.\d+)?).*?mlon=(-?\d+(?:\.\d+)?)/i) || s.match(/#map=\d+\/(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)/i);
+  if (m) {
+    const lat = Number(m[1]);
+    const lng = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { valid: true, empty: false, lat, lng, source: "osm" };
+    }
+  }
+
+  return { valid: false, empty: false, error: "Could not parse coordinates or Google Maps URL" };
 }
 
 export function filterAndSortImportPiles(piles = [], { year = "", status = "unimported", sortBy = "unimported_desc" } = {}) {
