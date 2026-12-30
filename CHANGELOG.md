@@ -5,6 +5,28 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-30
+
+### Added
+- **Generic year-bucket event schema (`YYYY-00-00_event-slug`)** (`public/js/curation.js`, `public/js/app.js`):
+  - Allowed `YYYY-00-00_event-slug` in `isCanonicalEventFolderName`, `parseEventFolderName`, `buildEventFolderNameFromDates`, and `validateEventFrontmatter` so generic collections can sort to the **beginning** of a year instead of `123x`.
+  - Updated `123x_` legacy year-wide suggestions to `${year}-00-00_${slug}`.
+  - Converted Event Editor `date_start` / `date_end` inputs from `<input type="date">` to validated text inputs with a **`Set YYYY-00-00`** helper button.
+- **Multi-day event subfolder schema checker & fix (`YYYY-MM-DD_event-slug`)** (`public/js/curation.js`, `public/js/app.js`):
+  - Added `parseEventSubfolderName` and `classifyEventSubfolders` to check nested subfolders (`library/YYYY/<event>/<sub>`) against `YYYY-MM-DD_event-slug`, expanding `DD_event-slug` and `MM-DD_event-slug` using the parent event's year and month (flagging ambiguous cross-month `DD_` folders for manual review).
+  - Enhanced **Events → Non-Year & Nested** with status badges, suggested names, single-folder **`Rename Now` / `Queue`**, and **`Queue Subfolder Fixes`**.
+- **World Map (`Places`) year toggle & interactive hover breakdown** (`functions/scanner.js`, `public/js/curation.js`, `public/js/catalog.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Upgraded `stats/locations` to `schemaVersion: 2` with per-cluster `byYear` maps (`[lat, lng, count, sampleId, thumbPath, byYear]`), backwards-compatible with `v1`.
+  - Added **`Count / Years`** marker label toggle, hover/click popups showing **`Open these N photos`** and clickable per-year breakdown chips (e.g., `2014: 190`, `2013: 110`), and an inline **Region Photos** panel backed by `fetchGeotaggedRegionFiles`.
+- **Import from RAW Helper (`Review → Import from RAW`)** (`functions/scanner.js`, `functions/index.js`, `firestore.rules`, `public/js/catalog.js`, `public/js/curation.js`, `public/js/app.js`):
+  - Added `computeImportPiles` persisted to 1-read `stats/imports` during `analyzeLibraryCuration`, grouping `raw/<source>` files by source, year, and day/month piles with *already imported* vs *not yet imported* coverage (tagging `raw/ds216` as baseline).
+  - Added source cards, Day/Month toggle, Year & Status filters, Sort (`Largest unimported`, `Most photos`, `Newest`, `Oldest`), GPS map links, editable proposed `library/YYYY/...` folder names, copy helper, and quick **Open** button.
+
+### Fixed
+- **Stale/removed folders (e.g. `1903-1974`) lingering after count refresh** (`functions/scanner.js`, `functions/index.js`):
+  - Added `findStaleFolderIds` and deleted stale `folders/{folderId}` documents during fresh `refreshFolderCounts` runs (both after Phase 1 skeleton listing and before Phase 3 finalization) and in `refreshEventFoldersFromDrive` when the `library` root is verified present.
+- Bumped frontend version and PWA shell cache to `v1.5.1` (`photo-gc-shell-v34`).
+
 ## [1.5.0] - 2026-12-30
 
 ### Added

@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.0";
+import { CatalogClient } from "./catalog.js?v=1.5.1";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -15,17 +15,20 @@ import {
   buildEventCatalogJson,
   buildEventFolderNameFromDates,
   buildFolderTree,
+  classifyEventSubfolders,
   classifyLibraryEventFolders,
   collapseBurstStacksForGrid,
   computeEventDurationDays,
   esc,
   evaluateExportSubset,
+  filterAndSortImportPiles,
   findOnThisDayEvents,
   flattenVisibleFolderTree,
   formatBytes,
   formatDistance,
   formatEventReadme,
   formatTimestamp,
+  getClusterYearBreakdown,
   isCanonicalEventFolderName,
   normalizeCameraMap,
   parseEventFolderName,
@@ -36,11 +39,13 @@ import {
   sortEventsForLeaderboard,
   sortMapDesc,
   sortYearAsc,
+  suggestImportFolderName,
+  summarizeClusterYears,
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.0";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.0";
+} from "./curation.js?v=1.5.1";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.1";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -334,6 +339,7 @@ document.addEventListener("DOMContentLoaded", () => {
     stats: null,
     zoneStats: null,
     locationsDoc: null,
+    importsDoc: null,
     dbStats: null,
     thumbAutoRunning: false,
     thumbStopRequested: false,
@@ -372,7 +378,24 @@ document.addEventListener("DOMContentLoaded", () => {
       includeTagsRaw: DEFAULT_EXPORT_TAGS.join(", "),
       loadedSample: null,
     },
-    locations: { items: [], cursor: null, map: null, cluster: null, resizeObserver: null, mode: "clusters", tall: initialMapTall },
+    locations: {
+      items: [],
+      cursor: null,
+      map: null,
+      cluster: null,
+      resizeObserver: null,
+      mode: "clusters",
+      labelMode: "count", // "count" | "years"
+      tall: initialMapTall,
+      regionPanel: null, // { label, minLat, maxLat, minLng, maxLng, year, count, items, cursor, done, loading }
+    },
+    importView: {
+      source: "",
+      granularity: "day", // "day" | "month"
+      year: "",
+      status: "unimported", // "unimported" | "imported" | "all"
+      sortBy: "unimported_desc", // "unimported_desc" | "total_desc" | "date_desc" | "date_asc"
+    },
     duplicates: { items: [], cursor: null },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
     tombstones: { items: [], cursor: null },
@@ -2750,7 +2773,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     <div class="ev-diff-label">New Folder Name</div>
                     <input id="rmTargetInput" type="text" class="mono" style="width:100%;font-weight:700;padding:0.35rem 0.5rem;font-size:0.85rem;" value="${esc(entry.targetFolderName)}" />
                     <div id="rmTargetVal" class="ev-val-msg ${isCanon ? "ok" : "warn"}">
-                      ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug"}
+                      ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug, YYYY-00-00_slug, or YYYY-MM-DD_to_MM-DD_slug"}
                     </div>
                   </div>
                 </div>
@@ -2872,7 +2895,7 @@ document.addEventListener("DOMContentLoaded", () => {
           valEl.className = `ev-val-msg ${canon ? "ok" : "warn"}`;
           valEl.textContent = canon
             ? "✓ Valid canonical name"
-            : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug";
+            : "⚠ Expected YYYY-MM-DD_slug, YYYY-00-00_slug, or YYYY-MM-DD_to_MM-DD_slug";
         }
         const invalidName = !nextFolder || /[\\/\x00-\x1F\x7F]/.test(nextFolder);
         if (confirmBtn) confirmBtn.disabled = invalidName;
@@ -3265,13 +3288,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 <div class="form-grid-2">
                   <div class="form-field">
-                    <label for="evDateStart">date_start</label>
-                    <input id="evDateStart" type="date" value="${esc(entry.dateStart)}" />
+                    <label for="evDateStart" style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;">
+                      <span>date_start</span>
+                      <button id="evBtnGenericYear" type="button" class="secondary icon-btn" style="padding:0.1rem 0.4rem;font-size:0.7rem;" title="Use YYYY-00-00 to sort generic collection to beginning of year">Set ${esc(entry.year || "YYYY")}-00-00</button>
+                    </label>
+                    <input id="evDateStart" type="text" class="mono" placeholder="YYYY-MM-DD or YYYY-00-00" value="${esc(entry.dateStart)}" />
                     <div id="evValDateStart" class="ev-val-msg"></div>
                   </div>
                   <div class="form-field">
                     <label for="evDateEnd">date_end</label>
-                    <input id="evDateEnd" type="date" value="${esc(entry.dateEnd)}" />
+                    <input id="evDateEnd" type="text" class="mono" placeholder="YYYY-MM-DD or YYYY-00-00" value="${esc(entry.dateEnd)}" />
                     <div id="evValDateEnd" class="ev-val-msg"></div>
                   </div>
                 </div>
@@ -3470,9 +3496,23 @@ document.addEventListener("DOMContentLoaded", () => {
         syncing = false;
       };
 
+      dsInput?.addEventListener("input", () => { onDateChanged(); refreshPreviewAndValidation(); });
       dsInput?.addEventListener("change", () => { onDateChanged(); refreshPreviewAndValidation(); });
+      deInput?.addEventListener("input", () => { onDateChanged(); refreshPreviewAndValidation(); });
       deInput?.addEventListener("change", () => { onDateChanged(); refreshPreviewAndValidation(); });
       targetInput?.addEventListener("input", () => { onFolderChanged(); refreshPreviewAndValidation(); });
+
+      document.getElementById("evBtnGenericYear")?.addEventListener("click", () => {
+        const y = entry.year || (dsInput?.value || "").slice(0, 4) || "2026";
+        const genericDate = `${y}-00-00`;
+        if (dsInput) dsInput.value = genericDate;
+        if (deInput) deInput.value = genericDate;
+        const slugBasis = targetInput?.value || titleInput?.value || entry.currentName;
+        const built = buildEventFolderNameFromDates(genericDate, genericDate, slugBasis);
+        if (targetInput) targetInput.value = built;
+        if (idInput) idInput.value = built;
+        refreshPreviewAndValidation();
+      });
 
       document.getElementById("evBtnSlugFromTitle")?.addEventListener("click", () => {
         const ds = (dsInput?.value || "").trim();
@@ -3662,6 +3702,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const ec = state.eventCuration;
     const analysis = classifyLibraryEventFolders(state.folders, ec.draftsByFolderId);
     const { summary, years, nonYearTop, events, nested } = analysis;
+    const subfolderAudit = classifyEventSubfolders(nested, events);
 
     const canonPct = summary.totalEvents
       ? Math.round((summary.canonicalCount / summary.totalEvents) * 100)
@@ -3747,13 +3788,22 @@ document.addEventListener("DOMContentLoaded", () => {
          </div>`
       : "";
 
+    const fixableSubfolders = subfolderAudit.items.filter(
+      (i) => i.parsed.autoTransferable && i.targetFolderName !== i.currentName
+    );
     const extraHtml = ec.showExtra
       ? `<div class="panel" style="margin-top:0.9rem;">
-           <div class="section-heading">
+           <div class="section-heading" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
              <span>Non-Year Top Folders (${nonYearTop.length}) &amp; Nested Sub-Folders (${nested.length})</span>
+             <span style="display:inline-flex;gap:0.4rem;align-items:center;flex-wrap:wrap;">
+               <span class="badge ok">${subfolderAudit.summary.canonicalCount} YYYY-MM-DD</span>
+               ${subfolderAudit.summary.fixableCount ? `<span class="badge warn">${subfolderAudit.summary.fixableCount} fixable</span>` : ""}
+               ${subfolderAudit.summary.manualCount ? `<span class="badge muted">${subfolderAudit.summary.manualCount} manual</span>` : ""}
+               ${fixableSubfolders.length ? `<button type="button" class="secondary icon-btn" id="btnQueueFixableSubfolders">Queue ${fixableSubfolders.length} Subfolder Fixes</button>` : ""}
+             </span>
            </div>
            <p class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;">
-             These sit outside the standard <span class="mono">library/YYYY/&lt;event&gt;</span> level (multi-year collections, archives, or multi-day trip sub-folders) and are excluded from the main event rename count.
+             Multi-day event subfolders are checked against <span class="mono">YYYY-MM-DD_event-slug</span> for consistency (e.g. expanding <span class="mono">DD_event-slug</span> or <span class="mono">MM-DD_event-slug</span> using the parent event's year and month).
            </p>
            <div class="summary-chips" style="margin-bottom:0.65rem;">
              ${nonYearTop
@@ -3763,24 +3813,41 @@ document.addEventListener("DOMContentLoaded", () => {
                )
                .join("")}
            </div>
-           <div class="table-wrap" style="max-height:260px;overflow:auto;">
+           <div class="table-wrap" style="max-height:360px;overflow:auto;">
              <table>
-               <thead><tr><th>Nested Path</th><th>Depth</th><th>Files</th></tr></thead>
+               <thead><tr><th>Nested Path</th><th>Status</th><th>Suggested Name</th><th>Hint</th><th>Files</th><th>Action</th></tr></thead>
                <tbody>
-                 ${nested
-                   .slice(0, 100)
+                 ${subfolderAudit.items
+                   .slice(0, 150)
                    .map(
                      (n) => `<tr>
-                       <td class="mono">${esc(n.relPath)}</td>
-                       <td class="muted">${n.depth}</td>
+                       <td class="mono" style="word-break:break-word;">${esc(n.relPath)}</td>
+                       <td>${
+                         n.parsed.category === "canonical"
+                           ? `<span class="badge ok">canonical</span>`
+                           : n.parsed.category === "fixable"
+                           ? `<span class="badge warn">fixable</span>`
+                           : `<span class="badge muted">manual</span>`
+                       }</td>
+                       <td class="mono" style="word-break:break-word;">${
+                         n.targetFolderName !== n.currentName ? esc(n.targetFolderName) : "—"
+                       }</td>
+                       <td class="muted" style="font-size:0.76rem;">${esc(n.parsed.note || "—")}</td>
                        <td>${n.totalFiles.toLocaleString()}</td>
+                       <td style="white-space:nowrap;">${
+                         n.targetFolderName !== n.currentName && n.parsed.autoTransferable
+                           ? ec.driveEditConfig.enabled
+                             ? `<button type="button" class="icon-btn" data-live-rename-sub="${esc(n.folderId)}">Rename Now</button>`
+                             : `<button type="button" class="secondary icon-btn" data-queue-rename-sub="${esc(n.folderId)}">Queue</button>`
+                           : ""
+                       }</td>
                      </tr>`
                    )
                    .join("")}
                </tbody>
              </table>
            </div>
-           ${nested.length > 100 ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Showing first 100 of ${nested.length} nested sub-folders.</p>` : ""}
+           ${subfolderAudit.items.length > 150 ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Showing first 150 of ${subfolderAudit.items.length} event sub-folders.</p>` : ""}
          </div>`
       : "";
 
@@ -3788,7 +3855,7 @@ document.addEventListener("DOMContentLoaded", () => {
       <div class="prompt-strip">
         <span>
           <strong>Event Curation (ADR-0010):</strong>
-          Standardize <span class="mono">library/YYYY/</span> folders to <span class="mono">YYYY-MM-DD_event-slug</span> or <span class="mono">YYYY-MM-DD_to_MM-DD_event-slug</span>, curate <span class="mono">README.md</span> frontmatter &amp; visibility, and export <span class="mono">data/catalog.json</span>.
+          Standardize <span class="mono">library/YYYY/</span> folders to <span class="mono">YYYY-MM-DD_event-slug</span>, <span class="mono">YYYY-00-00_event-slug</span> (generic year bucket), or <span class="mono">YYYY-MM-DD_to_MM-DD_event-slug</span>, curate <span class="mono">README.md</span> frontmatter &amp; visibility, and export <span class="mono">data/catalog.json</span>.
         </span>
       </div>
 
@@ -4130,6 +4197,90 @@ document.addEventListener("DOMContentLoaded", () => {
       ec.showExtra = !ec.showExtra;
       drawEventCurationView();
     });
+
+    const subById = new Map(subfolderAudit.items.map((s) => [s.folderId, s]));
+    document.getElementById("btnQueueFixableSubfolders")?.addEventListener("click", async () => {
+      const msg = document.getElementById("eventActionMsg");
+      if (!fixableSubfolders.length) return;
+      const ok = window.confirm(
+        `Queue ${fixableSubfolders.length} subfolder rename op(s) into Review → Operations?\n\nExample: ${fixableSubfolders[0].relPath} → ${fixableSubfolders[0].targetFolderName}`
+      );
+      if (!ok) return;
+      let queued = 0;
+      try {
+        for (const s of fixableSubfolders) {
+          await catalog.queueOperation({
+            type: "rename",
+            targetType: "folder",
+            driveFileId: s.folderId,
+            fromRootId: "primary",
+            fromRootRole: "canonical",
+            fromState: "present",
+            fromRelPath: s.relPath,
+            fromName: s.currentName,
+            targetName: s.targetFolderName,
+            targetRelPath: `${s.parentRelPath}/${s.targetFolderName}`,
+            reason: `Multi-day event subfolder standardization: ${s.currentName} -> ${s.targetFolderName}`,
+            requestedBy: auth.currentUser?.email || null,
+          });
+          queued += 1;
+        }
+        if (msg) msg.textContent = `Queued ${queued} subfolder rename op(s) in Review → Operations.`;
+      } catch (err) {
+        if (msg) msg.textContent = `Subfolder queue failed after ${queued}: ${err.message}`;
+      }
+    });
+    viewContent.querySelectorAll("[data-queue-rename-sub]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const s = subById.get(btn.dataset.queueRenameSub);
+        if (!s) return;
+        const msg = document.getElementById("eventActionMsg");
+        try {
+          await catalog.queueOperation({
+            type: "rename",
+            targetType: "folder",
+            driveFileId: s.folderId,
+            fromRootId: "primary",
+            fromRootRole: "canonical",
+            fromState: "present",
+            fromRelPath: s.relPath,
+            fromName: s.currentName,
+            targetName: s.targetFolderName,
+            targetRelPath: `${s.parentRelPath}/${s.targetFolderName}`,
+            reason: `Multi-day event subfolder standardization: ${s.currentName} -> ${s.targetFolderName}`,
+            requestedBy: auth.currentUser?.email || null,
+          });
+          if (msg) msg.textContent = `Queued subfolder rename: ${s.currentName} → ${s.targetFolderName}.`;
+        } catch (err) {
+          if (msg) msg.textContent = `Subfolder queue failed: ${err.message}`;
+        }
+      });
+    });
+    viewContent.querySelectorAll("[data-live-rename-sub]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const s = subById.get(btn.dataset.liveRenameSub);
+        if (!s) return;
+        const msg = document.getElementById("eventActionMsg");
+        const ok = window.confirm(
+          `Rename subfolder directly on Google Drive?\n\n${s.relPath}\n→ ${s.parentRelPath}/${s.targetFolderName}`
+        );
+        if (!ok) return;
+        if (msg) msg.textContent = `Renaming ${s.currentName}…`;
+        try {
+          const res = await catalog.renameDriveFolderLive(s.folderId, s.targetFolderName);
+          const fHit = state.folders.find((f) => String(f.folderId || f.id) === s.folderId);
+          if (fHit) {
+            fHit.name = res.newName;
+            fHit.relPath = res.newRelPath;
+          }
+          drawEventCurationView();
+          const afterMsg = document.getElementById("eventActionMsg");
+          if (afterMsg) afterMsg.textContent = `Renamed subfolder: ${res.previousName} → ${res.newName}.`;
+        } catch (err) {
+          if (msg) msg.textContent = `Subfolder rename failed: ${err.message}`;
+        }
+      });
+    });
     document.getElementById("btnDlReadmeTemplate")?.addEventListener("click", () => {
       downloadTextFile("README.md", buildBlankReadmeTemplate());
     });
@@ -4319,6 +4470,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return `
       <div class="subtabs" role="tablist" aria-label="Review sections">
         <button class="subtab-btn ${state.reviewSubTab === "duplicates" ? "active" : ""}" type="button" data-review-tab="duplicates">Duplicates${dupCount ? ` (${dupCount})` : ""}</button>
+        <button class="subtab-btn ${state.reviewSubTab === "import" ? "active" : ""}" type="button" data-review-tab="import">Import from RAW</button>
         <button class="subtab-btn ${state.reviewSubTab === "bursts" ? "active" : ""}" type="button" data-review-tab="bursts">Bursts &amp; Stacks</button>
         <button class="subtab-btn ${state.reviewSubTab === "quarantine" ? "active" : ""}" type="button" data-review-tab="quarantine">Quarantine${qCount ? ` (${qCount})` : ""}</button>
         <button class="subtab-btn ${state.reviewSubTab === "tombstones" ? "active" : ""}" type="button" data-review-tab="tombstones">Tombstones${tombCount ? ` (${tombCount})` : ""}</button>
@@ -4447,6 +4599,206 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
     });
+  }
+
+  async function renderImportHelperInto(container) {
+    container.innerHTML = `<p class="muted">Loading RAW import helper summary…</p>`;
+    if (!state.importsDoc) {
+      state.importsDoc = await catalog.fetchImportStats().catch(() => null);
+    }
+    const doc = state.importsDoc;
+    if (!doc || !Array.isArray(doc.sources) || !doc.sources.length) {
+      container.innerHTML = `
+        <div class="panel">
+          <div class="section-heading">Import from RAW Helper</div>
+          <p class="muted" style="font-size:0.86rem;margin-bottom:0.75rem;">
+            No pre-aggregated <code>stats/imports</code> snapshot yet. Click <strong>Analyze Overlap</strong> to compute per-source coverage (<em>already imported</em> vs <em>not yet imported</em>) and group unimported RAW photos into date piles (day / month) in a single pass over Firestore.
+          </p>
+          <button type="button" id="btnBuildImportStats">Analyze Overlap &amp; Build Import Piles</button>
+        </div>`;
+      container.querySelector("#btnBuildImportStats")?.addEventListener("click", () => triggerScanRequest("curation"));
+      return;
+    }
+
+    const drawImportView = () => {
+      const iv = state.importView;
+      const sources = doc.sources || [];
+      if (!iv.source || !sources.some((s) => s.source === iv.source)) {
+        const preferred = sources.find((s) => !s.isFrozenBaseline && s.unimportedCount > 0) || sources[0];
+        iv.source = preferred ? preferred.source : "";
+      }
+      const activeSrc = sources.find((s) => s.source === iv.source) || sources[0];
+      const years = Object.keys(activeSrc?.byYear || {}).sort((a, b) => b.localeCompare(a));
+      const rawPiles = iv.granularity === "month" ? activeSrc?.monthPiles || [] : activeSrc?.dayPiles || [];
+      const piles = filterAndSortImportPiles(rawPiles, {
+        year: iv.year,
+        status: iv.status,
+        sortBy: iv.sortBy,
+      });
+
+      const srcCards = sources
+        .map((s) => {
+          const pct = s.totalFiles ? Math.round((s.importedCount / s.totalFiles) * 100) : 0;
+          const active = activeSrc && s.source === activeSrc.source ? " is-active" : "";
+          return `<button type="button" class="import-source-card${active}" data-import-src="${esc(s.source)}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;">
+              <strong class="mono">raw/${esc(s.source)}</strong>
+              ${s.isFrozenBaseline ? `<span class="badge info">baseline</span>` : ""}
+            </div>
+            <div style="font-size:0.78rem;margin:0.25rem 0;display:flex;gap:0.5rem;flex-wrap:wrap;">
+              <span class="badge ok">${s.importedCount.toLocaleString()} imported</span>
+              <span class="badge ${s.unimportedCount > 0 ? "warn" : "muted"}">${s.unimportedCount.toLocaleString()} remaining</span>
+              ${s.noHashCount ? `<span class="badge muted">${s.noHashCount.toLocaleString()} no hash</span>` : ""}
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${pct}%;"></div></div>
+            <div class="muted" style="font-size:0.72rem;margin-top:0.2rem;">${s.totalFiles.toLocaleString()} total · ${esc(formatBytes(s.totalBytes))} (${pct}% in LIBRARY)</div>
+          </button>`;
+        })
+        .join("");
+
+      const rows = piles
+        .slice(0, 100)
+        .map((p, idx) => {
+          const proposed = suggestImportFolderName(p, "", "");
+          const gmap =
+            p.centerLat !== null && p.centerLng !== null
+              ? `https://www.google.com/maps?q=${encodeURIComponent(`${p.centerLat},${p.centerLng}`)}`
+              : "";
+          return `<tr data-pile-idx="${idx}">
+            <td class="mono" style="white-space:nowrap;"><strong>${esc(p.key)}</strong></td>
+            <td><strong>${p.unimported.toLocaleString()}</strong></td>
+            <td class="muted">${p.imported.toLocaleString()}</td>
+            <td class="muted">${p.total.toLocaleString()}</td>
+            <td class="muted" style="white-space:nowrap;">${esc(formatBytes(p.unimportedBytes || p.bytes))}</td>
+            <td class="mono" style="font-size:0.76rem;word-break:break-word;">
+              ${esc(p.folderHint || "—")}
+              ${gmap ? ` · <a href="${gmap}" target="_blank" rel="noopener">📍 Map</a>` : ""}
+            </td>
+            <td style="min-width:210px;">
+              <input type="text" class="mono import-target-input" data-pile-target="${idx}" value="${esc(proposed)}" style="width:100%;font-size:0.76rem;padding:0.25rem 0.45rem;" />
+            </td>
+            <td style="white-space:nowrap;">
+              <button type="button" class="secondary icon-btn" data-copy-import-name="${idx}" title="Copy proposed folder name">Copy</button>
+              ${p.parentId ? `<button type="button" class="secondary icon-btn" data-open-import-folder="${esc(p.parentId)}" title="Open sample folder in Library">Open</button>` : ""}
+            </td>
+          </tr>`;
+        })
+        .join("");
+
+      container.innerHTML = `
+        <div class="stats-meta" style="margin-bottom:0.75rem;">
+          <span class="muted">
+            <strong>LIBRARY baseline:</strong> ${Number(doc.canonicalTotalFiles || 0).toLocaleString()} files (${Number(doc.canonicalUniqueSha || 0).toLocaleString()} unique SHA-256) ·
+            <strong>RAW total:</strong> ${Number(doc.totalRawFiles || 0).toLocaleString()}
+            (<span class="badge ok">${Number(doc.totalImported || 0).toLocaleString()} imported</span>
+            <span class="badge warn">${Number(doc.totalUnimported || 0).toLocaleString()} not yet imported</span>)
+          </span>
+          <button type="button" class="secondary icon-btn" id="btnRefreshImportStats">Rebuild Import Stats</button>
+        </div>
+
+        <div class="import-source-grid">${srcCards}</div>
+
+        <div class="toolbar" style="margin-top:0.85rem;">
+          <select id="impGranularity" aria-label="Group piles by day or month">
+            <option value="day" ${iv.granularity === "day" ? "selected" : ""}>Group by Day</option>
+            <option value="month" ${iv.granularity === "month" ? "selected" : ""}>Group by Month</option>
+          </select>
+          <select id="impYear" aria-label="Filter by year">
+            <option value="">All years (${years.length})</option>
+            ${years.map((y) => {
+              const ys = activeSrc.byYear[y] || {};
+              return `<option value="${esc(y)}" ${iv.year === y ? "selected" : ""}>${esc(y)} (${Number(ys.unimported || 0).toLocaleString()} left / ${Number(ys.total || 0).toLocaleString()})</option>`;
+            }).join("")}
+          </select>
+          <select id="impStatus" aria-label="Filter by import status">
+            <option value="unimported" ${iv.status === "unimported" ? "selected" : ""}>Not yet imported</option>
+            <option value="imported" ${iv.status === "imported" ? "selected" : ""}>Already imported</option>
+            <option value="all" ${iv.status === "all" ? "selected" : ""}>All piles</option>
+          </select>
+          <select id="impSort" aria-label="Sort import piles">
+            <option value="unimported_desc" ${iv.sortBy === "unimported_desc" ? "selected" : ""}>Sort: Largest unimported</option>
+            <option value="total_desc" ${iv.sortBy === "total_desc" ? "selected" : ""}>Sort: Most photos</option>
+            <option value="date_desc" ${iv.sortBy === "date_desc" ? "selected" : ""}>Sort: Newest date</option>
+            <option value="date_asc" ${iv.sortBy === "date_asc" ? "selected" : ""}>Sort: Oldest date</option>
+          </select>
+          <span class="muted" style="font-size:0.8rem;">${piles.length} pile${piles.length === 1 ? "" : "s"} shown (of ${iv.granularity === "month" ? activeSrc.monthPileCount : activeSrc.dayPileCount})</span>
+        </div>
+
+        <div id="importActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.45rem;"></div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>${iv.granularity === "month" ? "Month" : "Date"}</th>
+                <th>Not imported</th>
+                <th>Imported</th>
+                <th>Total</th>
+                <th>Size</th>
+                <th>Folder / GPS</th>
+                <th>Proposed Library Folder</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows || `<tr><td colspan="8" class="muted" style="text-align:center;padding:1.25rem;">No piles match this filter.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+        ${activeSrc?.truncated ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Note: showing top piles kept under Firestore 1 MiB document budget.</p>` : ""}`;
+
+      container.querySelectorAll("[data-import-src]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          iv.source = btn.dataset.importSrc;
+          iv.year = "";
+          drawImportView();
+        });
+      });
+      container.querySelector("#impGranularity")?.addEventListener("change", (e) => {
+        iv.granularity = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#impYear")?.addEventListener("change", (e) => {
+        iv.year = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#impStatus")?.addEventListener("change", (e) => {
+        iv.status = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#impSort")?.addEventListener("change", (e) => {
+        iv.sortBy = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#btnRefreshImportStats")?.addEventListener("click", () => triggerScanRequest("curation"));
+      container.querySelectorAll("[data-copy-import-name]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const inp = container.querySelector(`[data-pile-target="${btn.dataset.copyImportName}"]`);
+          const val = inp ? inp.value.trim() : "";
+          if (!val) return;
+          const yr = val.slice(0, 4);
+          const fullPath = /^\d{4}$/.test(yr) ? `library/${yr}/${val}` : val;
+          try {
+            await navigator.clipboard.writeText(fullPath);
+            const msg = container.querySelector("#importActionMsg");
+            if (msg) msg.textContent = `Copied: ${fullPath}`;
+          } catch (_e) {}
+        });
+      });
+      container.querySelectorAll("[data-open-import-folder]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeZone = "staging";
+          state.files.filterParent = btn.dataset.openImportFolder;
+          state.files.filterYear = "";
+          state.files.filterCuration = "";
+          state.files.filterRole = "";
+          state.files.filterState = "all";
+          switchTab("library");
+        });
+      });
+    };
+
+    drawImportView();
   }
 
   async function renderBurstsInto(container) {
@@ -4981,7 +5333,8 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
     const body = document.getElementById("reviewBody");
-    if (state.reviewSubTab === "bursts") await renderBurstsInto(body);
+    if (state.reviewSubTab === "import") await renderImportHelperInto(body);
+    else if (state.reviewSubTab === "bursts") await renderBurstsInto(body);
     else if (state.reviewSubTab === "quarantine") await renderQuarantineInto(body);
     else if (state.reviewSubTab === "tombstones") await renderTombstonesInto(body);
     else if (state.reviewSubTab === "findings") await renderFindingsInto(body);
@@ -5369,36 +5722,159 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("loadMoreLocations")?.addEventListener("click", () => loadLocationsPage(true));
   }
 
+  function renderRegionPanelInto(panelEl) {
+    const rp = state.locations.regionPanel;
+    if (!panelEl) return;
+    if (!rp) {
+      panelEl.innerHTML = "";
+      return;
+    }
+    const cards = (rp.items || [])
+      .map((f) => {
+        const fid = f.driveFileId || f.id;
+        const dt = String(f.manual?.takenAt || f.takenAt || "").slice(0, 10) || "—";
+        return `<button type="button" class="region-photo-chip" data-region-file="${esc(fid)}" title="${esc(f.name || fid)}">
+          <span class="mono" style="font-size:0.72rem;">${esc(dt)}</span>
+          <span class="truncate" style="max-width:160px;">${esc(f.manual?.title || f.name || fid)}</span>
+        </button>`;
+      })
+      .join("");
+    panelEl.innerHTML = `
+      <div class="panel" style="margin-top:0.75rem;">
+        <div class="section-heading" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+          <span>
+            Region: <strong>${esc(rp.label)}</strong>${rp.year ? ` · <strong>${esc(rp.year)}</strong>` : ""}
+            <span class="badge info">${rp.items.length} loaded</span>
+            <span class="muted" style="font-weight:400;font-size:0.76rem;">(${rp.scannedCount.toLocaleString()} scanned)</span>
+          </span>
+          <span style="display:inline-flex;gap:0.4rem;">
+            ${!rp.done && !rp.loading ? `<button type="button" class="secondary icon-btn" id="btnRegionLoadMore">Scan more</button>` : ""}
+            <button type="button" class="secondary icon-btn" id="btnRegionClose">Close</button>
+          </span>
+        </div>
+        ${rp.loading ? `<p class="muted" style="font-size:0.82rem;">Scanning region photos…</p>` : ""}
+        <div class="chip-row" style="margin-top:0.4rem;">${cards || (!rp.loading ? `<span class="muted" style="font-size:0.82rem;">No matching photos found in scanned page yet — try "Scan more".</span>` : "")}</div>
+      </div>`;
+    panelEl.querySelector("#btnRegionClose")?.addEventListener("click", () => {
+      state.locations.regionPanel = null;
+      renderRegionPanelInto(panelEl);
+    });
+    panelEl.querySelector("#btnRegionLoadMore")?.addEventListener("click", () => openRegionPhotos(rp, true));
+    panelEl.querySelectorAll("[data-region-file]").forEach((btn) => {
+      btn.addEventListener("click", () => showFileDetail(btn.dataset.regionFile));
+    });
+  }
+
+  async function openRegionPhotos(opts, append = false) {
+    const panelEl = document.getElementById("regionPhotosPanel");
+    if (!append) {
+      state.locations.regionPanel = {
+        label: opts.label || "Selected Region",
+        minLat: opts.minLat,
+        maxLat: opts.maxLat,
+        minLng: opts.minLng,
+        maxLng: opts.maxLng,
+        year: opts.year || "",
+        count: opts.count || 0,
+        items: [],
+        cursor: null,
+        scannedCount: 0,
+        done: false,
+        loading: true,
+      };
+    } else if (state.locations.regionPanel) {
+      state.locations.regionPanel.loading = true;
+    }
+    renderRegionPanelInto(panelEl);
+    const rp = state.locations.regionPanel;
+    try {
+      const res = await catalog.fetchGeotaggedRegionFiles({
+        minLat: rp.minLat,
+        maxLat: rp.maxLat,
+        minLng: rp.minLng,
+        maxLng: rp.maxLng,
+        year: rp.year,
+        cursor: append ? rp.cursor : null,
+        maxScan: 600,
+      });
+      rp.items = append ? rp.items.concat(res.items) : res.items;
+      rp.cursor = res.nextCursor;
+      rp.scannedCount += res.scannedCount;
+      rp.done = res.done;
+    } catch (err) {
+      console.error("Region fetch failed", err);
+      rp.done = true;
+    } finally {
+      rp.loading = false;
+      renderRegionPanelInto(panelEl);
+    }
+  }
+
   function drawClusteredPlacesView(zoneLoc, zoneLabel) {
     destroyLocationsMap();
     const clustersRaw = Array.isArray(zoneLoc?.clusters) ? zoneLoc.clusters : [];
     const totalGeotagged = Number(zoneLoc?.totalGeotagged || 0);
-    const precisionDeg = zoneLoc?.precisionDeg ?? state.locationsDoc?.precisionDeg ?? 0.01;
+    const precisionDeg = Number(zoneLoc?.precisionDeg ?? state.locationsDoc?.precisionDeg ?? 0.01);
+    const labelMode = state.locations.labelMode === "years" ? "years" : "count";
+    const hasYearData = clustersRaw.some((c) => c[5] && typeof c[5] === "object" && Object.keys(c[5]).length > 0);
     const hasLeaflet = typeof window.L !== "undefined";
 
     const mapHtml = hasLeaflet
       ? `<div id="locationsMap" class="locations-map${state.locations.tall ? " is-tall" : ""}" aria-label="Interactive photo locations map" title="Drag bottom-right corner to resize"></div>`
       : `<div class="banner warn">Map library (Leaflet) could not be loaded — showing cluster list below.</div>`;
 
+    const buildYearChipsHtml = (byYear, lat, lng, totalCount, spanDeg = precisionDeg) => {
+      const breakdown = getClusterYearBreakdown(byYear, 6);
+      if (!breakdown.length) return "";
+      const minLat = lat - spanDeg;
+      const maxLat = lat + spanDeg;
+      const minLng = lng - spanDeg;
+      const maxLng = lng + spanDeg;
+      return `<div class="map-year-breakdown">${breakdown
+        .map(
+          (b) =>
+            `<button type="button" class="map-year-chip" data-open-region="${esc(
+              JSON.stringify({ label: `${lat.toFixed(2)}, ${lng.toFixed(2)}`, minLat, maxLat, minLng, maxLng, year: b.year === "unknown" ? "" : b.year, count: b.count })
+            )}">${esc(b.year)}: <strong>${b.count.toLocaleString()}</strong></button>`
+        )
+        .join("")}</div>`;
+    };
+
     const topCards = clustersRaw
       .slice(0, 40)
-      .map(([lat, lng, count, sampleId]) => {
+      .map((row) => {
+        const [lat, lng, count, sampleId, _tp, byYear] = row;
         const key = `${lat},${lng}`;
+        const yInfo = summarizeClusterYears([row]);
         const gmap = `https://www.google.com/maps?q=${encodeURIComponent(key)}`;
         const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=12/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+        const regionPayload = esc(
+          JSON.stringify({
+            label: key,
+            minLat: Number(lat) - precisionDeg,
+            maxLat: Number(lat) + precisionDeg,
+            minLng: Number(lng) - precisionDeg,
+            maxLng: Number(lng) + precisionDeg,
+            year: "",
+            count: Number(count),
+          })
+        );
         return `
           <div class="panel" style="margin-bottom:0;">
             <div class="item-row">
               <div>
                 <span class="mono" style="font-weight:600;">${esc(key)}</span>
                 <span class="badge info" style="margin-left:0.4rem;">${Number(count).toLocaleString()} photo${count === 1 ? "" : "s"}</span>
+                ${hasYearData && yInfo.label !== "—" ? `<span class="badge muted" style="margin-left:0.25rem;">${esc(yInfo.label)}</span>` : ""}
               </div>
-              <div style="font-size:0.8rem;display:flex;gap:0.6rem;align-items:center;">
+              <div style="font-size:0.8rem;display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+                <button class="secondary icon-btn" type="button" data-open-region="${regionPayload}">Open ${Number(count).toLocaleString()}</button>
                 ${sampleId ? `<button class="secondary icon-btn" type="button" data-loc-file="${esc(sampleId)}">Sample</button>` : ""}
                 <a href="${gmap}" target="_blank" rel="noopener">Google Maps</a>
                 <a href="${osm}" target="_blank" rel="noopener">OSM</a>
               </div>
             </div>
+            ${hasYearData ? buildYearChipsHtml(byYear, Number(lat), Number(lng), Number(count)) : ""}
           </div>`;
       })
       .join("");
@@ -5409,16 +5885,38 @@ document.addEventListener("DOMContentLoaded", () => {
           <strong>${esc(zoneLabel)}</strong> · ALL <strong>${totalGeotagged.toLocaleString()}</strong> geotagged photos across <strong>${clustersRaw.length.toLocaleString()}</strong> grid locations
           <span class="badge ok" style="margin-left:0.35rem;">1 read · ${esc(precisionDeg)}° grid</span>
           ${zoneLoc?.truncated ? `<span class="badge warn">trimmed to fit 1 MiB</span>` : ""}
+          ${!hasYearData ? `<span class="badge muted" title="Click Rebuild Locations to include per-region year breakdowns">rebuild for years</span>` : ""}
         </span>
         <div class="chip-row">
+          <div class="scale-toggle" role="group" aria-label="Map marker label mode">
+            <button type="button" class="scale-btn ${labelMode === "count" ? "active" : ""}" data-map-label-mode="count">Count</button>
+            <button type="button" class="scale-btn ${labelMode === "years" ? "active" : ""}" data-map-label-mode="years">Years</button>
+          </div>
           <button class="secondary icon-btn" type="button" id="btnToggleMapHeight">${state.locations.tall ? "Normal Height" : "Tall Map (2×)"}</button>
           <button class="secondary icon-btn" type="button" id="btnRefreshLocations">Rebuild Locations</button>
           <button class="secondary icon-btn" type="button" id="btnBrowseIndividualGps">Browse Individual Files</button>
         </div>
       </div>
       ${mapHtml}
+      <div id="regionPhotosPanel"></div>
       <div class="list-stack" style="margin-top:0.75rem;">${topCards || `<div class="panel muted">No geotagged photos in ${esc(zoneLabel)}.</div>`}</div>
       ${clustersRaw.length > 40 ? `<p class="muted" style="font-size:0.78rem;margin-top:0.5rem;">Showing top 40 of ${clustersRaw.length.toLocaleString()} locations in list — all ${clustersRaw.length.toLocaleString()} are plotted on the map above.</p>` : ""}`;
+
+    const wireRegionButtons = (rootEl) => {
+      rootEl.querySelectorAll("[data-open-region]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          try {
+            const payload = JSON.parse(btn.dataset.openRegion);
+            openRegionPhotos(payload, false);
+          } catch (_err) {}
+        });
+      });
+    };
+    wireRegionButtons(viewContent);
+    if (state.locations.regionPanel) {
+      renderRegionPanelInto(document.getElementById("regionPhotosPanel"));
+    }
 
     if (hasLeaflet) {
       const mapEl = document.getElementById("locationsMap");
@@ -5428,6 +5926,48 @@ document.addEventListener("DOMContentLoaded", () => {
         maxZoom: 19,
       }).addTo(map);
 
+      const buildRegionPopupHtml = ({ totalCount, centerLat, centerLng, minLat, maxLat, minLng, maxLng, byYear, sampleId = "", thumbUrl = null }) => {
+        const coordText = `${Number(centerLat).toFixed(2)}, ${Number(centerLng).toFixed(2)}`;
+        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${centerLat},${centerLng}`)}`;
+        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(centerLat)}&mlon=${encodeURIComponent(centerLng)}#map=11/${encodeURIComponent(centerLat)}/${encodeURIComponent(centerLng)}`;
+        const regionPayload = esc(
+          JSON.stringify({ label: coordText, minLat, maxLat, minLng, maxLng, year: "", count: totalCount })
+        );
+        const yearBreakdown = getClusterYearBreakdown(byYear, 6);
+        const yearChips = yearBreakdown.length
+          ? `<div class="map-year-breakdown" style="margin-top:0.3rem;">${yearBreakdown
+              .map(
+                (b) =>
+                  `<button type="button" class="map-year-chip" data-open-region="${esc(
+                    JSON.stringify({ label: coordText, minLat, maxLat, minLng, maxLng, year: b.year === "unknown" ? "" : b.year, count: b.count })
+                  )}">${esc(b.year)}: <strong>${b.count.toLocaleString()}</strong></button>`
+              )
+              .join("")}</div>`
+          : "";
+        return `
+          <div class="map-popup">
+            ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
+            <strong>${Number(totalCount).toLocaleString()} photo${totalCount === 1 ? "" : "s"}</strong>
+            <div class="mono" style="font-size:0.74rem;">${esc(coordText)}</div>
+            <div style="margin-top:0.3rem;">
+              <button type="button" data-open-region="${regionPayload}" style="width:100%;padding:0.28rem 0.5rem;font-size:0.76rem;">Open these ${Number(totalCount).toLocaleString()} photos</button>
+            </div>
+            ${yearChips}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-top:0.35rem;">
+              ${sampleId ? `<button type="button" class="secondary" data-map-detail="${esc(sampleId)}" style="padding:0.16rem 0.45rem;font-size:0.72rem;">Sample</button>` : `<span></span>`}
+              <span style="font-size:0.72rem;"><a href="${gmap}" target="_blank" rel="noopener">GMaps</a> &middot; <a href="${osm}" target="_blank" rel="noopener">OSM</a></span>
+            </div>
+          </div>`;
+      };
+
+      const wirePopupElement = (container) => {
+        if (!container) return;
+        wireRegionButtons(container);
+        container
+          .querySelector("[data-map-detail]")
+          ?.addEventListener("click", (e) => showFileDetail(e.currentTarget.dataset.mapDetail));
+      };
+
       const clusterLayer =
         typeof window.L.markerClusterGroup === "function"
           ? window.L.markerClusterGroup({
@@ -5436,6 +5976,7 @@ document.addEventListener("DOMContentLoaded", () => {
               iconCreateFunction: (cluster) => {
                 const children = cluster.getAllChildMarkers();
                 const totalPhotos = children.reduce((s, m) => s + (m._photoCount || 1), 0);
+                const mergedYears = summarizeClusterYears(children.map((m) => m._rawCluster));
                 let thumbUrl = null;
                 for (const m of children) {
                   if (m._photoThumbUrl) {
@@ -5443,62 +5984,88 @@ document.addEventListener("DOMContentLoaded", () => {
                     break;
                   }
                 }
-                const label = totalPhotos >= 1000 ? `${(totalPhotos / 1000).toFixed(1)}k` : String(totalPhotos);
+                const countLabel = totalPhotos >= 1000 ? `${(totalPhotos / 1000).toFixed(1)}k` : String(totalPhotos);
+                const displayLabel = labelMode === "years" ? mergedYears.label : countLabel;
                 const body = thumbUrl
-                  ? `<img src="${esc(thumbUrl)}" alt="" /><span class="map-cluster-count">${esc(label)}</span>`
-                  : `<span class="map-cluster-count" style="position:static;">${esc(label)}</span>`;
+                  ? `<img src="${esc(thumbUrl)}" alt="" /><span class="map-cluster-count${labelMode === "years" ? " is-years" : ""}">${esc(displayLabel)}</span>`
+                  : `<span class="map-cluster-count${labelMode === "years" ? " is-years" : ""}" style="position:static;">${esc(displayLabel)}</span>`;
                 return window.L.divIcon({
                   className: "map-cluster-icon",
-                  html: `<div class="map-cluster-bubble">${body}</div>`,
-                  iconSize: [48, 48],
-                  iconAnchor: [24, 24],
+                  html: `<div class="map-cluster-bubble${labelMode === "years" ? " is-years" : ""}">${body}</div>`,
+                  iconSize: labelMode === "years" ? [64, 48] : [48, 48],
+                  iconAnchor: labelMode === "years" ? [32, 24] : [24, 24],
                 });
               },
             })
           : window.L.layerGroup();
 
+      if (typeof clusterLayer.on === "function") {
+        clusterLayer.on("clustermouseover", (ev) => {
+          const cluster = ev.layer;
+          const children = cluster.getAllChildMarkers();
+          const totalCount = children.reduce((s, m) => s + (m._photoCount || 1), 0);
+          const merged = summarizeClusterYears(children.map((m) => m._rawCluster));
+          const bounds = cluster.getBounds();
+          const center = cluster.getLatLng();
+          const html = buildRegionPopupHtml({
+            totalCount,
+            centerLat: center.lat,
+            centerLng: center.lng,
+            minLat: bounds.getSouth() - precisionDeg,
+            maxLat: bounds.getNorth() + precisionDeg,
+            minLng: bounds.getWest() - precisionDeg,
+            maxLng: bounds.getEast() + precisionDeg,
+            byYear: merged.byYear,
+          });
+          const popup = window.L.popup({ closeButton: true, autoPan: false, offset: [0, -18] })
+            .setLatLng(center)
+            .setContent(html)
+            .openOn(map);
+          wirePopupElement(popup.getElement());
+        });
+      }
+
       const bounds = [];
       let thumbLoads = 0;
-      for (const [lat, lng, count, sampleId, thumbPath] of clustersRaw) {
+      for (const rawRow of clustersRaw) {
+        const [lat, lng, count, sampleId, thumbPath, byYear] = rawRow;
         bounds.push([lat, lng]);
-        const cLabel = count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count);
+        const yInfo = summarizeClusterYears([rawRow]);
+        const countLabel = count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count);
+        const cLabel = labelMode === "years" ? yInfo.label : countLabel;
         const makePinIcon = (thumbUrl) =>
           window.L.divIcon({
             className: "map-pin-icon",
             html: thumbUrl
-              ? `<div class="map-thumb-pin"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /><span class="map-cluster-count">${esc(cLabel)}</span></div>`
-              : `<div class="map-thumb-pin">${esc(cLabel)}</div>`,
-            iconSize: [42, 42],
-            iconAnchor: [21, 21],
+              ? `<div class="map-thumb-pin${labelMode === "years" ? " is-years" : ""}"><img src="${esc(thumbUrl)}" alt="" loading="lazy" /><span class="map-cluster-count${labelMode === "years" ? " is-years" : ""}">${esc(cLabel)}</span></div>`
+              : `<div class="map-thumb-pin${labelMode === "years" ? " is-years" : ""}">${esc(cLabel)}</div>`,
+            iconSize: labelMode === "years" ? [58, 42] : [42, 42],
+            iconAnchor: labelMode === "years" ? [29, 21] : [21, 21],
             popupAnchor: [0, -22],
           });
 
         const marker = window.L.marker([lat, lng], { icon: makePinIcon(null) });
         marker._photoCount = Number(count) || 1;
-        const coordText = `${Number(lat).toFixed(2)}, ${Number(lng).toFixed(2)}`;
-        const gmap = `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
-        const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=12/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+        marker._rawCluster = rawRow;
 
-        const buildPopupHtml = (thumbUrl) => `
-          <div class="map-popup">
-            ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="" />` : ""}
-            <strong>${Number(count).toLocaleString()} photo${count === 1 ? "" : "s"}</strong>
-            <div class="mono">${esc(coordText)}</div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-top:0.25rem;">
-              ${sampleId ? `<button type="button" data-map-detail="${esc(sampleId)}" style="padding:0.2rem 0.5rem;font-size:0.74rem;">Sample</button>` : ""}
-              <span><a href="${gmap}" target="_blank" rel="noopener">GMaps</a> &middot; <a href="${osm}" target="_blank" rel="noopener">OSM</a></span>
-            </div>
-          </div>`;
+        const popupFn = (thumbUrl) =>
+          buildRegionPopupHtml({
+            totalCount: Number(count),
+            centerLat: Number(lat),
+            centerLng: Number(lng),
+            minLat: Number(lat) - precisionDeg,
+            maxLat: Number(lat) + precisionDeg,
+            minLng: Number(lng) - precisionDeg,
+            maxLng: Number(lng) + precisionDeg,
+            byYear: byYear || {},
+            sampleId,
+            thumbUrl,
+          });
 
-        marker.bindPopup(buildPopupHtml(null));
-        marker.on("popupopen", (ev) => {
-          const container = ev.popup.getElement();
-          container
-            ?.querySelector("[data-map-detail]")
-            ?.addEventListener("click", (e) => showFileDetail(e.currentTarget.dataset.mapDetail));
-        });
+        marker.bindPopup(popupFn(null));
+        marker.on("mouseover", () => marker.openPopup());
+        marker.on("popupopen", (ev) => wirePopupElement(ev.popup.getElement()));
 
-        // Cap eager thumbnail URL lookups on initial paint to keep storage traffic snappy.
         if (thumbPath && sampleId && thumbLoads < 60) {
           thumbLoads += 1;
           catalog
@@ -5512,7 +6079,7 @@ document.addEventListener("DOMContentLoaded", () => {
               if (!res || !res.url || state.locations.map !== map) return;
               marker._photoThumbUrl = res.url;
               marker.setIcon(makePinIcon(res.url));
-              marker.setPopupContent(buildPopupHtml(res.url));
+              marker.setPopupContent(popupFn(res.url));
               if (typeof clusterLayer.refreshClusters === "function") {
                 clusterLayer.refreshClusters(marker);
               }
@@ -5531,6 +6098,12 @@ document.addEventListener("DOMContentLoaded", () => {
       bindMapResizeControls(mapEl, map);
     }
 
+    viewContent.querySelectorAll("[data-map-label-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.locations.labelMode = btn.dataset.mapLabelMode;
+        drawClusteredPlacesView(zoneLoc, zoneLabel);
+      });
+    });
     viewContent.querySelectorAll("[data-loc-file]").forEach((btn) => {
       btn.addEventListener("click", () => showFileDetail(btn.dataset.locFile));
     });

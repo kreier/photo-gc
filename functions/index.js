@@ -40,6 +40,8 @@ const {
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
   computeLocationClusters,
+  computeImportPiles,
+  findStaleFolderIds,
   computeFolderFingerprint,
   buildFolderDirectSummary,
   aggregateStatsFromFolders,
@@ -908,8 +910,29 @@ exports.refreshFolderCounts = onCall(
             });
           }
         }
-        if (skeletonOps.length) {
-          await commitBatchedWrites(skeletonOps);
+        // Remove stale Firestore folder docs (e.g. relocated/deleted folders like "1903-1974")
+        // strictly after a complete fresh traversal succeeded.
+        const staleFolderIds = findStaleFolderIds({
+          existingFoldersById,
+          activeFolderMap: folderMap,
+          rootId: root.rootId,
+        });
+        const staleDeleteOps = staleFolderIds.map((sid) => ({
+          path: `folders/${sid}`,
+          data: null,
+        }));
+        if (skeletonOps.length || staleDeleteOps.length) {
+          await commitBatchedWrites(skeletonOps.concat(staleDeleteOps));
+        }
+        for (const sid of staleFolderIds) {
+          delete existingFoldersById[sid];
+        }
+        if (staleFolderIds.length) {
+          logger.info("Removed stale folders from Firestore during counts refresh", {
+            runId,
+            rootId: root.rootId,
+            removedCount: staleFolderIds.length,
+          });
         }
 
         activeChunkCount = await writeCountCheckpoint(
@@ -1233,6 +1256,14 @@ exports.refreshFolderCounts = onCall(
           },
           merge: true,
         });
+      }
+      const staleAtFinalize = findStaleFolderIds({
+        existingFoldersById,
+        activeFolderMap: finalMap,
+        rootId: root.rootId,
+      });
+      for (const sid of staleAtFinalize) {
+        ops.push({ path: `folders/${sid}`, data: null });
       }
       ops.push({ path: "stats/library", data: statsLibrary });
 
@@ -2774,6 +2805,7 @@ exports.analyzeLibraryCuration = onCall(
 
       const zoneSummary = computeZoneStatsAndOverlap({ fileRecords, folderMap, now });
       const locationClusters = computeLocationClusters({ fileRecords, now });
+      const importSummary = computeImportPiles({ fileRecords, now });
       const dupGroups = computeDuplicateGroups(fileRecords, now);
       const dupExtraBytes = Object.values(dupGroups).reduce(
         (sum, g) => sum + Number(g.extraBytes || 0),
@@ -2847,6 +2879,11 @@ exports.analyzeLibraryCuration = onCall(
       ops.push({
         path: "stats/locations",
         data: locationClusters,
+      });
+
+      ops.push({
+        path: "stats/imports",
+        data: importSummary,
       });
 
       ops.push({
@@ -3549,6 +3586,10 @@ exports.refreshEventFoldersFromDrive = onCall(
 
       const ops = [];
       let renamedCount = 0;
+      let removedCount = 0;
+      const hasLibraryRoot = driveFolders.some(
+        (df) => String(df.name || "").toLowerCase() === "library"
+      );
 
       // Resolve updated names & relPaths for known library folders
       const resolveRelPath = (id, depth = 0) => {
@@ -3566,10 +3607,16 @@ exports.refreshEventFoldersFromDrive = onCall(
 
       for (const [fid, fd] of existing.entries()) {
         const df = byId.get(fid);
-        if (!df) continue;
+        const oldRel = String(fd.relPath || "");
+        if (!df) {
+          if (hasLibraryRoot && oldRel.startsWith("library/")) {
+            removedCount += 1;
+            ops.push({ path: `folders/${fid}`, data: null });
+          }
+          continue;
+        }
         const oldName = String(fd.name || "");
         const newName = String(df.name || "");
-        const oldRel = String(fd.relPath || "");
         const computedRel = resolveRelPath(fid);
         const isLib = oldRel.startsWith("library/") || computedRel.startsWith("library/");
         if (!isLib) continue;
@@ -3596,6 +3643,7 @@ exports.refreshEventFoldersFromDrive = onCall(
         status: "completed",
         elapsedMs: Date.now() - startedMs,
         renamedDetected: renamedCount,
+        removedStale: removedCount,
         foldersChecked: driveFolders.length,
         checkedAt: now,
       };

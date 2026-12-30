@@ -16,6 +16,8 @@ const {
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
   computeLocationClusters,
+  computeImportPiles,
+  findStaleFolderIds,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,
@@ -440,7 +442,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v33");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v34");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -666,12 +668,13 @@ test("v1.1.8: computeLocationClusters aggregates GPS into compact 1-read tuples 
   };
   const doc = computeLocationClusters({ fileRecords, now: "2026-12-29T11:20:00.000Z" });
   assert.equal(doc.precisionDeg, 0.01);
+  assert.equal(doc.schemaVersion, 2);
   assert.equal(doc.zones.canonical.totalGeotagged, 2);
   assert.equal(doc.zones.canonical.clusterCount, 1);
-  assert.deepEqual(doc.zones.canonical.clusters[0], [13.75, 100.5, 2, "a1", "thumbs/aa.webp"]);
+  assert.deepEqual(doc.zones.canonical.clusters[0], [13.75, 100.5, 2, "a1", "thumbs/aa.webp", { unknown: 2 }]);
   assert.equal(doc.zones.staging.totalGeotagged, 1);
   assert.equal(doc.zones.staging.clusterCount, 1);
-  assert.deepEqual(doc.zones.staging.clusters[0], [52.52, 13.41, 1, "a3", ""]);
+  assert.deepEqual(doc.zones.staging.clusters[0], [52.52, 13.41, 1, "a3", "", { unknown: 1 }]);
 });
 
 test("v1.2.0: event folder parsing, README frontmatter round-trip & catalog.json", async () => {
@@ -730,11 +733,11 @@ test("v1.2.0: event folder parsing, README frontmatter round-trip & catalog.json
   assert.equal(p8b.category, "easy_single");
   assert.equal(p8b.suggestedFolderName, "2022-04-14_school-power-consumption");
 
-  // Special 1232-1234 year-wide buckets
+  // Special 1232-1234 year-wide buckets now sort to beginning of year (YYYY-00-00_)
   const p9 = mod.parseEventFolderName("1232_Familie_WhatsApp", "2020");
   assert.equal(p9.category, "special_yearwide");
   assert.equal(p9.autoTransferable, false);
-  assert.equal(p9.suggestedFolderName, "2020-01-01_to_12-31_familie-whatsapp");
+  assert.equal(p9.suggestedFolderName, "2020-00-00_familie-whatsapp");
 
   // Month-only
   const p10 = mod.parseEventFolderName("05_kanutour_oder", "1999");
@@ -942,4 +945,117 @@ test("v1.5.0: haversine distance, GPS spread summary & markdown heading sync", a
   assert.equal(mod.syncMarkdownHeadingTitle("# Old Title\n\nBody text", "New Title"), "# New Title\n\nBody text");
   assert.equal(mod.syncMarkdownHeadingTitle("", "Fresh Title"), "# Fresh Title");
   assert.equal(mod.syncMarkdownHeadingTitle("Notes only", "Added Title"), "# Added Title\n\nNotes only");
+});
+
+test("v1.5.1: stale folder detection, YYYY-00-00, subfolder audit, cluster years & import piles", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  // 1. Stale folder cleanup (e.g. relocated "1903-1974")
+  const stale = findStaleFolderIds({
+    existingFoldersById: {
+      f_keep: { scanRootId: "primary", relPath: "library/2025" },
+      f_old: { scanRootId: "primary", relPath: "library/1903-1974" },
+      f_other_root: { scanRootId: "secondary", relPath: "archive/x" },
+    },
+    activeFolderMap: { f_keep: { relPath: "library/2025" } },
+    rootId: "primary",
+  });
+  assert.deepEqual(stale, ["f_old"]);
+  assert.deepEqual(
+    findStaleFolderIds({ existingFoldersById: { f_old: { scanRootId: "primary" } }, activeFolderMap: {}, rootId: "primary" }),
+    []
+  );
+
+  // 2. Generic year-bucket YYYY-00-00_event-slug
+  assert.equal(mod.isCanonicalEventFolderName("2026-00-00_family-misc"), true);
+  assert.equal(mod.isCanonicalEventFolderName("2026-00-05_bad"), false);
+  const gParsed = mod.parseEventFolderName("2026-00-00_family-misc", "2026");
+  assert.equal(gParsed.category, "canonical");
+  assert.equal(gParsed.isGenericYearBucket, true);
+  assert.equal(gParsed.dateStart, "2026-00-00");
+  assert.equal(mod.buildEventFolderNameFromDates("2026-00-00", "2026-00-00", "Family Misc"), "2026-00-00_family-misc");
+  const gVal = mod.validateEventFrontmatter(
+    { id: "2026-00-00_family-misc", title: "Family Misc", date_start: "2026-00-00", date_end: "2026-00-00", visibility: "private" },
+    "2026-00-00_family-misc",
+    "2026"
+  );
+  assert.equal(gVal.valid, true);
+  assert.equal(gVal.clean, true);
+
+  // 3. Multi-day event subfolder schema check (DD_event-slug -> YYYY-MM-DD_event-slug)
+  const sub1 = mod.parseEventSubfolderName("14_city-tour", "2018-07-12_to_07-19_trip", "2018");
+  assert.equal(sub1.category, "fixable");
+  assert.equal(sub1.autoTransferable, true);
+  assert.equal(sub1.suggestedFolderName, "2018-07-14_city-tour");
+
+  const subCross = mod.parseEventSubfolderName("02_beach", "2018-07-29_to_08-05_island", "2018");
+  assert.equal(subCross.autoTransferable, true);
+  assert.equal(subCross.suggestedFolderName, "2018-08-02_beach");
+
+  const subOk = mod.parseEventSubfolderName("2018-07-14_city-tour", "2018-07-12_to_07-19_trip", "2018");
+  assert.equal(subOk.category, "canonical");
+  assert.equal(subOk.needsRename, false);
+
+  const subMmDd = mod.parseEventSubfolderName("07-15_harbor", "2018-07-12_to_07-19_trip", "2018");
+  assert.equal(subMmDd.autoTransferable, true);
+  assert.equal(subMmDd.suggestedFolderName, "2018-07-15_harbor");
+
+  const audit = mod.classifyEventSubfolders(
+    [
+      { folderId: "s1", relPath: "library/2018/2018-07-12_to_07-19_trip/14_city-tour", totalFiles: 22 },
+      { folderId: "s2", relPath: "library/2018/2018-07-12_to_07-19_trip/2018-07-15_museum", totalFiles: 10 },
+    ],
+    [{ relPath: "library/2018/2018-07-12_to_07-19_trip" }]
+  );
+  assert.equal(audit.summary.total, 2);
+  assert.equal(audit.summary.canonicalCount, 1);
+  assert.equal(audit.summary.fixableCount, 1);
+  assert.equal(audit.summary.autoFixableCount, 1);
+
+  // 4. Cluster year aggregation helpers
+  const locDoc = computeLocationClusters({
+    fileRecords: {
+      c1: { driveFileId: "c1", state: "present", relPath: "library/2014/a.jpg", year: 2014, gps: { lat: 1.35, lng: 103.82 } },
+      c2: { driveFileId: "c2", state: "present", relPath: "library/2013/b.jpg", year: 2013, gps: { lat: 1.35, lng: 103.82 } },
+      c3: { driveFileId: "c3", state: "present", relPath: "library/2011/c.jpg", year: 2011, gps: { lat: 1.35, lng: 103.82 } },
+    },
+  });
+  const cluster = locDoc.zones.canonical.clusters[0];
+  assert.deepEqual(cluster[5], { 2014: 1, 2013: 1, 2011: 1 });
+  const ySum = mod.summarizeClusterYears([cluster]);
+  assert.equal(ySum.label, "2011–14");
+  const breakdown = mod.getClusterYearBreakdown(ySum.byYear);
+  assert.deepEqual(breakdown, [
+    { year: "2014", count: 1 },
+    { year: "2013", count: 1 },
+    { year: "2011", count: 1 },
+  ]);
+
+  // 5. RAW import piles aggregation
+  const impDoc = computeImportPiles({
+    fileRecords: {
+      lib1: { driveFileId: "lib1", state: "present", relPath: "library/2025/a.jpg", sha256: "sha_a", sizeBytes: 100 },
+      r_ds1: { driveFileId: "r_ds1", state: "present", relPath: "raw/ds216/2025/a.jpg", sha256: "sha_a", sizeBytes: 100, takenAt: "2025-07-01T10:00:00Z", year: 2025 },
+      r_s24_1: { driveFileId: "r_s24_1", state: "present", relPath: "raw/S24/sg/b.jpg", sha256: "sha_b", sizeBytes: 200, takenAt: "2025-07-14T10:00:00Z", year: 2025, gps: { lat: 1.35, lng: 103.82 } },
+      r_s24_2: { driveFileId: "r_s24_2", state: "present", relPath: "raw/S24/sg/c.jpg", sha256: "sha_c", sizeBytes: 300, takenAt: "2025-07-14T11:00:00Z", year: 2025, gps: { lat: 1.35, lng: 103.82 } },
+      r_s24_3: { driveFileId: "r_s24_3", state: "present", relPath: "raw/S24/old/d.jpg", sha256: "sha_a", sizeBytes: 100, takenAt: "2025-01-01T10:00:00Z", year: 2025 },
+    },
+  });
+  assert.equal(impDoc.canonicalTotalFiles, 1);
+  assert.equal(impDoc.totalRawFiles, 4);
+  assert.equal(impDoc.totalImported, 2);
+  assert.equal(impDoc.totalUnimported, 2);
+  const s24 = impDoc.sources.find((s) => s.source === "S24");
+  assert.equal(s24.unimportedCount, 2);
+  assert.equal(s24.importedCount, 1);
+  assert.equal(s24.dayPiles[0].key, "2025-07-14");
+  assert.equal(s24.dayPiles[0].unimported, 2);
+  assert.equal(mod.suggestImportFolderName(s24.dayPiles[0], "Singapore", ""), "2025-07-14_singapore-sg");
+  const ds216 = impDoc.sources.find((s) => s.source === "ds216");
+  assert.equal(ds216.isFrozenBaseline, true);
+  assert.equal(ds216.unimportedCount, 0);
 });

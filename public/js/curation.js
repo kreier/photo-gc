@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.0";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v33";
+export const APP_VERSION = "1.5.1";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v34";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -751,6 +751,11 @@ function isValidMonthDay(mm, dd) {
   return d <= maxByMonth[m - 1];
 }
 
+function isValidEventFolderMonthDay(mm, dd) {
+  if (String(mm) === "00" && String(dd) === "00") return true;
+  return isValidMonthDay(mm, dd);
+}
+
 function pad2(val) {
   return String(val).padStart(2, "0");
 }
@@ -819,7 +824,7 @@ export function humanizeEventTitle(raw) {
 export function isCanonicalEventFolderName(name) {
   const s = String(name || "").trim();
   if (EVENT_CANONICAL_SINGLE_RE.test(s)) {
-    return isValidMonthDay(s.slice(5, 7), s.slice(8, 10));
+    return isValidEventFolderMonthDay(s.slice(5, 7), s.slice(8, 10));
   }
   if (EVENT_CANONICAL_RANGE_RE.test(s)) {
     return (
@@ -887,11 +892,13 @@ export function parseEventFolderName(folderName, yearStr = "") {
     }
     m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})_(.+)$/);
     const [, fy, sm, sd, slug] = m;
+    const isGenericYearBucket = sm === "00" && sd === "00";
     return {
       ...base,
       category: "canonical",
       autoTransferable: false,
       needsRename: false,
+      isGenericYearBucket,
       startMonth: sm,
       startDay: sd,
       endMonth: sm,
@@ -903,11 +910,13 @@ export function parseEventFolderName(folderName, yearStr = "") {
       suggestedTitle: humanizeEventTitle(slug),
       suggestedFolderName: currentName,
       eventId: currentName,
-      note: "Matches canonical format",
+      note: isGenericYearBucket
+        ? "Matches canonical generic year-bucket format (YYYY-00-00)"
+        : "Matches canonical format",
     };
   }
 
-  // 1b. Non-canonical YYYY-MM-DD_to_MM-DD_... or YYYY-MM-DD_... (slug cleanup)
+  // 1b. Non-canonical YYYY-MM-DD_to_MM-DD_... or YYYY-MM-DD_... (including YYYY-00-00_) slug cleanup
   if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+to[_ -]+(\d{2})-(\d{2})[_ -]+(.+)$/i)) &&
       isValidMonthDay(m[2], m[3]) && isValidMonthDay(m[4], m[5])) {
     const [, fy, sm, sd, em, ed, rest] = m;
@@ -933,7 +942,7 @@ export function parseEventFolderName(folderName, yearStr = "") {
     };
   }
 
-  if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[2], m[3])) {
+  if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidEventFolderMonthDay(m[2], m[3])) {
     const [, fy, sm, sd, rest] = m;
     const slug = slugifyEventSegment(rest) || "event";
     const suggested = `${fy}-${sm}-${sd}_${slug}`;
@@ -942,6 +951,7 @@ export function parseEventFolderName(folderName, yearStr = "") {
       category: "easy_single",
       autoTransferable: true,
       needsRename: currentName !== suggested,
+      isGenericYearBucket: sm === "00" && sd === "00",
       startMonth: sm,
       startDay: sd,
       endMonth: sm,
@@ -953,7 +963,9 @@ export function parseEventFolderName(folderName, yearStr = "") {
       suggestedTitle: humanizeEventTitle(rest),
       suggestedFolderName: suggested,
       eventId: suggested,
-      note: "Normalize slug to lowercase kebab-case",
+      note: sm === "00" && sd === "00"
+        ? "Normalize generic year-bucket slug to kebab-case"
+        : "Normalize slug to lowercase kebab-case",
     };
   }
 
@@ -1091,18 +1103,25 @@ export function parseEventFolderName(folderName, yearStr = "") {
   if ((m = currentName.match(/^(123[2-9])[_ -]+(.+)$/))) {
     const [, code, rest] = m;
     const slug = slugifyEventSegment(rest) || "misc";
-    const suggested = `${yearPrefix}01-01_to_12-31_${slug}`;
+    const suggested = `${yearPrefix}00-00_${slug}`;
     return {
       ...base,
       category: "special_yearwide",
       autoTransferable: false,
       needsRename: true,
+      isGenericYearBucket: true,
+      startMonth: "00",
+      startDay: "00",
+      endMonth: "00",
+      endDay: "00",
+      dateStart: year ? `${year}-00-00` : "",
+      dateEnd: year ? `${year}-00-00` : "",
       rawTitlePart: rest,
       suggestedSlug: slug,
       suggestedTitle: humanizeEventTitle(rest),
       suggestedFolderName: suggested,
       eventId: suggested,
-      note: `Year-wide bucket (${code}_ prefix) — confirm date range or keep in archive`,
+      note: `Year-wide bucket (${code}_ prefix) — suggest ${suggested} at beginning of year`,
     };
   }
 
@@ -1692,7 +1711,10 @@ export function buildEventFolderNameFromDates(dateStart, dateEnd, slugOrName) {
     .replace(/^\d{4}[_ -]+/, "");
   const slug = slugifyEventSegment(rawTail || slugOrName || "event") || "event";
   if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return slug;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(de) && de > ds) {
+  if (ds.endsWith("-00-00")) {
+    return `${ds}_${slug}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(de) && !de.endsWith("-00-00") && de > ds) {
     if (de.slice(0, 4) === ds.slice(0, 4)) {
       return `${ds}_to_${de.slice(5, 10)}_${slug}`;
     }
@@ -1725,7 +1747,7 @@ export function validateEventFrontmatter(meta = {}, targetFolderName = "", paren
   } else if (/[\\/\x00-\x1F\x7F]/.test(folder) || folder === "." || folder === "..") {
     push("folder", "err", "Invalid characters in folder name");
   } else if (!isCanonicalEventFolderName(folder)) {
-    push("folder", "warn", "Use YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug");
+    push("folder", "warn", "Use YYYY-MM-DD_slug, YYYY-00-00_slug, or YYYY-MM-DD_to_MM-DD_slug");
   } else if (parentYear && /^\d{4}$/.test(parentYear) && !folder.startsWith(`${parentYear}-`)) {
     push("folder", "warn", `Year prefix differs from parent folder (${parentYear})`);
   }
@@ -1741,17 +1763,17 @@ export function validateEventFrontmatter(meta = {}, targetFolderName = "", paren
   }
 
   const isoRe = /^\d{4}-\d{2}-\d{2}$/;
-  const dsValid = isoRe.test(ds) && isValidMonthDay(ds.slice(5, 7), ds.slice(8, 10));
+  const dsValid = isoRe.test(ds) && isValidEventFolderMonthDay(ds.slice(5, 7), ds.slice(8, 10));
   if (!ds) {
     push("date_start", "err", "date_start is required");
   } else if (!dsValid) {
-    push("date_start", "err", "Use YYYY-MM-DD");
+    push("date_start", "err", "Use YYYY-MM-DD (or YYYY-00-00 for generic year bucket)");
   }
 
   if (de) {
-    const deValid = isoRe.test(de) && isValidMonthDay(de.slice(5, 7), de.slice(8, 10));
+    const deValid = isoRe.test(de) && isValidEventFolderMonthDay(de.slice(5, 7), de.slice(8, 10));
     if (!deValid) {
-      push("date_end", "err", "Use YYYY-MM-DD");
+      push("date_end", "err", "Use YYYY-MM-DD (or YYYY-00-00 for generic year bucket)");
     } else if (dsValid && de < ds) {
       push("date_end", "err", "date_end cannot be before date_start");
     }
@@ -1858,4 +1880,286 @@ export function syncMarkdownHeadingTitle(body, newTitle) {
     return text.replace(/^#\s+.*$/m, `# ${title}`);
   }
   return `# ${title}\n\n${text}`;
+}
+
+// --- Multi-day Event Subfolder Schema Checker (YYYY-MM-DD_event-slug) ---
+
+/**
+ * Parse a nested subfolder inside `library/YYYY/<event>/` and check consistency
+ * against `YYYY-MM-DD_event-slug` (e.g. fixing `DD_event-slug` or `MM-DD_event-slug`).
+ */
+export function parseEventSubfolderName(subfolderName, parentEventName = "", parentYear = "") {
+  const currentName = String(subfolderName || "").trim();
+  const parentParsed = parentEventName ? parseEventFolderName(parentEventName, parentYear) : null;
+  const year =
+    /^\d{4}$/.test(String(parentYear || ""))
+      ? String(parentYear)
+      : parentParsed?.dateStart?.slice(0, 4) || "";
+
+  const base = {
+    currentName,
+    year,
+    parentEventName,
+    category: "manual", // canonical | fixable | manual
+    autoTransferable: false,
+    needsRename: true,
+    suggestedFolderName: currentName,
+    suggestedTitle: humanizeEventTitle(currentName) || currentName,
+    note: "",
+  };
+
+  if (!currentName) return base;
+
+  // 1. Already canonical YYYY-MM-DD_event-slug (or range / YYYY-00-00_)
+  if (isCanonicalEventFolderName(currentName)) {
+    return {
+      ...base,
+      category: "canonical",
+      needsRename: false,
+      suggestedFolderName: currentName,
+      note: "Matches YYYY-MM-DD_event-slug schema",
+    };
+  }
+
+  // 2. YYYY-MM-DD_... slug cleanup
+  let m;
+  if ((m = currentName.match(/^(\d{4})-(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidEventFolderMonthDay(m[2], m[3])) {
+    const slug = slugifyEventSegment(m[4]) || "day";
+    const suggested = `${m[1]}-${m[2]}-${m[3]}_${slug}`;
+    return {
+      ...base,
+      category: "fixable",
+      autoTransferable: true,
+      needsRename: currentName !== suggested,
+      suggestedFolderName: suggested,
+      suggestedTitle: humanizeEventTitle(m[4]),
+      note: "Normalize subfolder slug to kebab-case",
+    };
+  }
+
+  // 3. MM-DD_... -> YYYY-MM-DD_slug
+  if ((m = currentName.match(/^(\d{2})-(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[1], m[2])) {
+    const slug = slugifyEventSegment(m[3]) || "day";
+    const suggested = year ? `${year}-${m[1]}-${m[2]}_${slug}` : `${m[1]}-${m[2]}_${slug}`;
+    return {
+      ...base,
+      category: "fixable",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      suggestedFolderName: suggested,
+      suggestedTitle: humanizeEventTitle(m[3]),
+      note: "Prepend YYYY- for consistent subfolder schema",
+    };
+  }
+
+  // 4. MMDD_... -> YYYY-MM-DD_slug
+  if ((m = currentName.match(/^(\d{2})(\d{2})[_ -]+(.+)$/)) && isValidMonthDay(m[1], m[2])) {
+    const slug = slugifyEventSegment(m[3]) || "day";
+    const suggested = year ? `${year}-${m[1]}-${m[2]}_${slug}` : `${m[1]}-${m[2]}_${slug}`;
+    return {
+      ...base,
+      category: "fixable",
+      autoTransferable: Boolean(year),
+      needsRename: true,
+      suggestedFolderName: suggested,
+      suggestedTitle: humanizeEventTitle(m[3]),
+      note: "Convert MMDD_ prefix to YYYY-MM-DD_event-slug",
+    };
+  }
+
+  // 5. DD_event-slug inside a multi-day event (infer month from parent event range)
+  if ((m = currentName.match(/^(\d{2})[_ -]+(.+)$/))) {
+    const ddNum = Number(m[1]);
+    const rest = m[2];
+    const slug = slugifyEventSegment(rest) || "day";
+    const sm = parentParsed?.startMonth || "";
+    const sd = parentParsed?.startDay || "";
+    const em = parentParsed?.endMonth || sm;
+    const ed = parentParsed?.endDay || sd;
+    if (year && sm && sm !== "00" && ddNum >= 1 && ddNum <= 31) {
+      let chosenMonth = "";
+      let ambiguous = false;
+      if (sm === em) {
+        if (isValidMonthDay(sm, ddNum)) chosenMonth = sm;
+      } else {
+        const startNum = Number(sm);
+        const endNum = Number(em);
+        const fitsStart = isValidMonthDay(sm, ddNum) && ddNum >= Number(sd);
+        const fitsEnd = isValidMonthDay(em, ddNum) && ddNum <= Number(ed);
+        if (fitsStart && !fitsEnd) chosenMonth = sm;
+        else if (fitsEnd && !fitsStart) chosenMonth = em;
+        else if (fitsStart && fitsEnd) {
+          chosenMonth = sm;
+          ambiguous = true;
+        } else if (endNum - startNum >= 2) {
+          ambiguous = true;
+        }
+      }
+      if (chosenMonth) {
+        const suggested = `${year}-${chosenMonth}-${pad2(ddNum)}_${slug}`;
+        return {
+          ...base,
+          category: "fixable",
+          autoTransferable: !ambiguous,
+          needsRename: true,
+          suggestedFolderName: suggested,
+          suggestedTitle: humanizeEventTitle(rest),
+          note: ambiguous
+            ? `Ambiguous month across ${sm}–${em}; verify ${chosenMonth}-${pad2(ddNum)}`
+            : `Expand DD_ prefix using parent event (${year}-${chosenMonth})`,
+        };
+      }
+    }
+    return {
+      ...base,
+      category: "manual",
+      autoTransferable: false,
+      needsRename: true,
+      suggestedFolderName: year ? `${year}-MM-${pad2(ddNum)}_${slug}` : currentName,
+      suggestedTitle: humanizeEventTitle(rest),
+      note: "DD_ prefix found, but parent month could not be inferred unambiguously",
+    };
+  }
+
+  return {
+    ...base,
+    note: "No recognizable date prefix — set YYYY-MM-DD_event-slug manually",
+  };
+}
+
+/**
+ * Inspect nested subfolders inside `library/YYYY/<event>/...` for consistency with
+ * `YYYY-MM-DD_event-slug`.
+ */
+export function classifyEventSubfolders(nested = [], events = []) {
+  const eventByRelPath = new Map();
+  for (const e of events || []) {
+    if (e && e.relPath) eventByRelPath.set(String(e.relPath), e);
+  }
+  const items = [];
+  for (const n of nested || []) {
+    if (!n || !n.relPath) continue;
+    const parts = String(n.relPath).split("/");
+    if (parts.length !== 4) continue;
+    const year = /^\d{4}$/.test(parts[1]) ? parts[1] : "";
+    const parentEventName = parts[2];
+    const parentRelPath = parts.slice(0, 3).join("/");
+    const parentEvent = eventByRelPath.get(parentRelPath) || null;
+    const parsed = parseEventSubfolderName(parts[3], parentEventName, year);
+    items.push({
+      folderId: String(n.folderId || n.id || ""),
+      relPath: n.relPath,
+      parentRelPath,
+      parentEventName,
+      year,
+      currentName: parts[3],
+      totalFiles: Number(n.totalFiles ?? n.totalFileCount ?? 0),
+      depth: parts.length - 1,
+      parsed,
+      targetFolderName: parsed.suggestedFolderName,
+      title: parsed.suggestedTitle,
+    });
+  }
+  items.sort((a, b) => a.relPath.localeCompare(b.relPath, undefined, { numeric: true, sensitivity: "base" }));
+  return {
+    items,
+    summary: {
+      total: items.length,
+      canonicalCount: items.filter((i) => i.parsed.category === "canonical").length,
+      fixableCount: items.filter((i) => i.parsed.category === "fixable").length,
+      autoFixableCount: items.filter((i) => i.parsed.autoTransferable && i.targetFolderName !== i.currentName).length,
+      manualCount: items.filter((i) => i.parsed.category === "manual").length,
+    },
+  };
+}
+
+// --- World Map Cluster Year Aggregation Helpers (v1.5.1) ---
+
+/**
+ * Merge `byYear` maps from one or more cluster tuples (`cluster[5]`).
+ */
+export function summarizeClusterYears(clusters = []) {
+  const byYear = {};
+  let minYear = null;
+  let maxYear = null;
+  let total = 0;
+  for (const c of clusters || []) {
+    if (!Array.isArray(c)) continue;
+    const count = Number(c[2] || 0);
+    total += count;
+    const ym = c[5] && typeof c[5] === "object" ? c[5] : null;
+    if (!ym) continue;
+    for (const [yr, n] of Object.entries(ym)) {
+      const cnt = Number(n || 0);
+      if (cnt <= 0) continue;
+      byYear[yr] = (byYear[yr] || 0) + cnt;
+      if (/^\d{4}$/.test(yr)) {
+        const yNum = Number(yr);
+        if (minYear === null || yNum < minYear) minYear = yNum;
+        if (maxYear === null || yNum > maxYear) maxYear = yNum;
+      }
+    }
+  }
+  let label = "—";
+  if (minYear !== null && maxYear !== null) {
+    if (minYear === maxYear) label = String(minYear);
+    else if (Math.floor(minYear / 100) === Math.floor(maxYear / 100)) {
+      label = `${minYear}–${String(maxYear).slice(2)}`;
+    } else {
+      label = `${minYear}–${maxYear}`;
+    }
+  } else if (byYear.unknown) {
+    label = "?";
+  }
+  return { byYear, minYear, maxYear, label, total };
+}
+
+export function getClusterYearBreakdown(byYear = {}, limit = 12) {
+  return Object.entries(byYear || {})
+    .filter(([, count]) => Number(count) > 0)
+    .sort((a, b) => {
+      if (a[0] === "unknown") return 1;
+      if (b[0] === "unknown") return -1;
+      return b[0].localeCompare(a[0]);
+    })
+    .slice(0, limit)
+    .map(([year, count]) => ({ year, count: Number(count) }));
+}
+
+// --- RAW Import Helper Suggestions (v1.5.1) ---
+
+export function suggestImportFolderName(pile = {}, locationText = "", labelText = "") {
+  const key = String(pile.key || "").trim();
+  const baseSlug = slugifyEventSegment(labelText || pile.folderHint || locationText || "import") || "import";
+  const locSlug = slugifyEventSegment(locationText || "");
+  const fullSlug =
+    locSlug && !baseSlug.includes(locSlug) ? `${locSlug}-${baseSlug}` : baseSlug;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${key}_${fullSlug}`;
+  if (/^\d{4}-\d{2}$/.test(key)) return `${key}-01_${fullSlug}`;
+  if (/^\d{4}$/.test(key)) return `${key}-00-00_${fullSlug}`;
+  const yr = pile.year && /^\d{4}$/.test(String(pile.year)) ? String(pile.year) : "YYYY";
+  return `${yr}-00-00_${fullSlug}`;
+}
+
+export function filterAndSortImportPiles(piles = [], { year = "", status = "unimported", sortBy = "unimported_desc" } = {}) {
+  const filtered = (piles || []).filter((p) => {
+    if (!p) return false;
+    if (year && String(p.year || "") !== String(year)) return false;
+    if (status === "unimported" && Number(p.unimported || 0) <= 0) return false;
+    if (status === "imported" && Number(p.imported || 0) <= 0) return false;
+    return true;
+  });
+  filtered.sort((a, b) => {
+    if (sortBy === "total_desc") {
+      if (b.total !== a.total) return b.total - a.total;
+      return String(b.key).localeCompare(String(a.key));
+    }
+    if (sortBy === "date_desc") return String(b.key).localeCompare(String(a.key));
+    if (sortBy === "date_asc") return String(a.key).localeCompare(String(b.key));
+    // default: unimported_desc
+    if (b.unimported !== a.unimported) return b.unimported - a.unimported;
+    if (b.total !== a.total) return b.total - a.total;
+    return String(b.key).localeCompare(String(a.key));
+  });
+  return filtered;
 }

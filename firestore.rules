@@ -47,6 +47,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Private pre-aggregated RAW import helper piles & source coverage (1 Firestore read).
+    match /stats/imports {
+      allow read: if isAuthorizedUser();
+      allow write: if false;
+    }
+
     // Private pre-aggregated Event curation & catalog.json snapshot metadata (ADR-0010).
     match /stats/events {
       allow read, write: if isAuthorizedUser();

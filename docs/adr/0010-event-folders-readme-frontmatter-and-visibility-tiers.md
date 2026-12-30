@@ -16,7 +16,9 @@
 
 1. **Standardized Event Folder Schema**
    - Single-day event: `library/YYYY/YYYY-MM-DD_event-slug`
+   - Generic year-bucket collection (sorts to beginning of year, replacing `123x_`): `library/YYYY/YYYY-00-00_event-slug`
    - Multi-day event: `library/YYYY/YYYY-MM-DD_to_MM-DD_event-slug`
+   - Subfolders inside multi-day events: `library/YYYY/<event>/YYYY-MM-DD_event-slug` (full year prefix for self-describing consistency, instead of `DD_` or `MM-DD_`)
    - Slugs are lowercase ASCII kebab-case (`[a-z0-9-]`), transliterating German umlauts (`ä→ae`, `ö→oe`, `ü→ue`, `ß→ss`) and Vietnamese/Latin diacritics (`đ→d`, NFD marks stripped).
 
 2. **Per-Event `README.md` Frontmatter**

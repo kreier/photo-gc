@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.0";
+} from "./curation.js?v=1.5.1";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -109,6 +109,61 @@ export class CatalogClient {
     const snap = await this.db.collection("stats").doc("locations").get();
     this._recordReads(1);
     return snap.exists ? snap.data() : null;
+  }
+
+  async fetchImportStats() {
+    const snap = await this.db.collection("stats").doc("imports").get();
+    this._recordReads(1);
+    return snap.exists ? snap.data() : null;
+  }
+
+  async fetchGeotaggedRegionFiles({
+    minLat,
+    maxLat,
+    minLng,
+    maxLng,
+    year = "",
+    maxScan = 400,
+    cursor = null,
+    pageSize = 200,
+  } = {}) {
+    const matches = [];
+    let scanned = 0;
+    let cur = cursor;
+    let done = false;
+    while (scanned < maxScan && matches.length < 100 && !done) {
+      let query = this.db.collection("files");
+      if (year && /^\d{4}$/.test(String(year))) {
+        query = query.where("year", "==", Number(year));
+      } else {
+        query = query.where("hasGps", "==", true);
+      }
+      query = query.orderBy("takenAt", "desc").limit(pageSize);
+      if (cur) query = query.startAfter(cur);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      scanned += snap.size;
+      if (snap.empty) {
+        done = true;
+        cur = null;
+        break;
+      }
+      for (const doc of snap.docs) {
+        const d = doc.data() || {};
+        const gps = d.gps;
+        if (!gps || typeof gps.lat !== "number" || typeof gps.lng !== "number") continue;
+        if (gps.lat >= minLat && gps.lat <= maxLat && gps.lng >= minLng && gps.lng <= maxLng) {
+          matches.push({ id: doc.id, ...d });
+        }
+      }
+      if (snap.size < pageSize) {
+        done = true;
+        cur = null;
+      } else {
+        cur = snap.docs[snap.docs.length - 1];
+      }
+    }
+    return { items: matches, nextCursor: cur, scannedCount: scanned, done };
   }
 
   async analyzeLibraryCuration({ burstWindowSeconds = 3, burstMinSize = 3 } = {}) {

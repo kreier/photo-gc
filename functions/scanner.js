@@ -737,6 +737,23 @@ function aggregateStatsFromFolders({
   return doc;
 }
 
+/**
+ * Identify stale Firestore `folders/{folderId}` docs belonging to `rootId`
+ * that no longer exist in a fresh Drive traversal (`activeFolderMap`).
+ */
+function findStaleFolderIds({ existingFoldersById = {}, activeFolderMap = {}, rootId = "" }) {
+  if (!activeFolderMap || Object.keys(activeFolderMap).length === 0) return [];
+  const stale = [];
+  for (const [fid, fDoc] of Object.entries(existingFoldersById || {})) {
+    if (activeFolderMap[fid]) continue;
+    const docRoot = fDoc && fDoc.scanRootId ? String(fDoc.scanRootId) : "";
+    if (rootId && docRoot && docRoot !== String(rootId)) continue;
+    stale.push(fid);
+  }
+  stale.sort();
+  return stale;
+}
+
 function resolveTombstoneMatch(sha256, tombstonesMap) {
   if (!sha256 || !tombstonesMap) return null;
   const key = String(sha256).toLowerCase();
@@ -1283,6 +1300,7 @@ function clusterPointsForZone(points, step) {
     const rLat = Math.round(Math.round(pt.lat / step) * step * factor) / factor;
     const rLng = Math.round(Math.round(pt.lng / step) * step * factor) / factor;
     const key = `${rLat},${rLng}`;
+    const yr = pt.year && /^\d{4}$/.test(String(pt.year)) ? String(pt.year) : "unknown";
     const existing = buckets.get(key);
     if (!existing) {
       buckets.set(key, {
@@ -1291,9 +1309,11 @@ function clusterPointsForZone(points, step) {
         count: 1,
         sampleId: pt.id,
         thumbPath: pt.thumbPath || "",
+        byYear: { [yr]: 1 },
       });
     } else {
       existing.count += 1;
+      existing.byYear[yr] = (existing.byYear[yr] || 0) + 1;
       if (!existing.thumbPath && pt.thumbPath) {
         existing.sampleId = pt.id;
         existing.thumbPath = pt.thumbPath;
@@ -1301,13 +1321,20 @@ function clusterPointsForZone(points, step) {
     }
   }
   const clusters = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
-  return clusters.map((c) => [c.lat, c.lng, c.count, c.sampleId, c.thumbPath]);
+  return clusters.map((c) => {
+    const sortedYears = {};
+    for (const k of Object.keys(c.byYear).sort((a, b) => b.localeCompare(a))) {
+      sortedYears[k] = c.byYear[k];
+    }
+    return [c.lat, c.lng, c.count, c.sampleId, c.thumbPath, sortedYears];
+  });
 }
 
 /**
  * Aggregates all geotagged `present` files into compact grid clusters per zone
  * (`canonical` = LIBRARY, `staging` = RAW) guaranteed to fit in a single Firestore
  * document (`stats/locations`, 1 read for the entire world map).
+ * Tuple format (v2): `[lat, lng, count, sampleId, thumbPath, byYearObj]`.
  */
 function computeLocationClusters({ fileRecords = {}, now = new Date().toISOString() }) {
   const pointsByZone = { canonical: [], staging: [] };
@@ -1319,11 +1346,18 @@ function computeLocationClusters({ fileRecords = {}, now = new Date().toISOStrin
     const role = resolveEffectiveRootRole(rec.relPath || "", rec.rootRole || "staging");
     if (role !== "canonical" && role !== "staging") continue;
     const thumbPath = rec.thumbStatus === "ready" && rec.thumbPath ? String(rec.thumbPath) : "";
+    const takenStr = String(rec.takenAt || "");
+    const year = rec.year
+      ? String(rec.year)
+      : /^\d{4}/.test(takenStr)
+      ? takenStr.slice(0, 4)
+      : "unknown";
     pointsByZone[role].push({
       id: String(rec.driveFileId || docId),
       lat: gps.lat,
       lng: gps.lng,
       thumbPath,
+      year,
     });
   }
 
@@ -1343,7 +1377,7 @@ function computeLocationClusters({ fileRecords = {}, now = new Date().toISOStrin
       };
     }
     const candidate = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       precisionDeg: step,
       updatedAt: now,
       zones,
@@ -1360,13 +1394,266 @@ function computeLocationClusters({ fileRecords = {}, now = new Date().toISOStrin
     for (const role of ["canonical", "staging"]) {
       selected.zones[role].clusters = selected.zones[role].clusters
         .slice(0, 1800)
-        .map(([lat, lng, count, sampleId]) => [lat, lng, count, sampleId, ""]);
+        .map(([lat, lng, count, sampleId, _tp, byYear]) => [lat, lng, count, sampleId, "", byYear || {}]);
       selected.zones[role].clusterCount = selected.zones[role].clusters.length;
       selected.zones[role].truncated = true;
     }
   }
+  if (selected && Buffer.byteLength(JSON.stringify(selected), "utf8") > MAX_LOCATIONS_PAYLOAD_BYTES) {
+    for (const role of ["canonical", "staging"]) {
+      selected.zones[role].clusters = selected.zones[role].clusters.map(
+        ([lat, lng, count, sampleId]) => [lat, lng, count, sampleId, ""]
+      );
+      selected.zones[role].yearsOmitted = true;
+    }
+  }
 
   return selected;
+}
+
+const MAX_IMPORT_PAYLOAD_BYTES = 750 * 1024;
+
+function extractRawSourceName(relPath) {
+  const cleaned = String(relPath || "").replace(/^\/+|\/+$/g, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length >= 3 && parts[0].toLowerCase() === "raw") {
+    return parts[1];
+  }
+  if (parts.length === 2 && parts[0].toLowerCase() === "raw") {
+    return "(root)";
+  }
+  return parts[0] || "unknown";
+}
+
+function extractIsoDateParts(rec) {
+  const raw = String((rec && (rec.manual?.takenAt || rec.takenAt)) || "").trim();
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return { year: m[1], month: `${m[1]}-${m[2]}`, day: `${m[1]}-${m[2]}-${m[3]}` };
+  const y = rec && rec.year && /^\d{4}$/.test(String(rec.year)) ? String(rec.year) : "unknown";
+  return { year: y, month: y === "unknown" ? "unknown" : `${y}-00`, day: y === "unknown" ? "unknown" : `${y}-00-00` };
+}
+
+/**
+ * Computes 1-read `stats/imports` document summarizing `raw/<source>` files
+ * as already imported (SHA-256 present in `library/`) vs not yet imported,
+ * grouped by source, year, and date pile (day/month) so the user can import
+ * the largest event piles first.
+ */
+function computeImportPiles({
+  fileRecords = {},
+  now = new Date().toISOString(),
+  maxDayPilesPerSource = 200,
+  maxMonthPilesPerSource = 120,
+}) {
+  const canonicalShas = new Set();
+  let canonicalTotalFiles = 0;
+
+  for (const rec of Object.values(fileRecords || {})) {
+    if (!rec || rec.state !== "present") continue;
+    const role = resolveEffectiveRootRole(rec.relPath || "", rec.rootRole || "staging");
+    if (role !== "canonical") continue;
+    canonicalTotalFiles += 1;
+    const sha = typeof rec.sha256 === "string" && rec.sha256 ? rec.sha256.toLowerCase() : "";
+    if (sha) canonicalShas.add(sha);
+  }
+
+  const sourcesMap = new Map();
+  let totalRawFiles = 0;
+  let totalImported = 0;
+  let totalUnimported = 0;
+  let totalNoHash = 0;
+
+  for (const [docId, rec] of Object.entries(fileRecords || {})) {
+    if (!rec || rec.state !== "present") continue;
+    const role = resolveEffectiveRootRole(rec.relPath || "", rec.rootRole || "staging");
+    if (role !== "staging") continue;
+
+    const source = extractRawSourceName(rec.relPath || "");
+    const { year, month, day } = extractIsoDateParts(rec);
+    const sha = typeof rec.sha256 === "string" && rec.sha256 ? rec.sha256.toLowerCase() : "";
+    const hasHash = Boolean(sha);
+    const isImported = hasHash && canonicalShas.has(sha);
+    const bytes = Math.max(0, Number(rec.sizeBytes) || 0);
+    const hasGps = Boolean(
+      rec.gps &&
+        typeof rec.gps.lat === "number" &&
+        typeof rec.gps.lng === "number" &&
+        rec.gps.lat >= -90 &&
+        rec.gps.lat <= 90 &&
+        rec.gps.lng >= -180 &&
+        rec.gps.lng <= 180
+    );
+    const parts = String(rec.relPath || "").replace(/^\/+|\/+$/g, "").split("/");
+    const subHint = parts.length >= 4 ? parts[2] : "";
+
+    let src = sourcesMap.get(source);
+    if (!src) {
+      src = {
+        source,
+        isFrozenBaseline: source.toLowerCase() === "ds216",
+        totalFiles: 0,
+        importedCount: 0,
+        unimportedCount: 0,
+        noHashCount: 0,
+        totalBytes: 0,
+        unimportedBytes: 0,
+        byYear: {},
+        dayBuckets: new Map(),
+        monthBuckets: new Map(),
+      };
+      sourcesMap.set(source, src);
+    }
+
+    totalRawFiles += 1;
+    src.totalFiles += 1;
+    src.totalBytes += bytes;
+    if (!src.byYear[year]) src.byYear[year] = { total: 0, imported: 0, unimported: 0, noHash: 0 };
+    src.byYear[year].total += 1;
+
+    if (!hasHash) {
+      totalNoHash += 1;
+      src.noHashCount += 1;
+      src.byYear[year].noHash += 1;
+    } else if (isImported) {
+      totalImported += 1;
+      src.importedCount += 1;
+      src.byYear[year].imported += 1;
+    } else {
+      totalUnimported += 1;
+      src.unimportedCount += 1;
+      src.unimportedBytes += bytes;
+      src.byYear[year].unimported += 1;
+    }
+
+    const updateBucket = (map, key) => {
+      let b = map.get(key);
+      if (!b) {
+        b = {
+          key,
+          year,
+          total: 0,
+          imported: 0,
+          unimported: 0,
+          noHash: 0,
+          bytes: 0,
+          unimportedBytes: 0,
+          gpsCount: 0,
+          latSum: 0,
+          lngSum: 0,
+          sampleId: String(rec.driveFileId || docId),
+          thumbPath: rec.thumbStatus === "ready" && rec.thumbPath ? String(rec.thumbPath) : "",
+          parentId: String(rec.parentId || ""),
+          subCounts: {},
+        };
+        map.set(key, b);
+      }
+      b.total += 1;
+      b.bytes += bytes;
+      if (!hasHash) b.noHash += 1;
+      else if (isImported) b.imported += 1;
+      else {
+        b.unimported += 1;
+        b.unimportedBytes += bytes;
+      }
+      if (hasGps) {
+        b.gpsCount += 1;
+        b.latSum += rec.gps.lat;
+        b.lngSum += rec.gps.lng;
+      }
+      if (subHint) b.subCounts[subHint] = (b.subCounts[subHint] || 0) + 1;
+      if (!b.thumbPath && rec.thumbStatus === "ready" && rec.thumbPath) {
+        b.sampleId = String(rec.driveFileId || docId);
+        b.thumbPath = String(rec.thumbPath);
+      }
+    };
+
+    updateBucket(src.dayBuckets, day);
+    updateBucket(src.monthBuckets, month);
+  }
+
+  const finalizeBuckets = (map, limit) => {
+    const arr = Array.from(map.values())
+      .map((b) => {
+        let topSub = "";
+        let topSubCount = 0;
+        for (const [k, v] of Object.entries(b.subCounts)) {
+          if (v > topSubCount) {
+            topSubCount = v;
+            topSub = k;
+          }
+        }
+        return {
+          key: b.key,
+          year: b.year,
+          total: b.total,
+          imported: b.imported,
+          unimported: b.unimported,
+          noHash: b.noHash,
+          bytes: b.bytes,
+          unimportedBytes: b.unimportedBytes,
+          sampleId: b.sampleId,
+          thumbPath: b.thumbPath,
+          parentId: b.parentId,
+          folderHint: topSub,
+          centerLat: b.gpsCount ? Math.round((b.latSum / b.gpsCount) * 1000) / 1000 : null,
+          centerLng: b.gpsCount ? Math.round((b.lngSum / b.gpsCount) * 1000) / 1000 : null,
+          gpsCount: b.gpsCount,
+        };
+      })
+      .sort((a, b) => {
+        if (b.unimported !== a.unimported) return b.unimported - a.unimported;
+        if (b.total !== a.total) return b.total - a.total;
+        return b.key.localeCompare(a.key);
+      });
+    return arr.slice(0, limit);
+  };
+
+  const sources = Array.from(sourcesMap.values())
+    .map((src) => ({
+      source: src.source,
+      isFrozenBaseline: src.isFrozenBaseline,
+      totalFiles: src.totalFiles,
+      importedCount: src.importedCount,
+      unimportedCount: src.unimportedCount,
+      noHashCount: src.noHashCount,
+      totalBytes: src.totalBytes,
+      unimportedBytes: src.unimportedBytes,
+      byYear: sortKeys(src.byYear),
+      dayPileCount: src.dayBuckets.size,
+      monthPileCount: src.monthBuckets.size,
+      dayPiles: finalizeBuckets(src.dayBuckets, maxDayPilesPerSource),
+      monthPiles: finalizeBuckets(src.monthBuckets, maxMonthPilesPerSource),
+    }))
+    .sort((a, b) => {
+      if (b.unimportedCount !== a.unimportedCount) return b.unimportedCount - a.unimportedCount;
+      return b.totalFiles - a.totalFiles;
+    });
+
+  let result = {
+    schemaVersion: 1,
+    updatedAt: now,
+    canonicalTotalFiles,
+    canonicalUniqueSha: canonicalShas.size,
+    totalRawFiles,
+    totalImported,
+    totalUnimported,
+    totalNoHash,
+    sources,
+  };
+
+  // Ensure the document stays safely below Firestore's 1 MiB limit.
+  const caps = [120, 60, 25];
+  for (const cap of caps) {
+    if (Buffer.byteLength(JSON.stringify(result), "utf8") <= MAX_IMPORT_PAYLOAD_BYTES) break;
+    result.sources = result.sources.map((s) => ({
+      ...s,
+      dayPiles: s.dayPiles.slice(0, cap),
+      monthPiles: s.monthPiles.slice(0, Math.min(cap, s.monthPiles.length)),
+      truncated: true,
+    }));
+  }
+
+  return result;
 }
 
 function shouldRunScheduledMetadataScan({
@@ -1552,6 +1839,8 @@ module.exports = {
   computeDuplicateGroups,
   computeZoneStatsAndOverlap,
   computeLocationClusters,
+  computeImportPiles,
+  findStaleFolderIds,
   computeFullPublicStats,
   computeFolderFingerprint,
   buildFolderDirectSummary,

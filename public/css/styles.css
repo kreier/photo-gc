@@ -1088,6 +1088,89 @@ pre.json-box {
   border-radius: 6px;
 }
 
+.map-cluster-bubble.is-years,
+.map-thumb-pin.is-years {
+  width: auto;
+  min-width: 56px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+
+.map-cluster-count.is-years {
+  font-size: 0.66rem;
+  white-space: nowrap;
+}
+
+.map-year-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-top: 0.35rem;
+}
+
+.map-year-chip {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.14rem 0.45rem;
+  font-size: 0.7rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.map-year-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.region-photo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.25rem 0.55rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.region-photo-chip:hover {
+  border-color: var(--accent);
+}
+
+.import-source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 0.65rem;
+}
+
+.import-source-card {
+  text-align: left;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 0.85rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.import-source-card:hover {
+  border-color: var(--accent);
+}
+
+.import-source-card.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
 .preview-iframe {
   width: 100%;
   height: 290px;
