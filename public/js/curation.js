@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.8";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v41";
+export const APP_VERSION = "1.5.9";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v42";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2204,13 +2204,35 @@ export function getClusterYearBreakdown(byYear = {}, limit = 12) {
 
 // --- RAW Import Helper Suggestions (v1.5.1) ---
 
+const GENERIC_SOURCE_SLUGS = new Set([
+  "raw", "icloud", "s24", "scloud", "ds216", "library", "import", "imported", "dcim", "camera", "photos", "pictures", "misc",
+]);
+
 export function suggestImportFolderName(pile = {}, locationText = "", labelText = "") {
   const key = String(pile.key || "").trim();
-  const clueFallback = Array.isArray(pile.clues) && pile.clues.length ? pile.clues[0] : "";
-  const baseSlug = slugifyEventSegment(labelText || pile.folderHint || clueFallback || locationText || "import") || "import";
+  const folderHint = String(pile.folderHint || "").trim();
+  const hintSlug = slugifyEventSegment(folderHint);
+  const cleanHint = hintSlug && !GENERIC_SOURCE_SLUGS.has(hintSlug) ? folderHint : "";
+  const clueFallback = Array.isArray(pile.clues)
+    ? pile.clues.find((c) => c && !GENERIC_SOURCE_SLUGS.has(slugifyEventSegment(c))) || ""
+    : "";
   const locSlug = slugifyEventSegment(locationText || "");
-  const fullSlug =
-    locSlug && !baseSlug.includes(locSlug) ? `${locSlug}-${baseSlug}` : baseSlug;
+  const labelSlug = slugifyEventSegment(labelText || "");
+  let fullSlug = "";
+  if (labelSlug) {
+    fullSlug = locSlug && !labelSlug.includes(locSlug) ? `${locSlug}-${labelSlug}` : labelSlug;
+  } else if (locSlug && cleanHint) {
+    const chSlug = slugifyEventSegment(cleanHint);
+    fullSlug = chSlug.includes(locSlug) ? chSlug : `${locSlug}-${chSlug}`;
+  } else if (locSlug) {
+    fullSlug = locSlug;
+  } else if (cleanHint) {
+    fullSlug = slugifyEventSegment(cleanHint);
+  } else if (clueFallback) {
+    fullSlug = slugifyEventSegment(clueFallback);
+  } else {
+    fullSlug = "event";
+  }
   if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${key}_${fullSlug}`;
   if (/^\d{4}-\d{2}$/.test(key)) return `${key}-01_${fullSlug}`;
   if (/^\d{4}$/.test(key)) return `${key}-00-00_${fullSlug}`;

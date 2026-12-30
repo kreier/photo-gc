@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.8";
+import { CatalogClient } from "./catalog.js?v=1.5.9";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -46,8 +46,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.8";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.8";
+} from "./curation.js?v=1.5.9";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.9";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -401,6 +401,8 @@ document.addEventListener("DOMContentLoaded", () => {
       sortBy: "unimported_desc", // "unimported_desc" | "total_desc" | "date_desc" | "date_asc"
       dateQuality: "dated", // "dated" | "all" | "fallback"
       extFilter: "all", // "all" | "no_video" | "heic_raw" | "jpg_only"
+      fileCreateConfig: { enabled: false, mode: "owner_oauth_or_gas", updatedAt: null, updatedBy: null },
+      fileCreateLoaded: false,
     },
     duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
@@ -5205,11 +5207,459 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  function openImportPileStudio(sourceName, piles = [], startIndex = 0) {
+    if (!piles.length) return;
+    let idx = Math.max(0, Math.min(startIndex, piles.length - 1));
+    let impMap = null;
+    let impPin = null;
+    let stepToken = 0;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "ev-modal-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    document.body.appendChild(backdrop);
+
+    const destroyMap = () => {
+      if (impMap) {
+        try { impMap.remove(); } catch (_e) {}
+        impMap = null;
+        impPin = null;
+      }
+    };
+    const closeModal = () => {
+      stepToken += 1;
+      document.removeEventListener("keydown", onKey);
+      destroyMap();
+      backdrop.remove();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); closeModal(); return; }
+      const tag = ev.target?.tagName?.toLowerCase() || "";
+      if (tag === "input" || tag === "textarea") return;
+      if (ev.key.toLowerCase() === "s" || ev.key === "ArrowRight") {
+        if (idx < piles.length - 1) { idx += 1; renderStep(); }
+      } else if (ev.key === "ArrowLeft") {
+        if (idx > 0) { idx -= 1; renderStep(); }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+
+    const renderStep = () => {
+      destroyMap();
+      const myToken = ++stepToken;
+      const pile = piles[idx];
+      const fileCreateEnabled = Boolean(state.importView.fileCreateConfig?.enabled);
+      const initialFolder = suggestImportFolderName(pile, "", "");
+      const initialTitle =
+        pile.key && /^\d{4}-\d{2}-\d{2}$/.test(pile.key)
+          ? `Event ${pile.key}`
+          : `Import ${pile.key}`;
+      const isDateFull = /^\d{4}-\d{2}-\d{2}$/.test(String(pile.key || ""));
+      const dStart = isDateFull
+        ? pile.key
+        : /^\d{4}-\d{2}$/.test(String(pile.key || ""))
+        ? `${pile.key}-01`
+        : `${pile.year || "2026"}-00-00`;
+      let userEditedFolder = false;
+      let userEditedTitle = false;
+      let activeGpsPoints = [];
+      let selectedAnchor =
+        pile.centerLat !== null && pile.centerLng !== null
+          ? { lat: Number(pile.centerLat), lng: Number(pile.centerLng) }
+          : null;
+
+      const extBadges = pile.extCounts
+        ? Object.entries(pile.extCounts)
+            .map(([k, v]) => `<span class="badge muted">${Number(v).toLocaleString()} ${esc(k)}</span>`)
+            .join(" ")
+        : "";
+      const clueBadges = Array.isArray(pile.clues)
+        ? pile.clues.map((c) => `<span class="badge info">clue: ${esc(c)}</span>`).join(" ")
+        : "";
+
+      backdrop.innerHTML = `
+        <div class="ev-modal geo-studio-modal">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.6rem;min-width:0;flex-wrap:wrap;">
+              <strong style="font-size:0.98rem;">Import Studio</strong>
+              <span class="badge info">${idx + 1} / ${piles.length}</span>
+              <span class="mono muted" style="font-size:0.8rem;">raw/${esc(sourceName)} · ${esc(pile.key)}</span>
+              <span class="badge warn">${Number(pile.unimported || 0).toLocaleString()} unimported</span>
+            </div>
+            <button id="impClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+          </div>
+          <div class="ev-modal-body" style="padding:0.85rem;">
+            <div class="geo-studio-grid">
+              <div style="display:flex;flex-direction:column;gap:0.65rem;min-width:0;">
+                <div class="panel" style="margin:0;padding:0.65rem;">
+                  <div class="chip-row">${extBadges}${clueBadges}</div>
+                  <div class="muted" style="font-size:0.76rem;margin-top:0.3rem;">
+                    ${Number(pile.total || 0).toLocaleString()} total · ${Number(pile.imported || 0).toLocaleString()} already in Library · ${esc(formatBytes(pile.unimportedBytes || pile.bytes || 0))}
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label for="impTargetFolder" style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>Target Library Folder</span>
+                    <span class="mono muted" style="font-size:0.7rem;">library/${esc(pile.year || "YYYY")}/</span>
+                  </label>
+                  <input id="impTargetFolder" type="text" class="mono" value="${esc(initialFolder)}" />
+                  <div id="impFolderVal" class="ev-val-msg"></div>
+                </div>
+
+                <div class="form-field">
+                  <label for="impTitle">Event Title</label>
+                  <input id="impTitle" type="text" value="${esc(initialTitle)}" />
+                </div>
+
+                <div class="form-field">
+                  <label for="impSearch">Search Place (OpenStreetMap)</label>
+                  <div style="display:flex;gap:0.35rem;">
+                    <input id="impSearch" type="search" placeholder="Search city or landmark…" style="flex:1;" />
+                    <button id="impSearchBtn" type="button" class="secondary icon-btn">Search</button>
+                  </div>
+                  <div id="impSearchResults" class="geo-search-results"></div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="impLocation">Location</label>
+                    <input id="impLocation" type="text" placeholder="Auto-filled from GPS" />
+                  </div>
+                  <div class="form-field">
+                    <label for="impGeo" style="display:flex;justify-content:space-between;align-items:center;">
+                      <span>GPS</span>
+                      <button id="impUseCentroid" type="button" class="secondary icon-btn" style="padding:0.06rem 0.35rem;font-size:0.68rem;" disabled>Centroid</button>
+                    </label>
+                    <input id="impGeo" type="text" class="mono" placeholder="lat, lng or GMaps URL" value="${selectedAnchor ? `${selectedAnchor.lat.toFixed(5)}, ${selectedAnchor.lng.toFixed(5)}` : ""}" />
+                  </div>
+                </div>
+
+                <div class="panel" style="margin:0;padding:0.55rem 0.65rem;font-size:0.78rem;display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;">
+                  <label style="display:inline-flex;gap:0.3rem;align-items:center;cursor:pointer;">
+                    <input id="impExcludeVideos" type="checkbox" checked /> Skip videos
+                  </label>
+                  <label style="display:inline-flex;gap:0.3rem;align-items:center;cursor:pointer;">
+                    <input type="radio" name="impActionMode" value="copy" checked /> Copy (keep in raw/)
+                  </label>
+                  <label style="display:inline-flex;gap:0.3rem;align-items:center;cursor:pointer;">
+                    <input type="radio" name="impActionMode" value="move" /> Move (0 quota)
+                  </label>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.25rem;font-size:0.76rem;">README.md Preview</div>
+                  <pre id="impReadmePreview" class="event-readme-preview" style="min-height:130px;max-height:180px;"></pre>
+                </div>
+                <div id="impSaveMsg" class="muted" style="font-size:0.78rem;"></div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:0.65rem;min-width:0;">
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.3rem;">
+                    <span>Pile Preview (up to 8 photos)</span>
+                    <span id="impPreviewMeta" class="muted" style="font-size:0.76rem;">Scanning raw/${esc(sourceName)}…</span>
+                  </div>
+                  <div id="impPreviewStrip" class="rm-preview-strip" style="grid-template-columns:repeat(auto-fill, minmax(110px, 1fr));"></div>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.3rem;">
+                    <span>Location Map (click map to pin &amp; suggest folder name)</span>
+                    <span id="impGpsSpread" class="badge muted">Loading GPS…</span>
+                  </div>
+                  <div id="impMapBox" class="geo-studio-map" style="height:min(50vh, 460px);"></div>
+                </div>
+
+                ${
+                  !fileCreateEnabled
+                    ? `<div class="banner warn" style="margin:0;font-size:0.78rem;">File Creation is <strong>OFF</strong> — saving stores this import plan in Firestore for Stage 2 execution (folder creation + README.md + copy/move).</div>`
+                    : `<div class="banner ok" style="margin:0;font-size:0.78rem;">File Creation is <strong>ON</strong> (<code>syncState/file_create</code>) — plan queued for owner OAuth2 / Apps Script executor.</div>`
+                }
+              </div>
+            </div>
+          </div>
+          <div class="ev-modal-footer">
+            <div style="display:flex;gap:0.45rem;align-items:center;">
+              <button id="impPrev" type="button" class="secondary" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
+              <span class="muted" style="font-size:0.78rem;">Auto reverse-geocodes GPS centroid to name folder</span>
+            </div>
+            <div style="display:flex;gap:0.45rem;">
+              <button id="impSkip" type="button" class="secondary">Skip (S)</button>
+              <button id="impSaveNext" type="button">${idx < piles.length - 1 ? "Save Import Plan → Next" : "Save Import Plan &amp; Close"}</button>
+            </div>
+          </div>
+        </div>`;
+
+      const folderInp = document.getElementById("impTargetFolder");
+      const folderVal = document.getElementById("impFolderVal");
+      const titleInp = document.getElementById("impTitle");
+      const locInp = document.getElementById("impLocation");
+      const geoInp = document.getElementById("impGeo");
+      const searchInp = document.getElementById("impSearch");
+      const searchRes = document.getElementById("impSearchResults");
+      const centroidBtn = document.getElementById("impUseCentroid");
+      const readmePre = document.getElementById("impReadmePreview");
+      const saveMsg = document.getElementById("impSaveMsg");
+
+      const refreshPreview = () => {
+        const fName = (folderInp?.value || "").trim();
+        const isCanon = isCanonicalEventFolderName(fName);
+        if (folderVal) {
+          folderVal.className = `ev-val-msg ${isCanon ? "ok" : "warn"}`;
+          folderVal.textContent = isCanon ? "✓ Valid canonical folder name" : "⚠ Expected YYYY-MM-DD_event-slug";
+        }
+        const meta = {
+          id: fName || initialFolder,
+          title: (titleInp?.value || "").trim() || initialTitle,
+          date_start: dStart,
+          date_end: dStart,
+          location: (locInp?.value || "").trim(),
+          geo: (geoInp?.value || "").trim(),
+          people: [],
+          tags: ["imported", `source:${sourceName}`],
+          cover: "",
+          visibility: "private",
+        };
+        if (readmePre) readmePre.textContent = formatEventReadme(meta, `# ${meta.title}`);
+      };
+
+      const reverseLookup = async (lat, lng) => {
+        try {
+          const resp = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}`,
+            { headers: { Accept: "application/json" } }
+          );
+          if (!resp.ok) return { label: "", slugHint: "" };
+          const data = await resp.json();
+          const a = data.address || {};
+          const city = a.city || a.town || a.village || a.suburb || a.county || "";
+          const country = a.country || "";
+          const landmark = a.tourism || a.amenity || a.attraction || a.park || a.neighbourhood || "";
+          return {
+            label: [city, country].filter(Boolean).join(", ") || data.display_name || "",
+            slugHint: landmark && city ? `${city} ${landmark}` : city || country || "",
+          };
+        } catch (_e) {
+          return { label: "", slugHint: "" };
+        }
+      };
+
+      const applyLocationSuggestion = (label, slugHint) => {
+        if (locInp && label) locInp.value = label;
+        const proposedSlug = slugHint || label;
+        if (!userEditedFolder && folderInp && proposedSlug) {
+          folderInp.value = suggestImportFolderName(pile, proposedSlug, "");
+        }
+        if (!userEditedTitle && titleInp && proposedSlug) {
+          titleInp.value = proposedSlug;
+        }
+        refreshPreview();
+      };
+
+      const setPin = async (lat, lng, { lookup = false, zoom = null } = {}) => {
+        const latF = Number(lat).toFixed(5);
+        const lngF = Number(lng).toFixed(5);
+        selectedAnchor = { lat: Number(latF), lng: Number(lngF) };
+        if (geoInp) geoInp.value = `${latF}, ${lngF}`;
+        if (impMap && typeof L !== "undefined") {
+          if (impPin) impPin.setLatLng([Number(latF), Number(lngF)]);
+          else impPin = L.marker([Number(latF), Number(lngF)]).addTo(impMap);
+          if (zoom) impMap.setView([Number(latF), Number(lngF)], zoom);
+        }
+        refreshPreview();
+        if (lookup) {
+          const place = await reverseLookup(lat, lng);
+          if (myToken === stepToken && place.label) {
+            applyLocationSuggestion(place.label, place.slugHint);
+          }
+        }
+      };
+
+      const mapBox = document.getElementById("impMapBox");
+      if (mapBox && typeof L !== "undefined") {
+        impMap = L.map(mapBox, { zoomControl: true }).setView(
+          selectedAnchor ? [selectedAnchor.lat, selectedAnchor.lng] : [20, 10],
+          selectedAnchor ? 12 : 2
+        );
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          attribution: "&copy; OpenStreetMap contributors",
+        }).addTo(impMap);
+        if (selectedAnchor) impPin = L.marker([selectedAnchor.lat, selectedAnchor.lng]).addTo(impMap);
+        impMap.on("click", (ev) => setPin(ev.latlng.lat, ev.latlng.lng, { lookup: true }));
+        setTimeout(() => { if (impMap) impMap.invalidateSize(); }, 80);
+      }
+
+      folderInp?.addEventListener("input", () => { userEditedFolder = true; refreshPreview(); });
+      titleInp?.addEventListener("input", () => { userEditedTitle = true; refreshPreview(); });
+      locInp?.addEventListener("input", refreshPreview);
+      geoInp?.addEventListener("input", () => {
+        const p = parseGoogleMapsInput(geoInp.value);
+        if (p.valid && !p.empty && p.source !== "coords") {
+          setPin(p.lat, p.lng, { lookup: true, zoom: 13 });
+        } else {
+          refreshPreview();
+        }
+      });
+
+      document.getElementById("impClose")?.addEventListener("click", closeModal);
+      document.getElementById("impPrev")?.addEventListener("click", () => { if (idx > 0) { idx -= 1; renderStep(); } });
+      document.getElementById("impSkip")?.addEventListener("click", () => { if (idx < piles.length - 1) { idx += 1; renderStep(); } else closeModal(); });
+
+      document.getElementById("impSearchBtn")?.addEventListener("click", async () => {
+        const q = (searchInp?.value || "").trim();
+        if (!q || !searchRes) return;
+        searchRes.innerHTML = `<div class="muted" style="font-size:0.74rem;">Searching…</div>`;
+        try {
+          const resp = await fetch(
+            `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(q)}`,
+            { headers: { Accept: "application/json" } }
+          );
+          const list = resp.ok ? await resp.json() : [];
+          if (myToken !== stepToken) return;
+          searchRes.innerHTML = (list || [])
+            .map((r, i) => `<button type="button" class="geo-search-item" data-imp-res="${i}"><strong>${esc(r.name || (r.display_name || "").split(",")[0])}</strong><span class="muted" style="font-size:0.7rem;">${esc(r.display_name || "")}</span></button>`)
+            .join("") || `<div class="muted" style="font-size:0.74rem;">No results.</div>`;
+          searchRes.querySelectorAll("[data-imp-res]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const r = list[Number(b.dataset.impRes)];
+              if (!r) return;
+              const shortName = String(r.name || (r.display_name || "").split(",")[0]).trim();
+              setPin(Number(r.lat), Number(r.lon), { lookup: false, zoom: 13 });
+              applyLocationSuggestion(r.display_name || shortName, shortName);
+              searchRes.innerHTML = "";
+            });
+          });
+        } catch (_e) {
+          if (myToken === stepToken) searchRes.innerHTML = `<div class="muted" style="font-size:0.74rem;">Search failed.</div>`;
+        }
+      });
+
+      centroidBtn?.addEventListener("click", () => {
+        const sum = summarizeGeotaggedPoints(activeGpsPoints, null);
+        if (sum.centroid) setPin(sum.centroid.lat, sum.centroid.lng, { lookup: true, zoom: 13 });
+      });
+
+      document.getElementById("impSaveNext")?.addEventListener("click", async () => {
+        const targetFolderName = (folderInp?.value || "").trim();
+        if (!targetFolderName) return;
+        const mode = backdrop.querySelector(`input[name="impActionMode"]:checked`)?.value || "copy";
+        const excludeVideos = Boolean(document.getElementById("impExcludeVideos")?.checked);
+        const planId = `import_${slugifyEventSegment(sourceName)}_${slugifyEventSegment(pile.key)}`;
+        try {
+          await catalog.saveImportPlan(planId, {
+            source: sourceName,
+            dateKey: pile.key,
+            year: pile.year,
+            targetFolderName,
+            targetRelPath: `library/${pile.year || dStart.slice(0, 4)}/${targetFolderName}`,
+            title: (titleInp?.value || "").trim() || initialTitle,
+            date_start: dStart,
+            date_end: dStart,
+            location: (locInp?.value || "").trim(),
+            geo: (geoInp?.value || "").trim(),
+            excludeVideos,
+            actionMode: mode,
+            unimportedCount: Number(pile.unimported || 0),
+            requestedBy: auth.currentUser?.email || null,
+          });
+          if (saveMsg) saveMsg.textContent = `Saved import plan: ${planId}`;
+          if (idx < piles.length - 1) { idx += 1; renderStep(); }
+          else closeModal();
+        } catch (err) {
+          if (saveMsg) saveMsg.textContent = `Save failed: ${err.message}`;
+        }
+      });
+
+      refreshPreview();
+
+      // If we already have a centroid from stats/imports, auto reverse-geocode immediately!
+      if (selectedAnchor) {
+        reverseLookup(selectedAnchor.lat, selectedAnchor.lng).then((place) => {
+          if (myToken === stepToken && place.label) {
+            applyLocationSuggestion(place.label, place.slugHint);
+          }
+        });
+      }
+
+      // Fetch real preview photos + GPS markers from Firestore
+      catalog
+        .fetchImportPilePreview({ source: sourceName, dateKey: pile.key, year: pile.year })
+        .then(({ previewFiles, gpsFiles, matchedCount, scannedCount }) => {
+          if (myToken !== stepToken) return;
+          const metaEl = document.getElementById("impPreviewMeta");
+          if (metaEl) metaEl.textContent = `${previewFiles.length} shown (${matchedCount} matched of ${scannedCount.toLocaleString()} scanned)`;
+          const strip = document.getElementById("impPreviewStrip");
+          if (strip) {
+            strip.innerHTML = previewFiles.length
+              ? previewFiles
+                  .map((f) => {
+                    const fid = f.driveFileId || f.id;
+                    const ph =
+                      f.thumbStatus === "ready" && f.thumbPath
+                        ? `<span data-thumb-path="${esc(f.thumbPath)}">…</span>`
+                        : `<span class="mono muted" style="font-size:0.65rem;">${esc((f.ext || "img").toUpperCase())}</span>`;
+                    return `<button type="button" class="rm-preview-tile" data-imp-open-file="${esc(fid)}" title="${esc(f.name || fid)}">${ph}</button>`;
+                  })
+                  .join("")
+              : `<div class="muted" style="font-size:0.76rem;padding:0.4rem 0;">No preview files found in first scanned slice.</div>`;
+            hydrateThumbPlaceholders(strip);
+            strip.querySelectorAll("[data-imp-open-file]").forEach((b) => {
+              b.addEventListener("click", () =>
+                lightbox.open(previewFiles, previewFiles.findIndex((x) => (x.driveFileId || x.id) === b.dataset.impOpenFile))
+              );
+            });
+          }
+          activeGpsPoints = gpsFiles.map((f) => ({ name: f.name || f.id, lat: Number(f.gps.lat), lng: Number(f.gps.lng) }));
+          const spreadEl = document.getElementById("impGpsSpread");
+          if (activeGpsPoints.length) {
+            const sum = summarizeGeotaggedPoints(activeGpsPoints, null);
+            if (spreadEl) {
+              spreadEl.className = "badge ok";
+              spreadEl.textContent = `${sum.count} GPS · spread ${formatDistance(sum.maxSpreadKm)}`;
+            }
+            if (centroidBtn) centroidBtn.disabled = false;
+            if (impMap && typeof L !== "undefined") {
+              const b = [];
+              for (const p of activeGpsPoints) {
+                const cm = L.circleMarker([p.lat, p.lng], { radius: 6, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.8 }).addTo(impMap);
+                cm.bindTooltip(esc(p.name));
+                cm.on("click", () => setPin(p.lat, p.lng, { lookup: true, zoom: 14 }));
+                b.push([p.lat, p.lng]);
+              }
+              if (b.length === 1) impMap.setView(b[0], 13);
+              else impMap.fitBounds(b, { padding: [32, 32], maxZoom: 14 });
+            }
+            if (!selectedAnchor && sum.centroid) {
+              setPin(sum.centroid.lat, sum.centroid.lng, { lookup: true });
+            }
+          } else if (spreadEl) {
+            spreadEl.className = "badge muted";
+            spreadEl.textContent = "No GPS in preview";
+          }
+        })
+        .catch(() => {
+          const metaEl = document.getElementById("impPreviewMeta");
+          if (metaEl && myToken === stepToken) metaEl.textContent = "Preview failed";
+        });
+    };
+
+    renderStep();
+  }
+
   async function renderImportHelperInto(container) {
     container.innerHTML = `<p class="muted">Loading RAW import helper summary…</p>`;
-    if (!state.importsDoc) {
-      state.importsDoc = await catalog.fetchImportStats().catch(() => null);
-    }
+    const [impDoc, fcCfg] = await Promise.all([
+      state.importsDoc ? Promise.resolve(state.importsDoc) : catalog.fetchImportStats().catch(() => null),
+      state.importView.fileCreateLoaded
+        ? Promise.resolve(state.importView.fileCreateConfig)
+        : catalog.fetchFileCreateConfig().catch(() => ({ enabled: false, mode: "owner_oauth_or_gas" })),
+    ]);
+    state.importsDoc = impDoc;
+    state.importView.fileCreateConfig = fcCfg;
+    state.importView.fileCreateLoaded = true;
     const doc = state.importsDoc;
     if (!doc || !Array.isArray(doc.sources) || !doc.sources.length) {
       container.innerHTML = `
@@ -5308,7 +5758,22 @@ document.addEventListener("DOMContentLoaded", () => {
         })
         .join("");
 
+      const fcEnabled = Boolean(iv.fileCreateConfig?.enabled);
       container.innerHTML = `
+        <div class="edit-mode-bar${fcEnabled ? " enabled" : ""}" style="margin-bottom:0.75rem;">
+          <label class="switch-toggle" for="impFileCreateToggle">
+            <input id="impFileCreateToggle" type="checkbox" ${fcEnabled ? "checked" : ""} />
+            <span>File Creation Mode (Import Execution): ${fcEnabled ? `<span class="badge warn">ON — Ready for Stage 2</span>` : `<span class="badge muted">OFF — Planning only</span>`}</span>
+          </label>
+          <span class="muted" style="font-size:0.78rem;">
+            ${
+              fcEnabled
+                ? `Enabled in <code>syncState/file_create</code>. Import plans queue folder creation, <code>README.md</code>, and copy/move for the Drive owner OAuth2 / Apps Script executor (Service Account has 0 GB personal Drive quota).`
+                : `Read-only planning mode. Enable deliberately when you are ready to create new event folders, <code>README.md</code> files, and copy/move photos from <code>raw/</code> into <code>library/</code>.`
+            }
+          </span>
+        </div>
+
         <div class="stats-meta" style="margin-bottom:0.75rem;">
           <span class="muted">
             <strong>LIBRARY baseline:</strong> ${Number(doc.canonicalTotalFiles || 0).toLocaleString()} files (${Number(doc.canonicalUniqueSha || 0).toLocaleString()} unique SHA-256) ·
@@ -5316,7 +5781,10 @@ document.addEventListener("DOMContentLoaded", () => {
             (<span class="badge ok">${Number(doc.totalImported || 0).toLocaleString()} imported</span>
             <span class="badge warn">${Number(doc.totalUnimported || 0).toLocaleString()} not yet imported</span>)
           </span>
-          <button type="button" class="secondary icon-btn" id="btnRefreshImportStats">Rebuild Import Stats</button>
+          <div class="chip-row">
+            <button type="button" class="icon-btn" id="btnOpenImportStudio" ${piles.length ? "" : "disabled"}>Review &amp; Import (${piles.length})</button>
+            <button type="button" class="secondary icon-btn" id="btnRefreshImportStats">Rebuild Import Stats</button>
+          </div>
         </div>
 
         <div class="import-source-grid">${srcCards}</div>
@@ -5427,15 +5895,36 @@ document.addEventListener("DOMContentLoaded", () => {
           } catch (_e) {}
         });
       });
+      container.querySelector("#impFileCreateToggle")?.addEventListener("change", async (e) => {
+        const nextEnabled = Boolean(e.target.checked);
+        if (nextEnabled) {
+          const ok = window.confirm(
+            "Activate File Creation Mode?\n\n" +
+              "• Persisted server-side in syncState/file_create.enabled.\n" +
+              "• Marks saved Import Plans ready for creating library/YYYY/... folders, README.md files, and copying/moving photos.\n" +
+              "• Execution requires the Drive owner (kreier.sync@gmail.com OAuth2 or Apps Script) — the Service Account still has 0 GB personal Drive quota."
+          );
+          if (!ok) {
+            e.target.checked = false;
+            return;
+          }
+        }
+        try {
+          iv.fileCreateConfig = await catalog.setFileCreateMode(nextEnabled, auth.currentUser?.email || null);
+          drawImportView();
+        } catch (err) {
+          e.target.checked = !nextEnabled;
+          const msg = container.querySelector("#importActionMsg");
+          if (msg) msg.textContent = `Could not toggle File Creation Mode: ${err.message}`;
+        }
+      });
+      container.querySelector("#btnOpenImportStudio")?.addEventListener("click", () => {
+        if (piles.length) openImportPileStudio(activeSrc.source, piles, 0);
+      });
       container.querySelectorAll("[data-open-import-folder]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          state.activeZone = "staging";
-          state.files.filterParent = btn.dataset.openImportFolder;
-          state.files.filterYear = "";
-          state.files.filterCuration = "";
-          state.files.filterRole = "";
-          state.files.filterState = "all";
-          switchTab("library");
+          const rowIdx = Number(btn.closest("tr")?.dataset?.pileIdx || 0);
+          openImportPileStudio(activeSrc.source, piles, rowIdx);
         });
       });
     };

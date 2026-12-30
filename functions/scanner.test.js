@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v41");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v42");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1199,4 +1199,6 @@ test("v1.5.8: Import Helper separates EXIF/filename dates from upload-date fallb
   const heicOnly = mod.filterAndSortImportPiles(ic.dayPiles, { dateQuality: "dated", extFilter: "heic_raw", status: "unimported" });
   assert.equal(heicOnly.length, 1);
   assert.equal(heicOnly[0].key, "2025-07-14");
+  assert.equal(mod.suggestImportFolderName({ key: "2018-02-21", folderHint: "iCloud", clues: [] }, "", ""), "2018-02-21_event");
+  assert.equal(mod.suggestImportFolderName({ key: "2018-02-21", folderHint: "iCloud", clues: [] }, "Singapore", ""), "2018-02-21_singapore");
 });

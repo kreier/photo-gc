@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.9] - 2026-12-30
+
+### Added
+- **Full-screen `Import Studio` Modal (`Review → Import from RAW`)** (`public/js/app.js`, `public/js/catalog.js`, `public/js/curation.js`):
+  - Replaced the plain folder jump on **Open** and added **`Review & Import (N)`** to open a 2-column Studio modal with up to **8 preview photos** (`fetchImportPilePreview` with Lightbox zoom), an interactive **dark-mode Leaflet map** plotting pile GPS pins + **`Use centroid`**, **Nominatim place search**, Google Maps URL paste, **Skip videos**, **Copy vs Move** option, live **`README.md` preview**, and **Save Import Plan → Next** (saved to `events/import_<source>_<date>`).
+  - **Auto reverse-geocoding:** Automatically resolves the pile's GPS centroid into a readable location and updates the proposed canonical folder name (e.g. `2018-02-21_singapore`).
+- **`Activate File Creation` toggle (`syncState/file_create`)** (`public/js/catalog.js`, `public/js/app.js`):
+  - Mirrors **Drive Edit Mode** in **Events**: **OFF** by default (planning only), explicit confirmation prompt before activating, server-persisted in `syncState/file_create.enabled` ready for Stage 2 owner OAuth2 / Apps Script execution.
+- **No more `_import` fallback names** (`public/js/curation.js`):
+  - Updated `suggestImportFolderName` to ignore generic source names (`raw`, `icloud`, `s24`, `scloud`, `ds216`, `import`) and fall back to location / clean hint / clue / `event`.
+- Bumped frontend version and PWA shell cache to `v1.5.9` (`photo-gc-shell-v42`).
+
 ## [1.5.8] - 2026-12-30
 
 ### Added

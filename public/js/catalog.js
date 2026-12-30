@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.8";
+} from "./curation.js?v=1.5.9";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -428,6 +428,134 @@ export class CatalogClient {
     await this.db.collection("syncState").doc("drive_edit").set(doc, { merge: true });
     this._recordWrites(1);
     return doc;
+  }
+
+  async fetchFileCreateConfig() {
+    const snap = await this.db.collection("syncState").doc("file_create").get();
+    this._recordReads(1);
+    const d = snap.exists ? snap.data() || {} : {};
+    return {
+      enabled: d.enabled === true,
+      mode: d.mode || "owner_oauth_or_gas",
+      updatedAt: d.updatedAt || null,
+      updatedBy: d.updatedBy || null,
+    };
+  }
+
+  async setFileCreateMode(enabled, updatedBy = null) {
+    const now = new Date().toISOString();
+    const doc = {
+      enabled: Boolean(enabled),
+      mode: "owner_oauth_or_gas",
+      updatedAt: now,
+      updatedBy: updatedBy || null,
+    };
+    await this.db.collection("syncState").doc("file_create").set(doc, { merge: true });
+    this._recordWrites(1);
+    return doc;
+  }
+
+  async saveImportPlan(planId, plan = {}) {
+    const now = new Date().toISOString();
+    const doc = {
+      ...plan,
+      type: "import_plan",
+      status: plan.status || "planned",
+      updatedAt: now,
+    };
+    await this.db.collection("events").doc(String(planId)).set(doc, { merge: true });
+    this._recordWrites(1);
+    return { id: String(planId), ...doc };
+  }
+
+  async fetchImportPilePreview({
+    source = "",
+    dateKey = "",
+    year = "",
+    maxPreview = 8,
+    maxGps = 15,
+    maxScan = 1200,
+    cursor = null,
+    pageSize = 300,
+  } = {}) {
+    const srcLower = String(source || "").toLowerCase();
+    const prefix = srcLower && srcLower !== "(root)" ? `raw/${srcLower}/` : "raw/";
+    const key = String(dateKey || "").trim();
+    const yNum = /^\d{4}$/.test(String(year || "")) ? Number(year) : null;
+    const previewFiles = [];
+    const gpsFiles = [];
+    const matchingCountObj = { count: 0 };
+    let scanned = 0;
+    let cur = cursor;
+    let done = false;
+
+    const matchesDateKey = (doc) => {
+      if (!key) return true;
+      const taken = String(doc.manual?.takenAt || doc.takenAt || "");
+      if (taken.startsWith(key)) return true;
+      const fn = String(doc.name || "");
+      const m = fn.match(/(?:^|[^0-9])(19\d{2}|20\d{2})[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+      if (m) {
+        const dStr = `${m[1]}-${m[2]}-${m[3]}`;
+        if (dStr.startsWith(key)) return true;
+      }
+      return false;
+    };
+
+    while (scanned < maxScan && !done && (previewFiles.length < maxPreview || gpsFiles.length < maxGps)) {
+      let query = this.db.collection("files");
+      if (yNum !== null) {
+        query = query.where("year", "==", yNum);
+      } else {
+        query = query.where("rootRole", "==", "staging");
+      }
+      query = query.orderBy("takenAt", "desc").limit(pageSize);
+      if (cur) query = query.startAfter(cur);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      scanned += snap.size;
+      if (snap.empty) {
+        done = true;
+        cur = null;
+        break;
+      }
+      for (const dSnap of snap.docs) {
+        const d = { id: dSnap.id, ...dSnap.data() };
+        if (d.state !== "present") continue;
+        const rp = String(d.relPath || "").toLowerCase();
+        if (!rp.startsWith(prefix)) continue;
+        if (!matchesDateKey(d)) continue;
+        matchingCountObj.count += 1;
+        const isImg = String(d.mimeType || "").startsWith("image/");
+        if (isImg && previewFiles.length < maxPreview) {
+          previewFiles.push(d);
+        }
+        if (
+          gpsFiles.length < maxGps &&
+          d.hasGps &&
+          d.gps &&
+          Number.isFinite(Number(d.gps.lat)) &&
+          Number.isFinite(Number(d.gps.lng))
+        ) {
+          gpsFiles.push(d);
+        }
+      }
+      if (snap.size < pageSize) {
+        done = true;
+        cur = null;
+      } else {
+        cur = snap.docs[snap.docs.length - 1];
+      }
+    }
+
+    return {
+      previewFiles,
+      gpsFiles,
+      matchedCount: matchingCountObj.count,
+      scannedCount: scanned,
+      nextCursor: cur,
+      done,
+    };
   }
 
   async renameDriveFolderLive(folderId, newName) {
