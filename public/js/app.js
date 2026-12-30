@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.6";
+import { CatalogClient } from "./catalog.js?v=1.5.7";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -46,8 +46,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.6";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.6";
+} from "./curation.js?v=1.5.7";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.7";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();

@@ -2,6 +2,7 @@
   --bg: #0b1220;
   --bg-elev: #0f172a;
   --surface: #162033;
+  --surface-2: #1c2940;
   --surface-hover: #1e293b;
   --header-bg: rgba(11, 18, 32, 0.92);
   --border: #2a3a52;
@@ -28,6 +29,7 @@
   --bg: #f1f5f9;
   --bg-elev: #ffffff;
   --surface: #ffffff;
+  --surface-2: #f1f5f9;
   --surface-hover: #e2e8f0;
   --header-bg: rgba(255, 255, 255, 0.92);
   --border: #cbd5e1;
@@ -1076,9 +1078,41 @@ pre.json-box {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
-  min-width: 170px;
+  min-width: 180px;
   font-size: 0.78rem;
-  color: #0f172a;
+  color: var(--text);
+}
+
+.map-popup a {
+  color: var(--accent);
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: var(--surface) !important;
+  color: var(--text) !important;
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+.leaflet-popup-close-button {
+  color: var(--muted) !important;
+}
+
+.leaflet-popup-close-button:hover {
+  color: var(--text) !important;
+}
+
+:root:not([data-theme="light"]) .locations-map .leaflet-tile-pane,
+:root:not([data-theme="light"]) .geo-studio-map .leaflet-tile-pane,
+:root:not([data-theme="light"]) .rm-map-box .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(94%) contrast(92%);
+}
+
+:root:not([data-theme="light"]) .locations-map,
+:root:not([data-theme="light"]) .geo-studio-map,
+:root:not([data-theme="light"]) .rm-map-box {
+  background: #0b1220;
 }
 
 .map-popup img {

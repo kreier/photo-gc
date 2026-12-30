@@ -5,6 +5,15 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.7] - 2026-12-30
+
+### Fixed
+- **Dark-mode world map & readable map popups** (`public/css/styles.css`):
+  - Defined missing `--surface-2` theme variable in both dark (`#1c2940`) and light (`#f1f5f9`) palettes (fixing `map-year-chip`, `region-photo-chip`, `lib-year-card`, `geo-search-item`, and `scale-toggle`).
+  - Styled `.leaflet-popup-content-wrapper`, `.leaflet-popup-tip`, `.leaflet-popup-close-button`, and `.map-popup` using theme variables so hover/click bubbles and year breakdowns stay crisp in both dark and light mode.
+  - Added automatic live dark-mode tile styling on `.locations-map`, `.geo-studio-map`, and `.rm-map-box` when in dark mode (`:root:not([data-theme="light"])`).
+- Bumped frontend version and PWA shell cache to `v1.5.7` (`photo-gc-shell-v40`).
+
 ## [1.5.6] - 2026-12-30
 
 ### Added
