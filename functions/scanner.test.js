@@ -440,7 +440,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v32");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v33");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -913,4 +913,33 @@ test("v1.4.0: geo validation, date->folder sync & full frontmatter validator", a
   assert.ok(bad.byField.title);
   assert.ok(bad.byField.date_end);
   assert.ok(bad.byField.geo);
+});
+
+test("v1.5.0: haversine distance, GPS spread summary & markdown heading sync", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  const d0 = mod.haversineDistanceKm({ lat: 10.7769, lng: 106.7009 }, { lat: 10.7769, lng: 106.7009 });
+  assert.equal(d0, 0);
+  const d1 = mod.haversineDistanceKm({ lat: 10.7769, lng: 106.7009 }, { lat: 10.7869, lng: 106.7009 });
+  assert.ok(d1 > 1.0 && d1 < 1.2);
+  assert.equal(mod.formatDistance(0.14), "140 m");
+  assert.equal(mod.formatDistance(1.23), "1.2 km");
+  assert.equal(mod.formatDistance(42.4), "42 km");
+
+  const sum = mod.summarizeGeotaggedPoints([
+    { name: "a.jpg", lat: 10.77, lng: 106.7 },
+    { name: "b.jpg", lat: 10.79, lng: 106.72 },
+  ]);
+  assert.equal(sum.count, 2);
+  assert.ok(sum.maxSpreadKm > 2 && sum.maxSpreadKm < 4);
+  assert.equal(sum.centroid.lat, 10.78);
+  assert.equal(sum.centroid.lng, 106.71);
+
+  assert.equal(mod.syncMarkdownHeadingTitle("# Old Title\n\nBody text", "New Title"), "# New Title\n\nBody text");
+  assert.equal(mod.syncMarkdownHeadingTitle("", "Fresh Title"), "# Fresh Title");
+  assert.equal(mod.syncMarkdownHeadingTitle("Notes only", "Added Title"), "# Added Title\n\nNotes only");
 });

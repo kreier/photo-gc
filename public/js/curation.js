@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.4.0";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v32";
+export const APP_VERSION = "1.5.0";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v33";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -1783,4 +1783,79 @@ export function validateEventFrontmatter(meta = {}, targetFolderName = "", paren
     issues,
     byField,
   };
+}
+
+/**
+ * Great-circle Haversine distance in kilometers between two {lat, lng} points.
+ */
+export function haversineDistanceKm(a, b) {
+  if (!a || !b) return 0;
+  const lat1 = Number(a.lat);
+  const lng1 = Number(a.lng);
+  const lat2 = Number(b.lat);
+  const lng2 = Number(b.lng);
+  if (![lat1, lng1, lat2, lng2].every(Number.isFinite)) return 0;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const s =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 6371 * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(Math.max(0, 1 - s)));
+}
+
+export function formatDistance(km) {
+  const n = Number(km);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 0.01) return "0 m";
+  if (n < 1) return `${Math.round(n * 1000)} m`;
+  if (n < 10) return `${n.toFixed(1)} km`;
+  return `${Math.round(n)} km`;
+}
+
+/**
+ * Compute centroid, maximum pairwise spread, and distance from anchor point for geotagged points.
+ */
+export function summarizeGeotaggedPoints(points = [], anchor = null) {
+  const valid = (points || []).filter(
+    (p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng))
+  );
+  if (!valid.length) {
+    return { count: 0, centroid: null, maxSpreadKm: 0, pointsWithDistance: [] };
+  }
+  const latSum = valid.reduce((s, p) => s + Number(p.lat), 0);
+  const lngSum = valid.reduce((s, p) => s + Number(p.lng), 0);
+  const centroid = {
+    lat: Number((latSum / valid.length).toFixed(5)),
+    lng: Number((lngSum / valid.length).toFixed(5)),
+  };
+  let maxSpreadKm = 0;
+  for (let i = 0; i < valid.length; i++) {
+    for (let j = i + 1; j < valid.length; j++) {
+      const d = haversineDistanceKm(valid[i], valid[j]);
+      if (d > maxSpreadKm) maxSpreadKm = d;
+    }
+  }
+  const ref = anchor && Number.isFinite(Number(anchor.lat)) && Number.isFinite(Number(anchor.lng))
+    ? anchor
+    : centroid;
+  const pointsWithDistance = valid.map((p) => ({
+    ...p,
+    distanceKm: haversineDistanceKm(p, ref),
+  }));
+  return { count: valid.length, centroid, maxSpreadKm, pointsWithDistance };
+}
+
+/**
+ * Keep the Markdown `# Heading` below README frontmatter synchronized with the event title.
+ */
+export function syncMarkdownHeadingTitle(body, newTitle) {
+  const title = String(newTitle || "").trim();
+  const text = String(body || "").replace(/\r\n/g, "\n").trim();
+  if (!title) return text;
+  if (!text) return `# ${title}`;
+  if (/^#\s+.*$/m.test(text) && text.startsWith("# ")) {
+    return text.replace(/^#\s+.*$/m, `# ${title}`);
+  }
+  return `# ${title}\n\n${text}`;
 }

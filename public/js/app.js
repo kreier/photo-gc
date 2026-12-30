@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.3.0";
+import { CatalogClient } from "./catalog.js?v=1.5.0";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -23,20 +23,24 @@ import {
   findOnThisDayEvents,
   flattenVisibleFolderTree,
   formatBytes,
+  formatDistance,
   formatEventReadme,
   formatTimestamp,
   isCanonicalEventFolderName,
   normalizeCameraMap,
   parseEventFolderName,
+  parseGeoCoords,
   parseTagList,
   resolveEffectiveRootRole,
   slugifyEventSegment,
   sortEventsForLeaderboard,
   sortMapDesc,
   sortYearAsc,
+  summarizeGeotaggedPoints,
+  syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.4.0";
-import { PhotoLightbox } from "./lightbox.js?v=1.4.0";
+} from "./curation.js?v=1.5.0";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.0";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -512,7 +516,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const thumbGenInFlight = new Set();
 
-  function hydrateThumbPlaceholders(rootEl, { autoGenerate = false } = {}) {
+  function hydrateThumbPlaceholders(rootEl, { autoGenerate = false, fileList = null } = {}) {
     rootEl.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
       const path = placeholder.dataset.thumbPath;
       if (!path) return;
@@ -534,7 +538,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (!autoGenerate || !functions) return;
     // Queue missing image thumbnails in the background with gentle concurrency (3 at a time).
-    const fileById = new Map(state.files.items.map((f) => [String(f.driveFileId || f.id), f]));
+    const sourceItems = Array.isArray(fileList) ? fileList : state.files.items;
+    const fileById = new Map(sourceItems.map((f) => [String(f.driveFileId || f.id), f]));
     const pending = [];
     rootEl.querySelectorAll("[data-thumb-for]:not([data-thumb-path])").forEach((placeholder) => {
       const fid = String(placeholder.dataset.thumbFor || "");
@@ -2465,10 +2470,31 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function showToast(message, level = "ok", ttlMs = 1800) {
+    let stack = document.getElementById("evToastStack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "evToastStack";
+      stack.className = "ev-toast-stack";
+      document.body.appendChild(stack);
+    }
+    const el = document.createElement("div");
+    el.className = `ev-toast ${level}`;
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.2s ease";
+      setTimeout(() => el.remove(), 220);
+    }, ttlMs);
+  }
+
   /**
-   * Fixed-position Event Rename Review Modal (ADR-0010).
-   * Freezes the queue snapshot so renaming never shifts button positions under the cursor.
-   * Shortcuts: Enter = Confirm & Next, S / ArrowRight = Skip, ArrowLeft = Prev, Esc = Close.
+   * Full-screen non-blocking Event Rename & Quick-Curation Studio (ADR-0010).
+   * - Advances IMMEDIATELY on Confirm & Next while Drive rename / README update run in the background.
+   * - Shows up to 5 preview photos (with background WebP thumbnail generation).
+   * - Editable title synced into BOTH YAML frontmatter and Markdown `# Heading`.
+   * - Fetches up to 5 geotagged files, computes Haversine distances & spread, and renders a zoomed-in Leaflet confirmation map.
    */
   function openRenameReviewModal(queue = [], startIndex = 0, refreshCallback = null) {
     const items = (queue || []).slice();
@@ -2476,8 +2502,19 @@ document.addEventListener("DOMContentLoaded", () => {
     closeEventModal();
 
     let idx = Math.max(0, Math.min(startIndex, items.length - 1));
-    let busy = false;
-    const stats = { renamed: 0, skipped: 0 };
+    let inFlightCount = 0;
+    let rmMap = null;
+    let rmSelectedMarker = null;
+    let rmStepToken = 0;
+    const stats = { queued: 0, completed: 0, failed: 0, skipped: 0 };
+
+    const destroyRmMap = () => {
+      if (rmMap) {
+        try { rmMap.remove(); } catch (_e) {}
+        rmMap = null;
+        rmSelectedMarker = null;
+      }
+    };
 
     const backdrop = document.createElement("div");
     backdrop.id = "evModalBackdrop";
@@ -2486,14 +2523,19 @@ document.addEventListener("DOMContentLoaded", () => {
     backdrop.setAttribute("aria-modal", "true");
     document.body.appendChild(backdrop);
 
+    const finishAndClose = () => {
+      destroyRmMap();
+      closeEventModal();
+      if (refreshCallback && (stats.queued > 0 || stats.completed > 0)) refreshCallback();
+    };
+
     const onKeyDown = (e) => {
-      if (busy) return;
+      if (lightbox.isOpen()) return;
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "Escape") {
         e.preventDefault();
-        closeEventModal();
-        if (refreshCallback && stats.renamed > 0) refreshCallback();
+        finishAndClose();
       } else if (!typing && e.key === "ArrowLeft") {
         e.preventDefault();
         if (idx > 0) { idx -= 1; renderStep(); }
@@ -2506,16 +2548,26 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    backdrop._cleanup = () => window.removeEventListener("keydown", onKeyDown);
+    backdrop._cleanup = () => {
+      destroyRmMap();
+      window.removeEventListener("keydown", onKeyDown);
+    };
     backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop && !busy) {
-        closeEventModal();
-        if (refreshCallback && stats.renamed > 0) refreshCallback();
-      }
+      if (e.target === backdrop) finishAndClose();
     });
 
-    const advanceSkip = () => {
-      stats.skipped += 1;
+    const updateHeaderBadges = () => {
+      const b = document.getElementById("rmProgressBadges");
+      if (b) {
+        b.innerHTML =
+          `<span class="badge ok">${stats.completed} done</span>` +
+          (inFlightCount > 0 ? ` <span class="badge info">${inFlightCount} saving…</span>` : "") +
+          (stats.failed > 0 ? ` <span class="badge err">${stats.failed} failed</span>` : "") +
+          ` <span class="badge muted">${stats.skipped} skipped</span>`;
+      }
+    };
+
+    const advanceNext = () => {
       if (idx < items.length - 1) {
         idx += 1;
         renderStep();
@@ -2524,141 +2576,66 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
 
-    const renderDone = () => {
-      backdrop.innerHTML = `
-        <div class="ev-modal">
-          <div class="ev-modal-header">
-            <strong style="font-size:1rem;">Rename Review Complete</strong>
-            <button type="button" class="secondary icon-btn" id="rmBtnClose">Close</button>
-          </div>
-          <div class="ev-modal-body" style="align-items:center;text-align:center;padding:2rem 1.5rem;">
-            <div style="font-size:2.2rem;">✓</div>
-            <h3>Finished ${items.length} folder${items.length === 1 ? "" : "s"}</h3>
-            <p class="muted">Renamed: <strong>${stats.renamed}</strong> &middot; Skipped: <strong>${stats.skipped}</strong></p>
-          </div>
-          <div class="ev-modal-footer" style="justify-content:flex-end;">
-            <button type="button" id="rmBtnDone">Done &amp; Refresh List</button>
-          </div>
-        </div>`;
-      const finish = () => {
-        closeEventModal();
-        if (refreshCallback) refreshCallback();
-      };
-      document.getElementById("rmBtnClose")?.addEventListener("click", finish);
-      document.getElementById("rmBtnDone")?.addEventListener("click", finish);
+    const advanceSkip = () => {
+      stats.skipped += 1;
+      advanceNext();
     };
 
-    const renderStep = () => {
-      const entry = items[idx];
-      const editEnabled = state.eventCuration.driveEditConfig.enabled;
-      const pct = Math.round(((idx + 1) / items.length) * 100);
-      const isCanon = isCanonicalEventFolderName(entry.targetFolderName);
-      const unchanged = !entry.targetFolderName || entry.targetFolderName === entry.currentName;
+    const runBackgroundCommit = async (entry, payload) => {
+      inFlightCount += 1;
+      updateHeaderBadges();
+      const { nextName, nextTitle, nextLocation, nextGeo, nextBody, editEnabled, readmeChanged } = payload;
+      try {
+        const saved = await catalog.saveEventDraft(entry.folderId, {
+          eventId: nextName || entry.eventId,
+          title: nextTitle,
+          date_start: entry.dateStart,
+          date_end: entry.dateEnd,
+          location: nextLocation,
+          geo: nextGeo,
+          people: entry.people || [],
+          tags: entry.tags || [],
+          cover: entry.cover || "",
+          visibility: entry.visibility || "private",
+          body: nextBody,
+          relPath: entry.relPath,
+          year: entry.year,
+          currentName: entry.currentName,
+          targetFolderName: nextName,
+        });
+        state.eventCuration.draftsByFolderId[entry.folderId] = saved;
 
-      backdrop.innerHTML = `
-        <div class="ev-modal">
-          <div class="ev-modal-header">
-            <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
-              <strong style="font-size:1rem;">Review &amp; Rename (${idx + 1} / ${items.length})</strong>
-              <span class="badge muted">${stats.renamed} renamed · ${stats.skipped} skipped</span>
-              ${eventCategoryBadge(entry.parsed?.category)}
-            </div>
-            <button type="button" class="secondary icon-btn" id="rmBtnClose">Close (Esc)</button>
-          </div>
-          <div class="progress-track" style="border-radius:0;height:4px;"><div class="progress-fill" style="width:${pct}%;"></div></div>
-          <div class="ev-modal-body">
-            <div class="ev-rename-diff">
-              <div class="ev-diff-box">
-                <div class="ev-diff-label">Current (${esc(entry.year)})</div>
-                <div class="ev-diff-name">${esc(entry.currentName)}</div>
-              </div>
-              <div style="font-size:1.3rem;color:var(--accent);text-align:center;">→</div>
-              <div class="ev-diff-box">
-                <div class="ev-diff-label">New Folder Name</div>
-                <input id="rmTargetInput" type="text" class="mono" style="width:100%;font-weight:700;padding:0.4rem 0.55rem;" value="${esc(entry.targetFolderName)}" />
-                <div id="rmTargetVal" class="ev-val-msg ${isCanon ? "ok" : "warn"}">
-                  ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug"}
-                </div>
-              </div>
-            </div>
-
-            <div class="kv-grid">
-              <div class="kv-key">Event Title</div><div class="kv-val"><strong>${esc(entry.title)}</strong></div>
-              <div class="kv-key">Dates</div><div class="kv-val mono">${esc(entry.dateStart || "—")}${entry.dateEnd && entry.dateEnd !== entry.dateStart ? ` → ${esc(entry.dateEnd)}` : ""}${entry.durationDays ? ` (${entry.durationDays}d)` : ""}</div>
-              <div class="kv-key">Photos</div><div class="kv-val">${entry.totalFiles.toLocaleString()} (${esc(formatBytes(entry.totalBytes))})</div>
-              <div class="kv-key">README.md</div><div class="kv-val">${readmeStatusBadge(entry.readmeStatus)} ${entry.hasGeo ? `<span class="badge ok">Geo</span>` : `<span class="badge muted">No geo</span>`}</div>
-              <div class="kv-key">Folder ID</div><div class="kv-val mono muted">${esc(entry.folderId)}</div>
-            </div>
-
-            ${
-              !editEnabled
-                ? `<div class="banner warn" style="margin:0;">Drive Edit Mode is <strong>OFF</strong> — clicking Confirm will <strong>queue</strong> this rename in Review → Operations (turn ON Drive Edit Mode on the Events page for live renames).</div>`
-                : ""
-            }
-            <div id="rmStatusMsg" class="muted" style="font-size:0.82rem;min-height:1.2rem;"></div>
-          </div>
-          <div class="ev-modal-footer">
-            <div style="display:flex;gap:0.45rem;">
-              <button type="button" class="secondary" id="rmBtnPrev" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
-              <button type="button" class="secondary" id="rmBtnOpenCurate">Open Full Curate</button>
-            </div>
-            <div style="display:flex;gap:0.5rem;">
-              <button type="button" class="secondary" id="rmBtnSkip">Skip (S)</button>
-              <button type="button" id="rmBtnConfirmNext" ${unchanged ? "disabled" : ""}>
-                ${editEnabled ? "Confirm & Rename → Next" : "Queue Rename → Next"}
-              </button>
-            </div>
-          </div>
-        </div>`;
-
-      const input = document.getElementById("rmTargetInput");
-      const valEl = document.getElementById("rmTargetVal");
-      const confirmBtn = document.getElementById("rmBtnConfirmNext");
-      const msgEl = document.getElementById("rmStatusMsg");
-
-      const syncTargetState = () => {
-        const nextVal = (input?.value || "").trim();
-        const canon = isCanonicalEventFolderName(nextVal);
-        if (valEl) {
-          valEl.className = `ev-val-msg ${canon ? "ok" : "warn"}`;
-          valEl.textContent = canon
-            ? "✓ Valid canonical name"
-            : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug";
-        }
-        if (confirmBtn) {
-          const invalid = !nextVal || /[\\/\x00-\x1F\x7F]/.test(nextVal) || nextVal === entry.currentName;
-          confirmBtn.disabled = busy || invalid;
-        }
-      };
-      input?.addEventListener("input", syncTargetState);
-
-      document.getElementById("rmBtnClose")?.addEventListener("click", () => {
-        closeEventModal();
-        if (refreshCallback && stats.renamed > 0) refreshCallback();
-      });
-      document.getElementById("rmBtnPrev")?.addEventListener("click", () => {
-        if (idx > 0) { idx -= 1; renderStep(); }
-      });
-      document.getElementById("rmBtnSkip")?.addEventListener("click", advanceSkip);
-      document.getElementById("rmBtnOpenCurate")?.addEventListener("click", () => {
-        closeEventModal();
-        openEventEditorDrawer(items, idx, refreshCallback);
-      });
-      confirmBtn?.addEventListener("click", async () => {
-        const nextName = (input?.value || "").trim();
-        if (!nextName || nextName === entry.currentName || busy) return;
-        busy = true;
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = editEnabled ? "Renaming…" : "Queuing…";
-        if (msgEl) msgEl.textContent = editEnabled ? `Renaming ${entry.currentName} → ${nextName}…` : "Queuing rename operation…";
-        try {
-          if (editEnabled) {
+        const oldName = entry.currentName;
+        if (editEnabled) {
+          if (nextName && nextName !== oldName) {
             const res = await catalog.renameDriveFolderLive(entry.folderId, nextName);
             applyLocalFolderRename(entry.folderId, res);
             entry.currentName = res.newName;
             entry.relPath = res.newRelPath;
             entry.targetFolderName = res.newName;
-          } else {
+          }
+          if (readmeChanged && entry.readmeStatus === "ready") {
+            const md = formatEventReadme(
+              {
+                id: nextName || entry.eventId,
+                title: nextTitle,
+                date_start: entry.dateStart,
+                date_end: entry.dateEnd,
+                location: nextLocation,
+                geo: nextGeo,
+                people: entry.people || [],
+                tags: entry.tags || [],
+                cover: entry.cover || "",
+                visibility: entry.visibility || "private",
+              },
+              nextBody
+            );
+            await catalog.updateDriveReadmeLive(entry.folderId, md);
+          }
+          stats.completed += 1;
+          showToast(`✓ ${oldName} → ${nextName}`, "ok", 1800);
+        } else {
+          if (nextName && nextName !== oldName) {
             await catalog.queueOperation({
               type: "rename",
               targetType: "folder",
@@ -2668,28 +2645,504 @@ document.addEventListener("DOMContentLoaded", () => {
               fromState: "present",
               fromParentId: entry.parentId || "",
               fromRelPath: entry.relPath,
-              fromName: entry.currentName,
+              fromName: oldName,
               targetName: nextName,
               targetRelPath: `library/${entry.year}/${nextName}`,
-              reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${nextName}`,
+              reason: `Event folder standardization (ADR-0010): ${oldName} -> ${nextName}`,
               requestedBy: auth.currentUser?.email || null,
             });
           }
-          stats.renamed += 1;
-          busy = false;
-          if (idx < items.length - 1) {
-            idx += 1;
-            renderStep();
+          stats.completed += 1;
+          showToast(`Queued ${oldName} → ${nextName}`, "ok", 1600);
+        }
+      } catch (err) {
+        stats.failed += 1;
+        showToast(`✕ ${entry.currentName}: ${err.message}`, "err", 4500);
+      } finally {
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        updateHeaderBadges();
+      }
+    };
+
+    const renderDone = () => {
+      destroyRmMap();
+      backdrop.innerHTML = `
+        <div class="ev-modal">
+          <div class="ev-modal-header">
+            <strong style="font-size:1rem;">Rename Review Complete</strong>
+            <button type="button" class="secondary icon-btn" id="rmBtnClose">Close</button>
+          </div>
+          <div class="ev-modal-body" style="align-items:center;text-align:center;padding:2.2rem 1.5rem;">
+            <div style="font-size:2.4rem;">✓</div>
+            <h3>Reviewed ${items.length} folder${items.length === 1 ? "" : "s"}</h3>
+            <p class="muted" id="rmDoneStats">
+              Completed: <strong>${stats.completed}</strong> &middot;
+              Saving in background: <strong>${inFlightCount}</strong> &middot;
+              Failed: <strong>${stats.failed}</strong> &middot;
+              Skipped: <strong>${stats.skipped}</strong>
+            </p>
+          </div>
+          <div class="ev-modal-footer" style="justify-content:flex-end;">
+            <button type="button" id="rmBtnDone">Done &amp; Refresh List</button>
+          </div>
+        </div>`;
+      document.getElementById("rmBtnClose")?.addEventListener("click", finishAndClose);
+      document.getElementById("rmBtnDone")?.addEventListener("click", finishAndClose);
+    };
+
+    const lookupPlaceName = async (lat, lng) => {
+      try {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&zoom=14&addressdetails=1`;
+        const resp = await fetch(url, { headers: { Accept: "application/json" } });
+        if (!resp.ok) return "";
+        const data = await resp.json();
+        const a = data.address || {};
+        const city = a.city || a.town || a.village || a.suburb || a.county || a.state || "";
+        const country = a.country || "";
+        const parts = [city, country].filter(Boolean);
+        return parts.join(", ") || (data.display_name ? data.display_name.split(",").slice(0, 2).join(",").trim() : "");
+      } catch (_err) {
+        return "";
+      }
+    };
+
+    const renderStep = () => {
+      destroyRmMap();
+      const stepToken = ++rmStepToken;
+      const entry = items[idx];
+      const editEnabled = state.eventCuration.driveEditConfig.enabled;
+      const pct = Math.round(((idx + 1) / items.length) * 100);
+      const isCanon = isCanonicalEventFolderName(entry.targetFolderName);
+      const initialBody = syncMarkdownHeadingTitle(entry.body || "", entry.title);
+      let activeGpsPoints = [];
+      let selectedAnchor = null;
+      const existingGeo = parseGeoCoords(entry.geo || "");
+      if (existingGeo.valid && !existingGeo.empty) {
+        selectedAnchor = { lat: existingGeo.lat, lng: existingGeo.lng };
+      }
+
+      backdrop.innerHTML = `
+        <div class="ev-modal full">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+              <strong style="font-size:1.02rem;">Review &amp; Rename (${idx + 1} / ${items.length})</strong>
+              <span id="rmProgressBadges" style="display:inline-flex;gap:0.35rem;flex-wrap:wrap;"></span>
+              ${eventCategoryBadge(entry.parsed?.category)}
+              ${readmeStatusBadge(entry.readmeStatus)}
+            </div>
+            <div style="display:flex;gap:0.4rem;align-items:center;">
+              <button type="button" class="secondary icon-btn" id="rmBtnOpenCurate">Full Curate</button>
+              <button type="button" class="secondary icon-btn" id="rmBtnClose">Close (Esc)</button>
+            </div>
+          </div>
+          <div class="progress-track" style="border-radius:0;height:4px;flex-shrink:0;"><div class="progress-fill" style="width:${pct}%;"></div></div>
+
+          <div class="ev-modal-body">
+            <div class="ev-modal-2col">
+              <div style="display:flex;flex-direction:column;gap:0.75rem;min-width:0;">
+                <div class="ev-rename-diff" style="padding:0.65rem 0.85rem;">
+                  <div class="ev-diff-box">
+                    <div class="ev-diff-label">Current (${esc(entry.year)})</div>
+                    <div class="ev-diff-name" style="font-size:0.85rem;">${esc(entry.currentName)}</div>
+                  </div>
+                  <div style="font-size:1.15rem;color:var(--accent);text-align:center;">→</div>
+                  <div class="ev-diff-box">
+                    <div class="ev-diff-label">New Folder Name</div>
+                    <input id="rmTargetInput" type="text" class="mono" style="width:100%;font-weight:700;padding:0.35rem 0.5rem;font-size:0.85rem;" value="${esc(entry.targetFolderName)}" />
+                    <div id="rmTargetVal" class="ev-val-msg ${isCanon ? "ok" : "warn"}">
+                      ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug"}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="rmTitleInput">Event Title (Frontmatter + # Heading)</label>
+                    <input id="rmTitleInput" type="text" value="${esc(entry.title)}" />
+                  </div>
+                  <div class="form-field">
+                    <label>Dates &amp; Photos</label>
+                    <div class="muted" style="font-size:0.82rem;padding:0.45rem 0;">
+                      <span class="mono">${esc(entry.dateStart || "—")}${entry.dateEnd && entry.dateEnd !== entry.dateStart ? ` → ${esc(entry.dateEnd)}` : ""}</span>
+                      ${entry.durationDays ? ` (${entry.durationDays}d)` : ""} &middot;
+                      <strong>${entry.totalFiles.toLocaleString()}</strong> files (${esc(formatBytes(entry.totalBytes))})
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="rmLocationInput" style="display:flex;justify-content:space-between;align-items:center;">
+                      <span>Location</span>
+                      <button id="rmBtnLookupPlace" type="button" class="link-btn" style="font-size:0.72rem;" disabled>Lookup name</button>
+                    </label>
+                    <input id="rmLocationInput" type="text" placeholder="Auto-filled from GPS pin or edit…" value="${esc(entry.location || "")}" />
+                  </div>
+                  <div class="form-field">
+                    <label for="rmGeoInput" style="display:flex;justify-content:space-between;align-items:center;">
+                      <span>Coordinates (lat, lng)</span>
+                      <button id="rmBtnUseCentroid" type="button" class="link-btn" style="font-size:0.72rem;" disabled>Use centroid</button>
+                    </label>
+                    <input id="rmGeoInput" type="text" class="mono" placeholder="Click a GPS photo or the map…" value="${esc(entry.geo || "")}" />
+                  </div>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.3rem;">
+                    <span>Geotagged Photos in Folder</span>
+                    <span id="rmGpsSpreadBadge" class="badge muted">Loading…</span>
+                  </div>
+                  <div id="rmGpsList" class="rm-gps-list">
+                    <div class="muted" style="font-size:0.78rem;">Scanning folder for geotagged photos…</div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.3rem;">
+                    <span>README.md Preview (live)</span>
+                  </div>
+                  <pre id="rmReadmePreview" class="event-readme-preview" style="min-height:175px;max-height:220px;overflow:auto;"></pre>
+                </div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:0.85rem;min-width:0;">
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.35rem;">
+                    <span>Folder Preview (up to 5 photos)</span>
+                    <span id="rmPreviewCount" class="muted" style="font-size:0.76rem;">Loading…</span>
+                  </div>
+                  <div id="rmPreviewStrip" class="rm-preview-strip">
+                    <div class="rm-preview-tile muted mono" style="font-size:0.7rem;">…</div>
+                    <div class="rm-preview-tile muted mono" style="font-size:0.7rem;">…</div>
+                    <div class="rm-preview-tile muted mono" style="font-size:0.7rem;">…</div>
+                    <div class="rm-preview-tile muted mono" style="font-size:0.7rem;">…</div>
+                    <div class="rm-preview-tile muted mono" style="font-size:0.7rem;">…</div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.35rem;">
+                    <span>Location Map (click map or photo pin to confirm)</span>
+                  </div>
+                  <div id="rmMapBox" class="rm-map-box"></div>
+                </div>
+
+                ${
+                  !editEnabled
+                    ? `<div class="banner warn" style="margin:0;font-size:0.8rem;">Drive Edit Mode is <strong>OFF</strong> — Confirm will save your draft and <strong>queue</strong> the rename.</div>`
+                    : `<div class="muted" style="font-size:0.78rem;">⚡ <strong>Non-blocking:</strong> Confirm immediately advances to the next folder while Drive updates finish in the background.</div>`
+                }
+              </div>
+            </div>
+          </div>
+
+          <div class="ev-modal-footer">
+            <div style="display:flex;gap:0.45rem;align-items:center;">
+              <button type="button" class="secondary" id="rmBtnPrev" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
+              <span id="rmStatusMsg" class="muted" style="font-size:0.78rem;"></span>
+            </div>
+            <div style="display:flex;gap:0.5rem;">
+              <button type="button" class="secondary" id="rmBtnSkip">Skip (S)</button>
+              <button type="button" id="rmBtnConfirmNext">
+                ${editEnabled ? "Confirm & Rename → Next" : "Save & Queue → Next"}
+              </button>
+            </div>
+          </div>
+        </div>`;
+
+      updateHeaderBadges();
+
+      const targetInput = document.getElementById("rmTargetInput");
+      const titleInput = document.getElementById("rmTitleInput");
+      const locInput = document.getElementById("rmLocationInput");
+      const geoInput = document.getElementById("rmGeoInput");
+      const valEl = document.getElementById("rmTargetVal");
+      const confirmBtn = document.getElementById("rmBtnConfirmNext");
+      const lookupBtn = document.getElementById("rmBtnLookupPlace");
+      const centroidBtn = document.getElementById("rmBtnUseCentroid");
+      const previewPre = document.getElementById("rmReadmePreview");
+
+      const refreshRmPreview = () => {
+        const nextFolder = (targetInput?.value || "").trim();
+        const nextTitle = (titleInput?.value || "").trim();
+        const nextLoc = (locInput?.value || "").trim();
+        const nextGeo = (geoInput?.value || "").trim();
+        const canon = isCanonicalEventFolderName(nextFolder);
+        if (valEl) {
+          valEl.className = `ev-val-msg ${canon ? "ok" : "warn"}`;
+          valEl.textContent = canon
+            ? "✓ Valid canonical name"
+            : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug";
+        }
+        const invalidName = !nextFolder || /[\\/\x00-\x1F\x7F]/.test(nextFolder);
+        if (confirmBtn) confirmBtn.disabled = invalidName;
+        const geoOk = parseGeoCoords(nextGeo);
+        if (lookupBtn) lookupBtn.disabled = !(geoOk.valid && !geoOk.empty);
+
+        const bodyWithHeading = syncMarkdownHeadingTitle(initialBody, nextTitle);
+        if (previewPre) {
+          previewPre.textContent = formatEventReadme(
+            {
+              id: nextFolder || entry.eventId,
+              title: nextTitle,
+              date_start: entry.dateStart,
+              date_end: entry.dateEnd,
+              location: nextLoc,
+              geo: nextGeo,
+              people: entry.people || [],
+              tags: entry.tags || [],
+              cover: entry.cover || "",
+              visibility: entry.visibility || "private",
+            },
+            bodyWithHeading
+          );
+        }
+      };
+
+      const setSelectedPin = (lat, lng, { autoLookup = false } = {}) => {
+        const latFixed = Number(lat).toFixed(5);
+        const lngFixed = Number(lng).toFixed(5);
+        selectedAnchor = { lat: Number(latFixed), lng: Number(lngFixed) };
+        if (geoInput) geoInput.value = `${latFixed}, ${lngFixed}`;
+        if (rmMap && typeof L !== "undefined") {
+          if (rmSelectedMarker) {
+            rmSelectedMarker.setLatLng([selectedAnchor.lat, selectedAnchor.lng]);
           } else {
-            renderDone();
+            rmSelectedMarker = L.marker([selectedAnchor.lat, selectedAnchor.lng]).addTo(rmMap);
           }
-        } catch (err) {
-          busy = false;
-          if (msgEl) msgEl.textContent = `Error: ${err.message}`;
-          confirmBtn.textContent = editEnabled ? "Confirm & Rename → Next" : "Queue Rename → Next";
-          syncTargetState();
+        }
+        renderGpsList();
+        refreshRmPreview();
+        if (autoLookup && locInput && !locInput.value.trim()) {
+          lookupPlaceName(selectedAnchor.lat, selectedAnchor.lng).then((place) => {
+            if (place && stepToken === rmStepToken && locInput && !locInput.value.trim()) {
+              locInput.value = place;
+              refreshRmPreview();
+            }
+          });
+        }
+      };
+
+      const renderGpsList = () => {
+        const listEl = document.getElementById("rmGpsList");
+        const spreadEl = document.getElementById("rmGpsSpreadBadge");
+        if (!listEl || !spreadEl) return;
+        if (!activeGpsPoints.length) {
+          spreadEl.className = "badge muted";
+          spreadEl.textContent = "No GPS found";
+          listEl.innerHTML = `<div class="muted" style="font-size:0.78rem;">No geotagged photos in the first 40 files — click the map or enter coordinates manually.</div>`;
+          if (centroidBtn) centroidBtn.disabled = true;
+          return;
+        }
+        const sum = summarizeGeotaggedPoints(activeGpsPoints, selectedAnchor);
+        if (centroidBtn) centroidBtn.disabled = !sum.centroid;
+        spreadEl.className = `badge ${sum.maxSpreadKm < 1 ? "ok" : sum.maxSpreadKm < 25 ? "warn" : "err"}`;
+        spreadEl.textContent = `${sum.count} GPS · spread ${formatDistance(sum.maxSpreadKm)}`;
+
+        listEl.innerHTML = sum.pointsWithDistance
+          .map((p, i) => {
+            const isSel =
+              selectedAnchor &&
+              Math.abs(Number(p.lat) - selectedAnchor.lat) < 0.0002 &&
+              Math.abs(Number(p.lng) - selectedAnchor.lng) < 0.0002;
+            return `<button type="button" class="rm-gps-item${isSel ? " active" : ""}" data-rm-gps-idx="${i}">
+              <span class="truncate"><strong>${esc(p.name)}</strong> <span class="mono muted">${Number(p.lat).toFixed(4)}, ${Number(p.lng).toFixed(4)}</span></span>
+              <span class="badge ${p.distanceKm < 0.5 ? "ok" : "muted"}">${formatDistance(p.distanceKm)}</span>
+            </button>`;
+          })
+          .join("");
+        listEl.querySelectorAll("[data-rm-gps-idx]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pt = activeGpsPoints[Number(btn.dataset.rmGpsIdx)];
+            if (pt) {
+              setSelectedPin(pt.lat, pt.lng, { autoLookup: true });
+              if (rmMap) rmMap.setView([pt.lat, pt.lng], Math.max(rmMap.getZoom(), 14));
+            }
+          });
+        });
+      };
+
+      const initRmMap = (gpsPoints) => {
+        const box = document.getElementById("rmMapBox");
+        if (!box || typeof L === "undefined") {
+          if (box) box.innerHTML = `<div class="muted" style="padding:1rem;font-size:0.8rem;">Map library unavailable.</div>`;
+          return;
+        }
+        const initialCenter = selectedAnchor
+          ? [selectedAnchor.lat, selectedAnchor.lng]
+          : gpsPoints.length
+          ? [gpsPoints[0].lat, gpsPoints[0].lng]
+          : [15.5, 105.0];
+        const initialZoom = selectedAnchor || gpsPoints.length ? 13 : 3;
+
+        rmMap = L.map(box, { zoomControl: true }).setView(initialCenter, initialZoom);
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          attribution: "&copy; OpenStreetMap",
+        }).addTo(rmMap);
+
+        const boundsPts = [];
+        for (const pt of gpsPoints) {
+          boundsPts.push([pt.lat, pt.lng]);
+          const cm = L.circleMarker([pt.lat, pt.lng], {
+            radius: 7,
+            color: "#0284c7",
+            fillColor: "#38bdf8",
+            fillOpacity: 0.85,
+            weight: 2,
+          })
+            .addTo(rmMap)
+            .bindTooltip(esc(pt.name));
+          cm.on("click", () => setSelectedPin(pt.lat, pt.lng, { autoLookup: true }));
+        }
+        if (selectedAnchor) {
+          rmSelectedMarker = L.marker([selectedAnchor.lat, selectedAnchor.lng]).addTo(rmMap);
+          boundsPts.push([selectedAnchor.lat, selectedAnchor.lng]);
+        }
+        if (boundsPts.length >= 2) {
+          rmMap.fitBounds(boundsPts, { padding: [32, 32], maxZoom: 15 });
+        } else if (boundsPts.length === 1) {
+          rmMap.setView(boundsPts[0], 14);
+        }
+        rmMap.on("click", (ev) => {
+          setSelectedPin(ev.latlng.lat, ev.latlng.lng, { autoLookup: false });
+        });
+        setTimeout(() => { if (rmMap) rmMap.invalidateSize(); }, 80);
+      };
+
+      [targetInput, titleInput, locInput, geoInput].forEach((el) => {
+        el?.addEventListener("input", refreshRmPreview);
+      });
+      lookupBtn?.addEventListener("click", async () => {
+        const g = parseGeoCoords(geoInput?.value || "");
+        if (!g.valid || g.empty) return;
+        lookupBtn.textContent = "Looking up…";
+        const place = await lookupPlaceName(g.lat, g.lng);
+        if (stepToken === rmStepToken) {
+          lookupBtn.textContent = "Lookup name";
+          if (place && locInput) {
+            locInput.value = place;
+            refreshRmPreview();
+          } else {
+            showToast("No place name found for coordinates", "warn", 1800);
+          }
         }
       });
+      centroidBtn?.addEventListener("click", () => {
+        const sum = summarizeGeotaggedPoints(activeGpsPoints);
+        if (sum.centroid) {
+          setSelectedPin(sum.centroid.lat, sum.centroid.lng, { autoLookup: true });
+          if (rmMap) rmMap.setView([sum.centroid.lat, sum.centroid.lng], Math.max(rmMap.getZoom(), 14));
+        }
+      });
+
+      document.getElementById("rmBtnClose")?.addEventListener("click", finishAndClose);
+      document.getElementById("rmBtnPrev")?.addEventListener("click", () => {
+        if (idx > 0) { idx -= 1; renderStep(); }
+      });
+      document.getElementById("rmBtnSkip")?.addEventListener("click", advanceSkip);
+      document.getElementById("rmBtnOpenCurate")?.addEventListener("click", () => {
+        destroyRmMap();
+        closeEventModal();
+        openEventEditorDrawer(items, idx, refreshCallback);
+      });
+
+      confirmBtn?.addEventListener("click", () => {
+        const nextName = (targetInput?.value || "").trim();
+        const nextTitle = (titleInput?.value || "").trim() || entry.title;
+        const nextLocation = (locInput?.value || "").trim();
+        const nextGeo = (geoInput?.value || "").trim();
+        if (!nextName || /[\\/\x00-\x1F\x7F]/.test(nextName)) return;
+
+        const nextBody = syncMarkdownHeadingTitle(initialBody, nextTitle);
+        const readmeChanged =
+          nextTitle !== (entry.title || "") ||
+          nextLocation !== (entry.location || "") ||
+          nextGeo !== (entry.geo || "") ||
+          nextName !== (entry.currentName || "");
+
+        stats.queued += 1;
+        runBackgroundCommit(entry, {
+          nextName,
+          nextTitle,
+          nextLocation,
+          nextGeo,
+          nextBody,
+          editEnabled,
+          readmeChanged,
+        });
+        advanceNext();
+      });
+
+      refreshRmPreview();
+
+      catalog
+        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 40 })
+        .then(({ previewFiles, gpsFiles }) => {
+          if (stepToken !== rmStepToken) return;
+
+          const strip = document.getElementById("rmPreviewStrip");
+          const pCount = document.getElementById("rmPreviewCount");
+          if (pCount) {
+            pCount.textContent = previewFiles.length
+              ? `${previewFiles.length} shown of ${entry.totalFiles.toLocaleString()}`
+              : "No image files found";
+          }
+          if (strip) {
+            strip.innerHTML = previewFiles.length
+              ? previewFiles
+                  .map((f) => {
+                    const fid = f.driveFileId || f.id;
+                    const inner =
+                      f.thumbStatus === "ready" && f.thumbPath
+                        ? `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}" data-thumb-path="${esc(f.thumbPath)}">${esc((f.ext || "img").toUpperCase())}</span>`
+                        : `<span class="photo-tile-fallback" data-thumb-for="${esc(fid)}">📷</span>`;
+                    return `<button type="button" class="rm-preview-tile" data-rm-prev="${esc(fid)}" title="${esc(f.name)}">${inner}</button>`;
+                  })
+                  .join("")
+              : `<div class="muted" style="grid-column:1/-1;font-size:0.8rem;">No image previews available.</div>`;
+            strip.querySelectorAll("[data-rm-prev]").forEach((btn) => {
+              btn.addEventListener("click", () => lightbox.open(previewFiles, btn.dataset.rmPrev));
+            });
+            hydrateThumbPlaceholders(strip, { autoGenerate: true, fileList: previewFiles });
+          }
+
+          activeGpsPoints = gpsFiles.map((f) => ({
+            id: f.driveFileId || f.id,
+            name: f.name,
+            lat: Number(f.gps.lat),
+            lng: Number(f.gps.lng),
+          }));
+
+          if (!selectedAnchor && activeGpsPoints.length > 0) {
+            const sum = summarizeGeotaggedPoints(activeGpsPoints);
+            if (sum.centroid) {
+              selectedAnchor = sum.centroid;
+              if (geoInput && !geoInput.value.trim()) {
+                geoInput.value = `${sum.centroid.lat.toFixed(5)}, ${sum.centroid.lng.toFixed(5)}`;
+              }
+              if (locInput && !locInput.value.trim()) {
+                lookupPlaceName(sum.centroid.lat, sum.centroid.lng).then((place) => {
+                  if (place && stepToken === rmStepToken && locInput && !locInput.value.trim()) {
+                    locInput.value = place;
+                    refreshRmPreview();
+                  }
+                });
+              }
+            }
+          }
+
+          renderGpsList();
+          initRmMap(activeGpsPoints);
+          refreshRmPreview();
+        })
+        .catch(() => {
+          if (stepToken !== rmStepToken) return;
+          const pCount = document.getElementById("rmPreviewCount");
+          if (pCount) pCount.textContent = "Preview load failed";
+          renderGpsList();
+          initRmMap([]);
+        });
     };
 
     renderStep();

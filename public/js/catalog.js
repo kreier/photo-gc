@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.4.0";
+} from "./curation.js?v=1.5.0";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -551,6 +551,37 @@ export class CatalogClient {
     const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     const nextCursor = snap.docs.length === pageSize ? snap.docs[snap.docs.length - 1] : null;
     return { items, nextCursor };
+  }
+
+  async fetchFolderPreviewAndGps(folderId, { maxFiles = 40 } = {}) {
+    if (!folderId) return { previewFiles: [], gpsFiles: [], totalFetched: 0 };
+    const snap = await this.db
+      .collection("files")
+      .where("parentId", "==", String(folderId))
+      .orderBy("takenAt", "desc")
+      .limit(maxFiles)
+      .get();
+    this._recordReads(snap.size);
+    const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const images = docs.filter((f) => String(f.mimeType || "").startsWith("image/"));
+    // Prefer photos that already have ready thumbnails for instant visual preview
+    const sortedPreview = images.slice().sort((a, b) => {
+      const ar = a.thumbStatus === "ready" && a.thumbPath ? 0 : 1;
+      const br = b.thumbStatus === "ready" && b.thumbPath ? 0 : 1;
+      if (ar !== br) return ar - br;
+      return String(b.takenAt || "").localeCompare(String(a.takenAt || ""));
+    });
+    const previewFiles = sortedPreview.slice(0, 5);
+    const gpsFiles = docs
+      .filter(
+        (f) =>
+          f.hasGps &&
+          f.gps &&
+          Number.isFinite(Number(f.gps.lat)) &&
+          Number.isFinite(Number(f.gps.lng))
+      )
+      .slice(0, 5);
+    return { previewFiles, gpsFiles, totalFetched: docs.length };
   }
 
   async fetchStackMembers(stackId) {

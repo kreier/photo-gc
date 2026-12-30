@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-30
+
+### Added
+- **Full-screen non-blocking `Review & Rename` Studio** (`public/js/app.js`, `public/js/curation.js`, `public/js/catalog.js`, `public/css/styles.css`):
+  - Expanded modal to full-screen 2-column layout (`min(1360px, 97vw)`).
+  - **Non-blocking background commits:** **`Confirm & Rename → Next`** (`Enter`) advances instantly while Drive rename and `README.md` update run asynchronously, showing a floating 1.8s toast notification and live in-flight/done/failed header badges.
+  - **Folder preview strip:** Loads up to **5 images** per folder via `fetchFolderPreviewAndGps()` (single indexed Firestore query) with automatic background WebP thumbnail generation and click-to-open Lightbox.
+  - **Editable Event Title:** Synchronizes live into both YAML frontmatter `title:` and the Markdown `# Heading` (`syncMarkdownHeadingTitle`).
+  - **Geotagged files & confirmation map:** Lists up to **5 geotagged photos** with Haversine distances and pairwise spread (`haversineDistanceKm`, `formatDistance`, `summarizeGeotaggedPoints`), renders a zoomed-in Leaflet map with clickable markers and click-to-set pin, **`Use centroid`**, and optional OpenStreetMap Nominatim place-name lookup to populate `location` & `geo`.
+- **Completed live Firestore `rootRole` backfill**: Stamped `rootRole: "staging"` onto all `112,619` legacy `raw/` docs (`0` errors, `0` unknown paths).
+- Bumped frontend version and PWA shell cache to `v1.5.0` (`photo-gc-shell-v33`).
+
 ## [1.4.0] - 2026-12-30
 
 ### Added
