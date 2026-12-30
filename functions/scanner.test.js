@@ -440,7 +440,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v31");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v32");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -857,4 +857,60 @@ test("v1.3.0: README geo frontmatter, duration, leaderboard sorting & On This Da
   const otd = mod.findOnThisDayEvents(evs, new Date("2026-12-30T12:00:00Z"));
   assert.equal(otd.length, 1);
   assert.equal(otd[0].relPath, "a");
+});
+
+test("v1.4.0: geo validation, date->folder sync & full frontmatter validator", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  assert.equal(mod.parseGeoCoords("").empty, true);
+  assert.equal(mod.parseGeoCoords("10.7769, 106.7009").valid, true);
+  assert.equal(mod.parseGeoCoords("95, 10").valid, false);
+  assert.equal(mod.parseGeoCoords("not-coords").valid, false);
+
+  assert.equal(
+    mod.buildEventFolderNameFromDates("2024-03-10", "2024-03-10", "Trung Tam Pictures"),
+    "2024-03-10_trung-tam-pictures"
+  );
+  assert.equal(
+    mod.buildEventFolderNameFromDates("2024-03-10", "2024-03-15", "2024-03-01_trung-tam-pictures"),
+    "2024-03-10_to_03-15_trung-tam-pictures"
+  );
+
+  const ok = mod.validateEventFrontmatter(
+    {
+      id: "2024-03-10_trung-tam-pictures",
+      title: "Trung Tam Pictures",
+      date_start: "2024-03-10",
+      date_end: "2024-03-10",
+      geo: "10.7769, 106.7009",
+      visibility: "private",
+    },
+    "2024-03-10_trung-tam-pictures",
+    "2024"
+  );
+  assert.equal(ok.valid, true);
+  assert.equal(ok.clean, true);
+
+  const bad = mod.validateEventFrontmatter(
+    {
+      id: "wrong-id",
+      title: "",
+      date_start: "2024-03-15",
+      date_end: "2024-03-10",
+      geo: "200, 10",
+      visibility: "private",
+    },
+    "2024-03-15_test",
+    "2024"
+  );
+  assert.equal(bad.valid, false);
+  assert.ok(bad.errCount >= 3);
+  assert.ok(bad.byField.id);
+  assert.ok(bad.byField.title);
+  assert.ok(bad.byField.date_end);
+  assert.ok(bad.byField.geo);
 });

@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.3.0";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v31";
+export const APP_VERSION = "1.4.0";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v32";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -1657,4 +1657,130 @@ export function findOnThisDayEvents(events = [], dateObj = new Date()) {
       return smd === target || (smd <= target && target <= emd);
     })
     .sort((a, b) => String(b.year || "").localeCompare(String(a.year || "")));
+}
+
+/**
+ * Parse `"lat, lng"` string into validated coordinates.
+ */
+export function parseGeoCoords(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return { valid: true, empty: true, lat: null, lng: null };
+  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
+  if (!m) {
+    return { valid: false, empty: false, error: "Expected 'lat, lng' (e.g. 10.7769, 106.7009)" };
+  }
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+    return { valid: false, empty: false, error: "Latitude must be between -90 and 90" };
+  }
+  if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+    return { valid: false, empty: false, error: "Longitude must be between -180 and 180" };
+  }
+  return { valid: true, empty: false, lat, lng };
+}
+
+/**
+ * Build canonical event folder name from ISO dates + existing slug/title.
+ */
+export function buildEventFolderNameFromDates(dateStart, dateEnd, slugOrName) {
+  const ds = String(dateStart || "").trim();
+  const de = String(dateEnd || ds).trim();
+  const rawTail = String(slugOrName || "")
+    .replace(/^\d{4}-\d{2}-\d{2}_(?:to_\d{2}-\d{2}_)?/, "")
+    .replace(/^\d{2}-\d{2}_(?:to_\d{2}-\d{2}_)?/, "")
+    .replace(/^\d{4}[_ -]+/, "");
+  const slug = slugifyEventSegment(rawTail || slugOrName || "event") || "event";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return slug;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(de) && de > ds) {
+    if (de.slice(0, 4) === ds.slice(0, 4)) {
+      return `${ds}_to_${de.slice(5, 10)}_${slug}`;
+    }
+    return `${ds}_to_${de}_${slug}`;
+  }
+  return `${ds}_${slug}`;
+}
+
+/**
+ * Validate event frontmatter & folder name consistency (ADR-0010).
+ */
+export function validateEventFrontmatter(meta = {}, targetFolderName = "", parentYear = "") {
+  const folder = String(targetFolderName || "").trim();
+  const id = String(meta.id || "").trim();
+  const title = String(meta.title || "").trim();
+  const ds = String(meta.date_start || "").trim();
+  const de = String(meta.date_end || "").trim();
+  const vis = String(meta.visibility || "").trim().toLowerCase();
+  const issues = [];
+  const byField = {};
+
+  const push = (field, level, message) => {
+    const it = { field, level, message };
+    issues.push(it);
+    if (!byField[field] || level === "err") byField[field] = it;
+  };
+
+  if (!folder) {
+    push("folder", "err", "Folder name is required");
+  } else if (/[\\/\x00-\x1F\x7F]/.test(folder) || folder === "." || folder === "..") {
+    push("folder", "err", "Invalid characters in folder name");
+  } else if (!isCanonicalEventFolderName(folder)) {
+    push("folder", "warn", "Use YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug");
+  } else if (parentYear && /^\d{4}$/.test(parentYear) && !folder.startsWith(`${parentYear}-`)) {
+    push("folder", "warn", `Year prefix differs from parent folder (${parentYear})`);
+  }
+
+  if (!id) {
+    push("id", "err", "Frontmatter id is required");
+  } else if (folder && isCanonicalEventFolderName(folder) && id !== folder) {
+    push("id", "warn", "Frontmatter id differs from folder name");
+  }
+
+  if (!title) {
+    push("title", "err", "Title is required");
+  }
+
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  const dsValid = isoRe.test(ds) && isValidMonthDay(ds.slice(5, 7), ds.slice(8, 10));
+  if (!ds) {
+    push("date_start", "err", "date_start is required");
+  } else if (!dsValid) {
+    push("date_start", "err", "Use YYYY-MM-DD");
+  }
+
+  if (de) {
+    const deValid = isoRe.test(de) && isValidMonthDay(de.slice(5, 7), de.slice(8, 10));
+    if (!deValid) {
+      push("date_end", "err", "Use YYYY-MM-DD");
+    } else if (dsValid && de < ds) {
+      push("date_end", "err", "date_end cannot be before date_start");
+    }
+  }
+
+  if (dsValid && folder && isCanonicalEventFolderName(folder)) {
+    const folderStart = folder.slice(0, 10);
+    if (folderStart !== ds) {
+      push("date_start", "warn", `Differs from folder date (${folderStart})`);
+    }
+  }
+
+  const geoCheck = parseGeoCoords(meta.geo);
+  if (!geoCheck.valid) {
+    push("geo", "err", geoCheck.error);
+  }
+
+  if (!VALID_VISIBILITIES.includes(vis)) {
+    push("visibility", "err", "Must be private, shared, or public");
+  }
+
+  const errCount = issues.filter((i) => i.level === "err").length;
+  const warnCount = issues.filter((i) => i.level === "warn").length;
+  return {
+    valid: errCount === 0,
+    clean: errCount === 0 && warnCount === 0,
+    errCount,
+    warnCount,
+    issues,
+    byField,
+  };
 }

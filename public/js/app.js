@@ -13,6 +13,7 @@ import {
   DELETE_REASONS,
   buildBlankReadmeTemplate,
   buildEventCatalogJson,
+  buildEventFolderNameFromDates,
   buildFolderTree,
   classifyLibraryEventFolders,
   collapseBurstStacksForGrid,
@@ -26,13 +27,16 @@ import {
   formatTimestamp,
   isCanonicalEventFolderName,
   normalizeCameraMap,
+  parseEventFolderName,
   parseTagList,
   resolveEffectiveRootRole,
+  slugifyEventSegment,
   sortEventsForLeaderboard,
   sortMapDesc,
   sortYearAsc,
-} from "./curation.js?v=1.3.0";
-import { PhotoLightbox } from "./lightbox.js?v=1.3.0";
+  validateEventFrontmatter,
+} from "./curation.js?v=1.4.0";
+import { PhotoLightbox } from "./lightbox.js?v=1.4.0";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -506,7 +510,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.key === "Escape" && !lightbox.isOpen()) closeDrawer();
   });
 
-  function hydrateThumbPlaceholders(rootEl) {
+  const thumbGenInFlight = new Set();
+
+  function hydrateThumbPlaceholders(rootEl, { autoGenerate = false } = {}) {
     rootEl.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
       const path = placeholder.dataset.thumbPath;
       if (!path) return;
@@ -525,6 +531,56 @@ document.addEventListener("DOMContentLoaded", () => {
         })
         .catch(() => {});
     });
+
+    if (!autoGenerate || !functions) return;
+    // Queue missing image thumbnails in the background with gentle concurrency (3 at a time).
+    const fileById = new Map(state.files.items.map((f) => [String(f.driveFileId || f.id), f]));
+    const pending = [];
+    rootEl.querySelectorAll("[data-thumb-for]:not([data-thumb-path])").forEach((placeholder) => {
+      const fid = String(placeholder.dataset.thumbFor || "");
+      if (!fid || thumbGenInFlight.has(fid)) return;
+      const f = fileById.get(fid);
+      if (!f) return;
+      const mime = String(f.mimeType || "");
+      if (!mime.startsWith("image/")) return;
+      if (f.thumbStatus === "ready" || f.thumbStatus === "error") return;
+      pending.push({ fid, file: f, placeholder });
+    });
+
+    if (!pending.length) return;
+    let cursor = 0;
+    const CONCURRENCY = 3;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const job = pending[cursor++];
+        if (!job.placeholder.isConnected) continue;
+        thumbGenInFlight.add(job.fid);
+        try {
+          const res = await catalog.getThumbnailUrl(job.file, { generateIfMissing: true });
+          if (res && res.url) {
+            job.file.thumbPath = res.thumbPath;
+            job.file.thumbStatus = "ready";
+            if (job.placeholder.isConnected) {
+              const img = document.createElement("img");
+              img.src = res.url;
+              img.alt = "";
+              if (job.placeholder.dataset.thumbCls) {
+                img.className = job.placeholder.dataset.thumbCls;
+              }
+              img.loading = "lazy";
+              job.placeholder.replaceWith(img);
+            }
+          }
+        } catch (_err) {
+          job.file.thumbStatus = "error";
+        } finally {
+          thumbGenInFlight.delete(job.fid);
+        }
+      }
+    };
+    for (let i = 0; i < Math.min(CONCURRENCY, pending.length); i++) {
+      worker();
+    }
   }
 
   async function loadPublicDashboard() {
@@ -1854,9 +1910,25 @@ document.addEventListener("DOMContentLoaded", () => {
         })
         .join("");
 
+      const stagingTotal = Number(state.zoneStats?.zones?.staging?.totalFiles ?? state.stats?.stagingFiles ?? 0);
+      const emptyLibraryHtml =
+        state.activeZone === "staging" &&
+        !state.files.filterParent &&
+        !state.files.filterYear &&
+        !state.files.filterCuration &&
+        stagingTotal > 0
+          ? `<div class="banner warn">
+               <strong>RAW zone files are indexed (${stagingTotal.toLocaleString()} files) — missing <code>rootRole: "staging"</code> tag.</strong>
+               <div style="margin-top:0.35rem;font-size:0.84rem;">
+                 Those <code>raw/</code> documents were created before <code>v1.1.0</code> introduced multi-zone <code>rootRole</code> tags (ADR-0008), so the Library query <code>where("rootRole", "==", "staging")</code> returns 0 rows.
+                 Open the <strong>Folders</strong> tab to browse <code>RAW</code> folders directly by <code>parentId</code> right now, or run <strong>Scan Metadata</strong> / backfill <code>rootRole: "staging"</code> on legacy <code>raw/</code> docs to enable the full RAW grid.
+               </div>
+             </div>`
+          : `<div class="panel muted">No photos match this filter.</div>`;
+
       mainListingHtml = visibleItems.length
         ? `<div class="photo-grid">${tilesHtml}</div>`
-        : `<div class="panel muted">No photos match this filter.</div>`;
+        : emptyLibraryHtml;
     } else {
       const rowsDesktop = visibleItems
         .map((f) => {
@@ -2173,7 +2245,7 @@ document.addEventListener("DOMContentLoaded", () => {
       drawLibraryView();
     });
 
-    hydrateThumbPlaceholders(viewContent);
+    hydrateThumbPlaceholders(viewContent, { autoGenerate: true });
     document.getElementById("loadMoreFiles")?.addEventListener("click", () => loadFilesPage(true));
   }
 
@@ -2369,312 +2441,768 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function openEventEditorDrawer(entry, refreshCallback) {
-    const p = entry.parsed || {};
-    const buildCurrentMeta = () => ({
-      id: (document.getElementById("evId")?.value || "").trim(),
-      title: (document.getElementById("evTitle")?.value || "").trim(),
-      date_start: (document.getElementById("evDateStart")?.value || "").trim(),
-      date_end: (document.getElementById("evDateEnd")?.value || "").trim(),
-      location: (document.getElementById("evLocation")?.value || "").trim(),
-      geo: (document.getElementById("evGeo")?.value || "").trim(),
-      people: parseTagList(document.getElementById("evPeople")?.value || ""),
-      tags: parseTagList(document.getElementById("evTags")?.value || ""),
-      cover: (document.getElementById("evCover")?.value || "").trim(),
-      visibility: document.getElementById("evVisibility")?.value || "private",
-    });
-
-    const initialReadme = formatEventReadme(
-      {
-        id: entry.eventId,
-        title: entry.title,
-        date_start: entry.dateStart,
-        date_end: entry.dateEnd,
-        location: entry.location,
-        geo: entry.geo,
-        people: entry.people,
-        tags: entry.tags,
-        cover: entry.cover,
-        visibility: entry.visibility,
-      },
-      entry.body
-    );
-
-    const renameStateHtml = isCanonicalEventFolderName(entry.targetFolderName)
-      ? `<span class="badge ok">Valid canonical name</span>`
-      : `<span class="badge warn">Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug</span>`;
-
-    openDrawer(
-      `Curate Event: ${entry.currentName}`,
-      `<div class="kv-grid">
-         <div class="kv-key">Current Path</div><div class="kv-val mono">${esc(entry.relPath)}</div>
-         <div class="kv-key">Folder ID</div><div class="kv-val mono">${esc(entry.folderId)}</div>
-         <div class="kv-key">Files</div><div class="kv-val">${entry.totalFiles.toLocaleString()} (${esc(formatBytes(entry.totalBytes))})${entry.durationDays ? ` · ${entry.durationDays} day${entry.durationDays === 1 ? "" : "s"}` : ""}</div>
-         <div class="kv-key">Classification</div><div class="kv-val">${eventCategoryBadge(p.category)} <span class="muted" style="font-size:0.78rem;">${esc(p.note || "")}</span></div>
-         <div class="kv-key">README Status</div><div class="kv-val">${readmeStatusBadge(entry.readmeStatus)}</div>
-       </div>
-
-       <div class="form-stack">
-         <div class="form-field">
-           <label for="evTargetFolder" style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
-             <span>Standardized Folder Name</span>
-             <span id="evTargetBadge">${renameStateHtml}</span>
-           </label>
-           <input id="evTargetFolder" type="text" class="mono" value="${esc(entry.targetFolderName)}" />
-         </div>
-
-         <div class="form-grid-2">
-           <div class="form-field">
-             <label for="evId">Frontmatter ID</label>
-             <input id="evId" type="text" class="mono" value="${esc(entry.eventId)}" />
-           </div>
-           <div class="form-field">
-             <label for="evVisibility">Visibility Tier</label>
-             <select id="evVisibility">
-               <option value="private" ${entry.visibility === "private" ? "selected" : ""}>private (Owner only)</option>
-               <option value="shared" ${entry.visibility === "shared" ? "selected" : ""}>shared (Allowlisted Gmail)</option>
-               <option value="public" ${entry.visibility === "public" ? "selected" : ""}>public (No login required)</option>
-             </select>
-           </div>
-         </div>
-
-         <div class="form-field">
-           <label for="evTitle">Title</label>
-           <input id="evTitle" type="text" value="${esc(entry.title)}" />
-         </div>
-
-         <div class="form-grid-2">
-           <div class="form-field">
-             <label for="evDateStart">date_start</label>
-             <input id="evDateStart" type="date" value="${esc(entry.dateStart)}" />
-           </div>
-           <div class="form-field">
-             <label for="evDateEnd">date_end</label>
-             <input id="evDateEnd" type="date" value="${esc(entry.dateEnd)}" />
-           </div>
-         </div>
-
-         <div class="form-grid-2">
-           <div class="form-field">
-             <label for="evLocation">Location</label>
-             <input id="evLocation" type="text" placeholder="e.g. Ho Chi Minh City, Vietnam" value="${esc(entry.location)}" />
-           </div>
-           <div class="form-field">
-             <label for="evGeo">Coordinates (lat, lng)</label>
-             <input id="evGeo" type="text" class="mono" placeholder="e.g. 10.7769, 106.7009" value="${esc(entry.geo || "")}" />
-           </div>
-         </div>
-
-         <div class="form-field">
-           <label for="evCover">Cover Filename</label>
-           <input id="evCover" type="text" placeholder="e.g. IMG_0042.JPG" value="${esc(entry.cover)}" />
-         </div>
-
-         <div class="form-grid-2">
-           <div class="form-field">
-             <label for="evPeople">People (comma-separated)</label>
-             <input id="evPeople" type="text" placeholder="e.g. Alice, Bob" value="${esc((entry.people || []).join(", "))}" />
-           </div>
-           <div class="form-field">
-             <label for="evTags">Tags (comma-separated)</label>
-             <input id="evTags" type="text" placeholder="e.g. travel, family" value="${esc((entry.tags || []).join(", "))}" />
-           </div>
-         </div>
-
-         <div class="form-field">
-           <label for="evBody">Markdown Notes (below frontmatter)</label>
-           <textarea id="evBody" placeholder="Optional event description or highlights…">${esc(entry.body || "")}</textarea>
-         </div>
-       </div>
-
-       <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
-         <button id="evBtnSaveDraft" type="button">Save Draft</button>
-         <button id="evBtnSaveAndRename" type="button" class="secondary">Save &amp; Queue Rename</button>
-         ${
-           state.eventCuration.driveEditConfig.enabled
-             ? `<button id="evBtnRenameLive" type="button" class="secondary" ${entry.targetFolderName !== entry.currentName ? "" : "disabled"}>Rename Folder Now</button>
-                <button id="evBtnUpdateReadmeLive" type="button" class="secondary">Update README.md on Drive</button>`
-             : ""
-         }
-         <button id="evBtnOpenLibrary" type="button" class="secondary">Browse Photos</button>
-       </div>
-       <div id="evSaveMsg" class="muted" style="font-size:0.8rem;"></div>
-
-       <div>
-         <div class="section-heading" style="margin-bottom:0.4rem;">
-           <span>README.md Preview</span>
-           <span style="display:inline-flex;gap:0.35rem;">
-             <button id="evBtnCopyReadme" type="button" class="secondary icon-btn">Copy</button>
-             <button id="evBtnDlReadme" type="button" class="secondary icon-btn">Download README.md</button>
-           </span>
-         </div>
-         <pre id="evReadmePreview" class="event-readme-preview">${esc(initialReadme)}</pre>
-       </div>`
-    );
-
-    const refreshPreview = () => {
-      const targetVal = (document.getElementById("evTargetFolder")?.value || "").trim();
-      const badgeEl = document.getElementById("evTargetBadge");
-      if (badgeEl) {
-        badgeEl.innerHTML = isCanonicalEventFolderName(targetVal)
-          ? `<span class="badge ok">Valid canonical name</span>`
-          : `<span class="badge warn">Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug</span>`;
-      }
-      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
-      const pre = document.getElementById("evReadmePreview");
-      if (pre) pre.textContent = md;
-    };
-
-    ["evTargetFolder", "evId", "evVisibility", "evTitle", "evDateStart", "evDateEnd", "evLocation", "evGeo", "evCover", "evPeople", "evTags", "evBody"].forEach(
-      (id) => {
-        document.getElementById(id)?.addEventListener("input", refreshPreview);
-        document.getElementById(id)?.addEventListener("change", refreshPreview);
-      }
-    );
-
-    document.getElementById("evBtnCopyReadme")?.addEventListener("click", async () => {
-      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
-      try {
-        await navigator.clipboard.writeText(md);
-        const msg = document.getElementById("evSaveMsg");
-        if (msg) msg.textContent = "Copied README.md to clipboard.";
-      } catch (_err) {
-        const msg = document.getElementById("evSaveMsg");
-        if (msg) msg.textContent = "Clipboard unavailable — use Download README.md.";
-      }
-    });
-
-    document.getElementById("evBtnDlReadme")?.addEventListener("click", () => {
-      const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
-      downloadTextFile("README.md", md);
-    });
-
-    document.getElementById("evBtnOpenLibrary")?.addEventListener("click", () => {
-      closeDrawer();
-      state.files.filterParent = entry.folderId;
-      state.files.filterYear = "";
-      state.files.filterRole = "canonical";
-      state.files.filterCuration = "";
-      state.files.filterState = "all";
-      state.files.items = [];
-      state.files.cursor = null;
-      switchTab("library");
-    });
-
-    const persistDraft = async (queueRename = false) => {
-      const msg = document.getElementById("evSaveMsg");
-      const meta = buildCurrentMeta();
-      const targetFolderName = (document.getElementById("evTargetFolder")?.value || "").trim();
-      const body = (document.getElementById("evBody")?.value || "").trim();
-      try {
-        const saved = await catalog.saveEventDraft(entry.folderId, {
-          ...meta,
-          eventId: meta.id || targetFolderName || entry.currentName,
-          relPath: entry.relPath,
-          year: entry.year,
-          currentName: entry.currentName,
-          targetFolderName,
-          body,
-        });
-        state.eventCuration.draftsByFolderId[entry.folderId] = saved;
-        let note = "Saved README draft to Firestore (events/).";
-        if (queueRename && targetFolderName && targetFolderName !== entry.currentName) {
-          const op = await catalog.queueOperation({
-            type: "rename",
-            targetType: "folder",
-            driveFileId: entry.folderId,
-            fromRootId: "primary",
-            fromRootRole: "canonical",
-            fromState: "present",
-            fromParentId: entry.parentId || "",
-            fromRelPath: entry.relPath,
-            fromName: entry.currentName,
-            targetName: targetFolderName,
-            targetRelPath: `library/${entry.year}/${targetFolderName}`,
-            reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${targetFolderName}`,
-            requestedBy: auth.currentUser?.email || null,
-          });
-          note += ` Queued folder rename op ${op.id} (Review → Operations).`;
-        } else if (queueRename && targetFolderName === entry.currentName) {
-          note += " Folder name unchanged — no rename queued.";
-        }
-        if (msg) msg.textContent = note;
-        if (refreshCallback) refreshCallback();
-      } catch (err) {
-        if (msg) msg.textContent = `Save failed: ${err.message}`;
-      }
-    };
-
-    document.getElementById("evBtnSaveDraft")?.addEventListener("click", () => persistDraft(false));
-    document.getElementById("evBtnSaveAndRename")?.addEventListener("click", () => persistDraft(true));
-
-    document.getElementById("evBtnRenameLive")?.addEventListener("click", async () => {
-      const msg = document.getElementById("evSaveMsg");
-      const targetFolderName = (document.getElementById("evTargetFolder")?.value || "").trim();
-      if (!targetFolderName || targetFolderName === entry.currentName) {
-        if (msg) msg.textContent = "Folder name unchanged.";
-        return;
-      }
-      const ok = window.confirm(
-        `Rename this folder directly on Google Drive?\n\n${entry.currentName}  →  ${targetFolderName}\n\nUses service account Edit Mode (indexer@photo-gc.iam.gserviceaccount.com).`
-      );
-      if (!ok) return;
-      if (msg) msg.textContent = "Renaming folder on Google Drive…";
-      try {
-        const res = await catalog.renameDriveFolderLive(entry.folderId, targetFolderName);
-        const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
-        if (fHit) {
-          const oldPrefix = fHit.relPath ? `${fHit.relPath}/` : "";
-          fHit.name = res.newName;
-          fHit.relPath = res.newRelPath;
-          if (oldPrefix && res.newRelPath) {
-            for (const c of state.folders) {
-              if (c !== fHit && typeof c.relPath === "string" && c.relPath.startsWith(oldPrefix)) {
-                c.relPath = `${res.newRelPath}/${c.relPath.slice(oldPrefix.length)}`;
-              }
-            }
+  function applyLocalFolderRename(folderId, res) {
+    const fHit = state.folders.find((f) => String(f.folderId || f.id) === String(folderId));
+    if (fHit) {
+      const oldPrefix = fHit.relPath ? `${fHit.relPath}/` : "";
+      fHit.name = res.newName;
+      fHit.relPath = res.newRelPath;
+      if (oldPrefix && res.newRelPath) {
+        for (const c of state.folders) {
+          if (c !== fHit && typeof c.relPath === "string" && c.relPath.startsWith(oldPrefix)) {
+            c.relPath = `${res.newRelPath}/${c.relPath.slice(oldPrefix.length)}`;
           }
         }
-        entry.currentName = res.newName;
-        entry.relPath = res.newRelPath;
-        if (msg) msg.textContent = `Renamed on Drive: ${res.previousName} → ${res.newName}.`;
-        if (refreshCallback) refreshCallback();
-      } catch (err) {
-        if (msg) msg.textContent = `Live rename failed: ${err.message}`;
+      }
+    }
+  }
+
+  function closeEventModal() {
+    const existing = document.getElementById("evModalBackdrop");
+    if (existing) {
+      if (existing._cleanup) existing._cleanup();
+      existing.remove();
+    }
+  }
+
+  /**
+   * Fixed-position Event Rename Review Modal (ADR-0010).
+   * Freezes the queue snapshot so renaming never shifts button positions under the cursor.
+   * Shortcuts: Enter = Confirm & Next, S / ArrowRight = Skip, ArrowLeft = Prev, Esc = Close.
+   */
+  function openRenameReviewModal(queue = [], startIndex = 0, refreshCallback = null) {
+    const items = (queue || []).slice();
+    if (!items.length) return;
+    closeEventModal();
+
+    let idx = Math.max(0, Math.min(startIndex, items.length - 1));
+    let busy = false;
+    const stats = { renamed: 0, skipped: 0 };
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "evModalBackdrop";
+    backdrop.className = "ev-modal-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    document.body.appendChild(backdrop);
+
+    const onKeyDown = (e) => {
+      if (busy) return;
+      const tag = (e.target && e.target.tagName) || "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeEventModal();
+        if (refreshCallback && stats.renamed > 0) refreshCallback();
+      } else if (!typing && e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (idx > 0) { idx -= 1; renderStep(); }
+      } else if (!typing && (e.key === "ArrowRight" || e.key.toLowerCase() === "s")) {
+        e.preventDefault();
+        advanceSkip();
+      } else if (e.key === "Enter" && !typing) {
+        e.preventDefault();
+        document.getElementById("rmBtnConfirmNext")?.click();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    backdrop._cleanup = () => window.removeEventListener("keydown", onKeyDown);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop && !busy) {
+        closeEventModal();
+        if (refreshCallback && stats.renamed > 0) refreshCallback();
       }
     });
 
-    document.getElementById("evBtnUpdateReadmeLive")?.addEventListener("click", async () => {
-      const msg = document.getElementById("evSaveMsg");
-      const meta = buildCurrentMeta();
-      const body = (document.getElementById("evBody")?.value || "").trim();
-      const md = formatEventReadme(meta, body);
-      const ok = window.confirm(
-        `Overwrite the existing README.md inside ${entry.relPath} on Google Drive?\n\n(Service account Edit Mode can update an existing README.md, but cannot create a new file.)`
-      );
-      if (!ok) return;
-      if (msg) msg.textContent = "Updating README.md on Google Drive…";
-      try {
-        const res = await catalog.updateDriveReadmeLive(entry.folderId, md);
-        const saved = await catalog.saveEventDraft(entry.folderId, {
-          ...meta,
-          eventId: meta.id || (document.getElementById("evTargetFolder")?.value || "").trim() || entry.currentName,
-          relPath: entry.relPath,
-          year: entry.year,
-          currentName: entry.currentName,
-          targetFolderName: (document.getElementById("evTargetFolder")?.value || "").trim(),
-          body,
-          driveReadmeFileId: res.readmeFileId,
-        });
-        state.eventCuration.draftsByFolderId[entry.folderId] = saved;
-        const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
-        if (fHit) fHit.hasReadme = true;
-        if (msg) msg.textContent = `Updated README.md on Google Drive (file ${res.readmeFileId}).`;
-        if (refreshCallback) refreshCallback();
-      } catch (err) {
-        if (msg) msg.textContent = `README update failed: ${err.message}`;
+    const advanceSkip = () => {
+      stats.skipped += 1;
+      if (idx < items.length - 1) {
+        idx += 1;
+        renderStep();
+      } else {
+        renderDone();
       }
+    };
+
+    const renderDone = () => {
+      backdrop.innerHTML = `
+        <div class="ev-modal">
+          <div class="ev-modal-header">
+            <strong style="font-size:1rem;">Rename Review Complete</strong>
+            <button type="button" class="secondary icon-btn" id="rmBtnClose">Close</button>
+          </div>
+          <div class="ev-modal-body" style="align-items:center;text-align:center;padding:2rem 1.5rem;">
+            <div style="font-size:2.2rem;">✓</div>
+            <h3>Finished ${items.length} folder${items.length === 1 ? "" : "s"}</h3>
+            <p class="muted">Renamed: <strong>${stats.renamed}</strong> &middot; Skipped: <strong>${stats.skipped}</strong></p>
+          </div>
+          <div class="ev-modal-footer" style="justify-content:flex-end;">
+            <button type="button" id="rmBtnDone">Done &amp; Refresh List</button>
+          </div>
+        </div>`;
+      const finish = () => {
+        closeEventModal();
+        if (refreshCallback) refreshCallback();
+      };
+      document.getElementById("rmBtnClose")?.addEventListener("click", finish);
+      document.getElementById("rmBtnDone")?.addEventListener("click", finish);
+    };
+
+    const renderStep = () => {
+      const entry = items[idx];
+      const editEnabled = state.eventCuration.driveEditConfig.enabled;
+      const pct = Math.round(((idx + 1) / items.length) * 100);
+      const isCanon = isCanonicalEventFolderName(entry.targetFolderName);
+      const unchanged = !entry.targetFolderName || entry.targetFolderName === entry.currentName;
+
+      backdrop.innerHTML = `
+        <div class="ev-modal">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+              <strong style="font-size:1rem;">Review &amp; Rename (${idx + 1} / ${items.length})</strong>
+              <span class="badge muted">${stats.renamed} renamed · ${stats.skipped} skipped</span>
+              ${eventCategoryBadge(entry.parsed?.category)}
+            </div>
+            <button type="button" class="secondary icon-btn" id="rmBtnClose">Close (Esc)</button>
+          </div>
+          <div class="progress-track" style="border-radius:0;height:4px;"><div class="progress-fill" style="width:${pct}%;"></div></div>
+          <div class="ev-modal-body">
+            <div class="ev-rename-diff">
+              <div class="ev-diff-box">
+                <div class="ev-diff-label">Current (${esc(entry.year)})</div>
+                <div class="ev-diff-name">${esc(entry.currentName)}</div>
+              </div>
+              <div style="font-size:1.3rem;color:var(--accent);text-align:center;">→</div>
+              <div class="ev-diff-box">
+                <div class="ev-diff-label">New Folder Name</div>
+                <input id="rmTargetInput" type="text" class="mono" style="width:100%;font-weight:700;padding:0.4rem 0.55rem;" value="${esc(entry.targetFolderName)}" />
+                <div id="rmTargetVal" class="ev-val-msg ${isCanon ? "ok" : "warn"}">
+                  ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug"}
+                </div>
+              </div>
+            </div>
+
+            <div class="kv-grid">
+              <div class="kv-key">Event Title</div><div class="kv-val"><strong>${esc(entry.title)}</strong></div>
+              <div class="kv-key">Dates</div><div class="kv-val mono">${esc(entry.dateStart || "—")}${entry.dateEnd && entry.dateEnd !== entry.dateStart ? ` → ${esc(entry.dateEnd)}` : ""}${entry.durationDays ? ` (${entry.durationDays}d)` : ""}</div>
+              <div class="kv-key">Photos</div><div class="kv-val">${entry.totalFiles.toLocaleString()} (${esc(formatBytes(entry.totalBytes))})</div>
+              <div class="kv-key">README.md</div><div class="kv-val">${readmeStatusBadge(entry.readmeStatus)} ${entry.hasGeo ? `<span class="badge ok">Geo</span>` : `<span class="badge muted">No geo</span>`}</div>
+              <div class="kv-key">Folder ID</div><div class="kv-val mono muted">${esc(entry.folderId)}</div>
+            </div>
+
+            ${
+              !editEnabled
+                ? `<div class="banner warn" style="margin:0;">Drive Edit Mode is <strong>OFF</strong> — clicking Confirm will <strong>queue</strong> this rename in Review → Operations (turn ON Drive Edit Mode on the Events page for live renames).</div>`
+                : ""
+            }
+            <div id="rmStatusMsg" class="muted" style="font-size:0.82rem;min-height:1.2rem;"></div>
+          </div>
+          <div class="ev-modal-footer">
+            <div style="display:flex;gap:0.45rem;">
+              <button type="button" class="secondary" id="rmBtnPrev" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
+              <button type="button" class="secondary" id="rmBtnOpenCurate">Open Full Curate</button>
+            </div>
+            <div style="display:flex;gap:0.5rem;">
+              <button type="button" class="secondary" id="rmBtnSkip">Skip (S)</button>
+              <button type="button" id="rmBtnConfirmNext" ${unchanged ? "disabled" : ""}>
+                ${editEnabled ? "Confirm & Rename → Next" : "Queue Rename → Next"}
+              </button>
+            </div>
+          </div>
+        </div>`;
+
+      const input = document.getElementById("rmTargetInput");
+      const valEl = document.getElementById("rmTargetVal");
+      const confirmBtn = document.getElementById("rmBtnConfirmNext");
+      const msgEl = document.getElementById("rmStatusMsg");
+
+      const syncTargetState = () => {
+        const nextVal = (input?.value || "").trim();
+        const canon = isCanonicalEventFolderName(nextVal);
+        if (valEl) {
+          valEl.className = `ev-val-msg ${canon ? "ok" : "warn"}`;
+          valEl.textContent = canon
+            ? "✓ Valid canonical name"
+            : "⚠ Expected YYYY-MM-DD_slug or YYYY-MM-DD_to_MM-DD_slug";
+        }
+        if (confirmBtn) {
+          const invalid = !nextVal || /[\\/\x00-\x1F\x7F]/.test(nextVal) || nextVal === entry.currentName;
+          confirmBtn.disabled = busy || invalid;
+        }
+      };
+      input?.addEventListener("input", syncTargetState);
+
+      document.getElementById("rmBtnClose")?.addEventListener("click", () => {
+        closeEventModal();
+        if (refreshCallback && stats.renamed > 0) refreshCallback();
+      });
+      document.getElementById("rmBtnPrev")?.addEventListener("click", () => {
+        if (idx > 0) { idx -= 1; renderStep(); }
+      });
+      document.getElementById("rmBtnSkip")?.addEventListener("click", advanceSkip);
+      document.getElementById("rmBtnOpenCurate")?.addEventListener("click", () => {
+        closeEventModal();
+        openEventEditorDrawer(items, idx, refreshCallback);
+      });
+      confirmBtn?.addEventListener("click", async () => {
+        const nextName = (input?.value || "").trim();
+        if (!nextName || nextName === entry.currentName || busy) return;
+        busy = true;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = editEnabled ? "Renaming…" : "Queuing…";
+        if (msgEl) msgEl.textContent = editEnabled ? `Renaming ${entry.currentName} → ${nextName}…` : "Queuing rename operation…";
+        try {
+          if (editEnabled) {
+            const res = await catalog.renameDriveFolderLive(entry.folderId, nextName);
+            applyLocalFolderRename(entry.folderId, res);
+            entry.currentName = res.newName;
+            entry.relPath = res.newRelPath;
+            entry.targetFolderName = res.newName;
+          } else {
+            await catalog.queueOperation({
+              type: "rename",
+              targetType: "folder",
+              driveFileId: entry.folderId,
+              fromRootId: "primary",
+              fromRootRole: "canonical",
+              fromState: "present",
+              fromParentId: entry.parentId || "",
+              fromRelPath: entry.relPath,
+              fromName: entry.currentName,
+              targetName: nextName,
+              targetRelPath: `library/${entry.year}/${nextName}`,
+              reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${nextName}`,
+              requestedBy: auth.currentUser?.email || null,
+            });
+          }
+          stats.renamed += 1;
+          busy = false;
+          if (idx < items.length - 1) {
+            idx += 1;
+            renderStep();
+          } else {
+            renderDone();
+          }
+        } catch (err) {
+          busy = false;
+          if (msgEl) msgEl.textContent = `Error: ${err.message}`;
+          confirmBtn.textContent = editEnabled ? "Confirm & Rename → Next" : "Queue Rename → Next";
+          syncTargetState();
+        }
+      });
+    };
+
+    renderStep();
+  }
+
+  /**
+   * Full-screen 2-column Event Curate Modal (ADR-0010).
+   * - Uses full viewport width (no cramped right slide-over).
+   * - Supports Prev/Next navigation through the frozen filtered list.
+   * - Bidirectional date <-> folder-name sync + dynamic Rename enablement (fixes manual folders like "Trung Tam Pictures").
+   * - Live frontmatter validation for every field.
+   */
+  function openEventEditorDrawer(entryOrQueue, startIndexOrRefresh = 0, maybeRefresh = null) {
+    const isQueue = Array.isArray(entryOrQueue);
+    const queue = isQueue ? entryOrQueue.slice() : [entryOrQueue];
+    let idx = isQueue ? Math.max(0, Math.min(Number(startIndexOrRefresh) || 0, queue.length - 1)) : 0;
+    const refreshCallback = isQueue ? maybeRefresh : startIndexOrRefresh;
+    if (!queue.length) return;
+
+    closeEventModal();
+    let dirtyRefresh = false;
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "evModalBackdrop";
+    backdrop.className = "ev-modal-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    document.body.appendChild(backdrop);
+
+    const finishClose = () => {
+      closeEventModal();
+      if (refreshCallback && dirtyRefresh) refreshCallback();
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finishClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    backdrop._cleanup = () => window.removeEventListener("keydown", onKeyDown);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) finishClose();
     });
+
+    const renderModal = () => {
+      const entry = queue[idx];
+      const p = entry.parsed || {};
+      const editEnabled = state.eventCuration.driveEditConfig.enabled;
+      const initialReadme = formatEventReadme(
+        {
+          id: entry.eventId,
+          title: entry.title,
+          date_start: entry.dateStart,
+          date_end: entry.dateEnd,
+          location: entry.location,
+          geo: entry.geo,
+          people: entry.people,
+          tags: entry.tags,
+          cover: entry.cover,
+          visibility: entry.visibility,
+        },
+        entry.body
+      );
+
+      backdrop.innerHTML = `
+        <div class="ev-modal full">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;min-width:0;">
+              <strong style="font-size:1.02rem;">Curate Event${queue.length > 1 ? ` (${idx + 1} / ${queue.length})` : ""}: <span class="mono">${esc(entry.currentName)}</span></strong>
+              ${eventCategoryBadge(p.category)}
+              ${readmeStatusBadge(entry.readmeStatus)}
+              <span id="evOverallValBadge" class="badge muted">Checking…</span>
+            </div>
+            <div style="display:flex;gap:0.4rem;align-items:center;">
+              <button id="evBtnOpenLibrary" type="button" class="secondary icon-btn">Browse Photos</button>
+              <button id="evModalClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+            </div>
+          </div>
+
+          <div class="ev-modal-body">
+            <div class="ev-modal-2col">
+              <div class="form-stack">
+                <div class="form-field">
+                  <label for="evTargetFolder" style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                    <span>Standardized Folder Name</span>
+                    <span style="display:inline-flex;gap:0.35rem;align-items:center;">
+                      <label class="muted" style="font-size:0.72rem;display:inline-flex;gap:0.25rem;align-items:center;cursor:pointer;font-weight:500;">
+                        <input id="evAutoSync" type="checkbox" checked /> Auto-sync dates &amp; ID
+                      </label>
+                      <button id="evBtnSlugFromTitle" type="button" class="secondary icon-btn" style="padding:0.15rem 0.45rem;font-size:0.72rem;">Build from Date + Title</button>
+                    </span>
+                  </label>
+                  <input id="evTargetFolder" type="text" class="mono" placeholder="YYYY-MM-DD_event-slug" value="${esc(entry.targetFolderName)}" />
+                  <div id="evValFolder" class="ev-val-msg"></div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="evId">Frontmatter ID</label>
+                    <input id="evId" type="text" class="mono" value="${esc(entry.eventId)}" />
+                    <div id="evValId" class="ev-val-msg"></div>
+                  </div>
+                  <div class="form-field">
+                    <label for="evVisibility">Visibility Tier</label>
+                    <select id="evVisibility">
+                      <option value="private" ${entry.visibility === "private" ? "selected" : ""}>private (Owner only)</option>
+                      <option value="shared" ${entry.visibility === "shared" ? "selected" : ""}>shared (Allowlisted Gmail)</option>
+                      <option value="public" ${entry.visibility === "public" ? "selected" : ""}>public (No login required)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label for="evTitle">Title</label>
+                  <input id="evTitle" type="text" value="${esc(entry.title)}" />
+                  <div id="evValTitle" class="ev-val-msg"></div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="evDateStart">date_start</label>
+                    <input id="evDateStart" type="date" value="${esc(entry.dateStart)}" />
+                    <div id="evValDateStart" class="ev-val-msg"></div>
+                  </div>
+                  <div class="form-field">
+                    <label for="evDateEnd">date_end</label>
+                    <input id="evDateEnd" type="date" value="${esc(entry.dateEnd)}" />
+                    <div id="evValDateEnd" class="ev-val-msg"></div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="evLocation">Location</label>
+                    <input id="evLocation" type="text" placeholder="e.g. Ho Chi Minh City, Vietnam" value="${esc(entry.location)}" />
+                  </div>
+                  <div class="form-field">
+                    <label for="evGeo">Coordinates (lat, lng)</label>
+                    <input id="evGeo" type="text" class="mono" placeholder="e.g. 10.7769, 106.7009" value="${esc(entry.geo || "")}" />
+                    <div id="evValGeo" class="ev-val-msg"></div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="evPeople">People (comma-separated)</label>
+                    <input id="evPeople" type="text" placeholder="e.g. Alice, Bob" value="${esc((entry.people || []).join(", "))}" />
+                  </div>
+                  <div class="form-field">
+                    <label for="evTags">Tags (comma-separated)</label>
+                    <input id="evTags" type="text" placeholder="e.g. travel, family" value="${esc((entry.tags || []).join(", "))}" />
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label for="evCover">Cover Filename</label>
+                  <input id="evCover" type="text" placeholder="e.g. IMG_0042.JPG" value="${esc(entry.cover)}" />
+                </div>
+
+                <div class="form-field">
+                  <label for="evBody">Markdown Notes (below frontmatter)</label>
+                  <textarea id="evBody" style="min-height:92px;" placeholder="Optional event description or highlights…">${esc(entry.body || "")}</textarea>
+                </div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:0.85rem;">
+                <div class="panel" style="margin:0;padding:0.85rem;">
+                  <div class="kv-grid" style="font-size:0.8rem;">
+                    <div class="kv-key">Current Path</div><div class="kv-val mono">${esc(entry.relPath)}</div>
+                    <div class="kv-key">Folder ID</div><div class="kv-val mono">${esc(entry.folderId)}</div>
+                    <div class="kv-key">Photos</div><div class="kv-val">${entry.totalFiles.toLocaleString()} (${esc(formatBytes(entry.totalBytes))})${entry.durationDays ? ` · ${entry.durationDays}d` : ""}</div>
+                    <div class="kv-key">Hint</div><div class="kv-val muted">${esc(p.note || "—")}</div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="section-heading" style="margin-bottom:0.4rem;">
+                    <span>README.md Preview</span>
+                    <span style="display:inline-flex;gap:0.35rem;">
+                      <button id="evBtnCopyReadme" type="button" class="secondary icon-btn">Copy</button>
+                      <button id="evBtnDlReadme" type="button" class="secondary icon-btn">Download README.md</button>
+                    </span>
+                  </div>
+                  <pre id="evReadmePreview" class="event-readme-preview" style="min-height:290px;">${esc(initialReadme)}</pre>
+                </div>
+
+                <div id="evValidationSummary" class="muted" style="font-size:0.79rem;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ev-modal-footer">
+            <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+              ${queue.length > 1 ? `<button id="evBtnPrev" type="button" class="secondary icon-btn" ${idx <= 0 ? "disabled" : ""}>← Prev</button>` : ""}
+              ${queue.length > 1 ? `<button id="evBtnNext" type="button" class="secondary icon-btn" ${idx >= queue.length - 1 ? "disabled" : ""}>Next →</button>` : ""}
+              <span id="evSaveMsg" class="muted" style="font-size:0.8rem;"></span>
+            </div>
+            <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+              <button id="evBtnSaveDraft" type="button" class="secondary">Save Draft</button>
+              <button id="evBtnSaveAndRename" type="button" class="secondary">Queue Rename</button>
+              ${
+                editEnabled
+                  ? `<button id="evBtnRenameLive" type="button" class="secondary">Rename Folder Now</button>
+                     <button id="evBtnUpdateReadmeLive" type="button">Update README.md on Drive</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>`;
+
+      const autoSyncChk = document.getElementById("evAutoSync");
+      const targetInput = document.getElementById("evTargetFolder");
+      const idInput = document.getElementById("evId");
+      const titleInput = document.getElementById("evTitle");
+      const dsInput = document.getElementById("evDateStart");
+      const deInput = document.getElementById("evDateEnd");
+      const renameLiveBtn = document.getElementById("evBtnRenameLive");
+      const queueRenameBtn = document.getElementById("evBtnSaveAndRename");
+
+      const buildCurrentMeta = () => ({
+        id: (idInput?.value || "").trim(),
+        title: (titleInput?.value || "").trim(),
+        date_start: (dsInput?.value || "").trim(),
+        date_end: (deInput?.value || "").trim(),
+        location: (document.getElementById("evLocation")?.value || "").trim(),
+        geo: (document.getElementById("evGeo")?.value || "").trim(),
+        people: parseTagList(document.getElementById("evPeople")?.value || ""),
+        tags: parseTagList(document.getElementById("evTags")?.value || ""),
+        cover: (document.getElementById("evCover")?.value || "").trim(),
+        visibility: document.getElementById("evVisibility")?.value || "private",
+      });
+
+      const setFieldVal = (elId, issue) => {
+        const el = document.getElementById(elId);
+        if (!el) return;
+        if (!issue) {
+          el.className = "ev-val-msg ok";
+          el.textContent = "";
+        } else {
+          el.className = `ev-val-msg ${issue.level}`;
+          el.textContent = `${issue.level === "err" ? "✕" : "⚠"} ${issue.message}`;
+        }
+      };
+
+      const refreshPreviewAndValidation = () => {
+        const targetVal = (targetInput?.value || "").trim();
+        const meta = buildCurrentMeta();
+        const v = validateEventFrontmatter(meta, targetVal, entry.year);
+
+        const overall = document.getElementById("evOverallValBadge");
+        if (overall) {
+          if (v.clean) {
+            overall.className = "badge ok";
+            overall.textContent = "✓ All valid";
+          } else if (v.errCount > 0) {
+            overall.className = "badge err";
+            overall.textContent = `${v.errCount} error${v.errCount === 1 ? "" : "s"}${v.warnCount ? ` · ${v.warnCount} warn` : ""}`;
+          } else {
+            overall.className = "badge warn";
+            overall.textContent = `${v.warnCount} warning${v.warnCount === 1 ? "" : "s"}`;
+          }
+        }
+
+        setFieldVal("evValFolder", v.byField.folder || (isCanonicalEventFolderName(targetVal) ? { level: "ok", message: "✓ Canonical" } : null));
+        if (!v.byField.folder && isCanonicalEventFolderName(targetVal)) {
+          const vf = document.getElementById("evValFolder");
+          if (vf) { vf.className = "ev-val-msg ok"; vf.textContent = "✓ Valid canonical name"; }
+        }
+        setFieldVal("evValId", v.byField.id);
+        setFieldVal("evValTitle", v.byField.title);
+        setFieldVal("evValDateStart", v.byField.date_start);
+        setFieldVal("evValDateEnd", v.byField.date_end);
+        setFieldVal("evValGeo", v.byField.geo);
+
+        const canRename =
+          Boolean(targetVal) &&
+          targetVal !== entry.currentName &&
+          !/[\\/\x00-\x1F\x7F]/.test(targetVal);
+        if (renameLiveBtn) renameLiveBtn.disabled = !canRename;
+        if (queueRenameBtn) queueRenameBtn.disabled = !canRename;
+
+        const md = formatEventReadme(meta, document.getElementById("evBody")?.value || "");
+        const pre = document.getElementById("evReadmePreview");
+        if (pre) pre.textContent = md;
+
+        const sumEl = document.getElementById("evValidationSummary");
+        if (sumEl) {
+          sumEl.innerHTML = v.issues.length
+            ? v.issues
+                .map(
+                  (i) =>
+                    `<div class="ev-val-msg ${i.level}">${i.level === "err" ? "✕" : "⚠"} <strong>${esc(i.field)}:</strong> ${esc(i.message)}</div>`
+                )
+                .join("")
+            : `<span class="ev-val-msg ok">✓ Folder name and frontmatter match ADR-0010.</span>`;
+        }
+      };
+
+      // Bidirectional sync: dates <-> folder name <-> id
+      let syncing = false;
+      const onDateChanged = () => {
+        if (!autoSyncChk?.checked || syncing) return;
+        const ds = (dsInput?.value || "").trim();
+        const de = (deInput?.value || "").trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return;
+        syncing = true;
+        const slugBasis = targetInput?.value || titleInput?.value || entry.currentName;
+        const nextFolder = buildEventFolderNameFromDates(ds, de || ds, slugBasis);
+        if (targetInput) targetInput.value = nextFolder;
+        if (idInput) idInput.value = nextFolder;
+        syncing = false;
+      };
+      const onFolderChanged = () => {
+        if (!autoSyncChk?.checked || syncing) return;
+        const val = (targetInput?.value || "").trim();
+        const parsed = parseEventFolderName(val, entry.year);
+        syncing = true;
+        if (isCanonicalEventFolderName(val)) {
+          if (dsInput && parsed.dateStart) dsInput.value = parsed.dateStart;
+          if (deInput && parsed.dateEnd) deInput.value = parsed.dateEnd;
+          if (idInput) idInput.value = val;
+        }
+        syncing = false;
+      };
+
+      dsInput?.addEventListener("change", () => { onDateChanged(); refreshPreviewAndValidation(); });
+      deInput?.addEventListener("change", () => { onDateChanged(); refreshPreviewAndValidation(); });
+      targetInput?.addEventListener("input", () => { onFolderChanged(); refreshPreviewAndValidation(); });
+
+      document.getElementById("evBtnSlugFromTitle")?.addEventListener("click", () => {
+        const ds = (dsInput?.value || "").trim();
+        const de = (deInput?.value || "").trim();
+        const title = (titleInput?.value || "").trim() || entry.currentName;
+        const built = ds ? buildEventFolderNameFromDates(ds, de || ds, title) : `${entry.year}-${slugifyEventSegment(title) || "event"}`;
+        if (targetInput) targetInput.value = built;
+        if (idInput) idInput.value = built;
+        refreshPreviewAndValidation();
+      });
+
+      ["evId", "evVisibility", "evTitle", "evLocation", "evGeo", "evCover", "evPeople", "evTags", "evBody"].forEach((fid) => {
+        document.getElementById(fid)?.addEventListener("input", refreshPreviewAndValidation);
+        document.getElementById(fid)?.addEventListener("change", refreshPreviewAndValidation);
+      });
+
+      document.getElementById("evModalClose")?.addEventListener("click", finishClose);
+      document.getElementById("evBtnPrev")?.addEventListener("click", () => {
+        if (idx > 0) { idx -= 1; renderModal(); }
+      });
+      document.getElementById("evBtnNext")?.addEventListener("click", () => {
+        if (idx < queue.length - 1) { idx += 1; renderModal(); }
+      });
+
+      document.getElementById("evBtnCopyReadme")?.addEventListener("click", async () => {
+        const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
+        const msg = document.getElementById("evSaveMsg");
+        try {
+          await navigator.clipboard.writeText(md);
+          if (msg) msg.textContent = "Copied README.md to clipboard.";
+        } catch (_err) {
+          if (msg) msg.textContent = "Clipboard unavailable — use Download README.md.";
+        }
+      });
+
+      document.getElementById("evBtnDlReadme")?.addEventListener("click", () => {
+        const md = formatEventReadme(buildCurrentMeta(), document.getElementById("evBody")?.value || "");
+        downloadTextFile("README.md", md);
+      });
+
+      document.getElementById("evBtnOpenLibrary")?.addEventListener("click", () => {
+        closeEventModal();
+        state.files.filterParent = entry.folderId;
+        state.files.filterYear = "";
+        state.files.filterRole = "canonical";
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        state.files.items = [];
+        state.files.cursor = null;
+        switchTab("library");
+      });
+
+      const syncEntryFromForm = (saved) => {
+        entry.title = saved.title;
+        entry.eventId = saved.eventId;
+        entry.dateStart = saved.date_start;
+        entry.dateEnd = saved.date_end;
+        entry.durationDays = computeEventDurationDays(saved.date_start, saved.date_end);
+        entry.location = saved.location;
+        entry.geo = saved.geo;
+        entry.hasGeo = Boolean(saved.location || saved.geo);
+        entry.people = saved.people;
+        entry.hasPeople = saved.people.length > 0;
+        entry.tags = saved.tags;
+        entry.cover = saved.cover;
+        entry.visibility = saved.visibility;
+        entry.body = saved.body;
+        entry.targetFolderName = saved.targetFolderName;
+      };
+
+      const persistDraft = async (queueRename = false) => {
+        const msg = document.getElementById("evSaveMsg");
+        const meta = buildCurrentMeta();
+        const targetFolderName = (targetInput?.value || "").trim();
+        const body = (document.getElementById("evBody")?.value || "").trim();
+        try {
+          const saved = await catalog.saveEventDraft(entry.folderId, {
+            ...meta,
+            eventId: meta.id || targetFolderName || entry.currentName,
+            relPath: entry.relPath,
+            year: entry.year,
+            currentName: entry.currentName,
+            targetFolderName,
+            body,
+          });
+          state.eventCuration.draftsByFolderId[entry.folderId] = saved;
+          syncEntryFromForm(saved);
+          dirtyRefresh = true;
+          let note = "Saved draft to Firestore.";
+          if (queueRename && targetFolderName && targetFolderName !== entry.currentName) {
+            const op = await catalog.queueOperation({
+              type: "rename",
+              targetType: "folder",
+              driveFileId: entry.folderId,
+              fromRootId: "primary",
+              fromRootRole: "canonical",
+              fromState: "present",
+              fromParentId: entry.parentId || "",
+              fromRelPath: entry.relPath,
+              fromName: entry.currentName,
+              targetName: targetFolderName,
+              targetRelPath: `library/${entry.year}/${targetFolderName}`,
+              reason: `Event folder standardization (ADR-0010): ${entry.currentName} -> ${targetFolderName}`,
+              requestedBy: auth.currentUser?.email || null,
+            });
+            note += ` Queued rename op ${op.id}.`;
+          }
+          if (msg) msg.textContent = note;
+        } catch (err) {
+          if (msg) msg.textContent = `Save failed: ${err.message}`;
+        }
+      };
+
+      document.getElementById("evBtnSaveDraft")?.addEventListener("click", () => persistDraft(false));
+      document.getElementById("evBtnSaveAndRename")?.addEventListener("click", () => persistDraft(true));
+
+      renameLiveBtn?.addEventListener("click", async () => {
+        const msg = document.getElementById("evSaveMsg");
+        const targetFolderName = (targetInput?.value || "").trim();
+        if (!targetFolderName || targetFolderName === entry.currentName) return;
+        const ok = window.confirm(
+          `Rename folder directly on Google Drive?\n\n${entry.currentName}  →  ${targetFolderName}`
+        );
+        if (!ok) return;
+        if (msg) msg.textContent = "Renaming folder on Drive…";
+        try {
+          const res = await catalog.renameDriveFolderLive(entry.folderId, targetFolderName);
+          applyLocalFolderRename(entry.folderId, res);
+          entry.currentName = res.newName;
+          entry.relPath = res.newRelPath;
+          entry.targetFolderName = res.newName;
+          dirtyRefresh = true;
+          if (msg) msg.textContent = `Renamed on Drive: ${res.previousName} → ${res.newName}.`;
+          refreshPreviewAndValidation();
+        } catch (err) {
+          if (msg) msg.textContent = `Rename failed: ${err.message}`;
+        }
+      });
+
+      document.getElementById("evBtnUpdateReadmeLive")?.addEventListener("click", async () => {
+        const msg = document.getElementById("evSaveMsg");
+        const meta = buildCurrentMeta();
+        const targetFolderName = (targetInput?.value || "").trim();
+        const body = (document.getElementById("evBody")?.value || "").trim();
+        const v = validateEventFrontmatter(meta, targetFolderName, entry.year);
+        if (!v.valid) {
+          if (msg) msg.textContent = `Fix ${v.errCount} validation error(s) before updating README.md.`;
+          return;
+        }
+        const md = formatEventReadme(meta, body);
+        const ok = window.confirm(
+          `Overwrite existing README.md in ${entry.relPath} on Google Drive?`
+        );
+        if (!ok) return;
+        if (msg) msg.textContent = "Updating README.md on Drive…";
+        try {
+          const res = await catalog.updateDriveReadmeLive(entry.folderId, md);
+          const saved = await catalog.saveEventDraft(entry.folderId, {
+            ...meta,
+            eventId: meta.id || targetFolderName || entry.currentName,
+            relPath: entry.relPath,
+            year: entry.year,
+            currentName: entry.currentName,
+            targetFolderName,
+            body,
+            driveReadmeFileId: res.readmeFileId,
+          });
+          state.eventCuration.draftsByFolderId[entry.folderId] = saved;
+          syncEntryFromForm(saved);
+          const fHit = state.folders.find((f) => String(f.folderId || f.id) === entry.folderId);
+          if (fHit) fHit.hasReadme = true;
+          entry.readmeStatus = "ready";
+          dirtyRefresh = true;
+          if (msg) msg.textContent = `Updated README.md on Drive (file ${res.readmeFileId}).`;
+        } catch (err) {
+          if (msg) msg.textContent = `README update failed: ${err.message}`;
+        }
+      });
+
+      refreshPreviewAndValidation();
+    };
+
+    renderModal();
   }
 
   function drawEventCurationView() {
@@ -2916,6 +3444,7 @@ document.addEventListener("DOMContentLoaded", () => {
       </div>
 
       <div class="toolbar">
+        <button id="btnStartRenameReview" type="button" class="icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Review &amp; Rename (${filteredAutoRename.length})</button>
         <button id="btnToggleEventYears" type="button" class="secondary icon-btn">${ec.showYears ? "Hide" : "Show"} Year Breakdown</button>
         <button id="btnToggleEventExtra" type="button" class="secondary icon-btn">${ec.showExtra ? "Hide" : "Show"} Non-Year &amp; Nested</button>
         <button id="btnReloadEventsLocal" type="button" class="secondary icon-btn">Refresh Local</button>
@@ -3134,6 +3663,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    document.getElementById("btnStartRenameReview")?.addEventListener("click", () => {
+      if (filteredAutoRename.length) {
+        openRenameReviewModal(filteredAutoRename, 0, () => drawEventCurationView());
+      }
+    });
+
     document.getElementById("btnToggleEventYears")?.addEventListener("click", () => {
       ec.showYears = !ec.showYears;
       drawEventCurationView();
@@ -3222,8 +3757,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const entryById = new Map(events.map((e) => [e.folderId, e]));
     viewContent.querySelectorAll("[data-curate-event]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const entry = entryById.get(btn.dataset.curateEvent);
-        if (entry) openEventEditorDrawer(entry, () => drawEventCurationView());
+        const fid = btn.dataset.curateEvent;
+        const idxInFiltered = filtered.findIndex((x) => x.folderId === fid);
+        if (idxInFiltered >= 0) {
+          openEventEditorDrawer(filtered, idxInFiltered, () => drawEventCurationView());
+        } else {
+          const entry = entryById.get(fid);
+          if (entry) openEventEditorDrawer(entry, () => drawEventCurationView());
+        }
       });
     });
     viewContent.querySelectorAll("[data-live-rename-event]").forEach((btn) => {

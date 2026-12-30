@@ -5,6 +5,25 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-30
+
+### Added
+- **Background thumbnail auto-generation on Library** (`public/js/app.js`):
+  - `hydrateThumbPlaceholders()` now automatically invokes `getOrCreateThumbnail` in the background (`concurrency: 3`) for visible image tiles missing a WebP thumbnail, updating the DOM card in place as each finishes.
+- **Fixed-position `Review & Rename` modal** (`public/js/app.js`, `public/css/styles.css`):
+  - Freezes the filtered queue snapshot so buttons never shift after renaming; includes **`← Prev`**, **`Skip (S)`**, **`Confirm & Rename → Next`**, keyboard shortcuts (`Enter`, `S`/`→`, `←`, `Esc`), and an inline editable diff preview.
+- **Full-screen 2-column Event Curate Modal** (`public/js/app.js`, `public/js/curation.js`, `public/css/styles.css`):
+  - Replaced the cramped right slide-over with a full-viewport 2-column modal supporting **`← Prev` / `Next →`** navigation.
+  - Added bidirectional `date_start`/`date_end` ↔ folder-name ↔ `id` synchronization (plus **`Build from Date + Title`** helper).
+  - Added live frontmatter validation (`parseGeoCoords`, `buildEventFolderNameFromDates`, `validateEventFrontmatter`) with per-field ✓/⚠/✕ messages.
+
+### Fixed
+- **Manual folder rename button permanently disabled** (`public/js/app.js`):
+  - Fixed the bug where folders without an auto-suggested rename (e.g. `Trung Tam Pictures`) kept **Rename Folder Now** disabled even after typing a new canonical folder name.
+- **RAW Library empty-state explanation** (`public/js/app.js`):
+  - Diagnosed that all `112,619` `raw/` documents scanned before `v1.1.0` lack `rootRole: "staging"`; replaced the generic *"No photos match this filter."* notice with a clear explanation pointing to **Folders** (works immediately by `parentId`) or re-scanning / backfilling `rootRole`.
+- Bumped frontend version and PWA shell cache to `v1.4.0` (`photo-gc-shell-v32`).
+
 ## [1.3.0] - 2026-12-30
 
 ### Added
