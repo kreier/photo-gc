@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.11";
+import { CatalogClient } from "./catalog.js?v=1.5.12";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -48,8 +48,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.11";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.11";
+} from "./curation.js?v=1.5.12";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.12";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -4432,7 +4432,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="card">
           <div class="card-label">Year Collections</div>
           <div class="card-value">${summary.yearCollectionCount.toLocaleString()}</div>
-          <div class="card-sub">YYYY-00-00 / 123x (excluded from event count)</div>
+          <div class="card-sub">Excluded from event count</div>
         </div>
         <div class="card">
           <div class="card-label">Canonical Names</div>
@@ -7621,7 +7621,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const colorMode = state.heatmapColorMode || "single";
       const scaleMode = state.heatmapScaleMode || "count";
       const hmYears = [];
-      for (let y = 2027; y >= 2004; y--) hmYears.push(y);
+      for (let rowEnd = 2027; rowEnd >= 2004; rowEnd -= 3) {
+        const rowStart = Math.max(2004, rowEnd - 2);
+        for (let y = rowStart; y <= rowEnd; y++) hmYears.push(y);
+      }
       const datasets = hmYears.map((y) => buildEventHeatmapYearData(eventAnalysis.events, y));
       const globalMaxPics = Math.max(1, ...datasets.map((d) => d.maxPics || 0));
 
@@ -7754,7 +7757,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
           <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
         </div>
-        <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 3, labelClass: "label-lg", titles: cam.titles })}</div>
+        <div class="card">${renderChartHeadingHtml("By Camera", cam.map)}${renderBarChartHtml(cam.map, "No camera EXIF reported", { cols: 4, labelClass: "label-lg", titles: cam.titles })}</div>
       </section>
       <div id="statsEventsLeaderboard">${buildEventsLeaderboardHtml()}</div>
       ${coverageHtml}`;

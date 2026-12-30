@@ -5,6 +5,18 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.12] - 2026-12-30
+
+### Changed
+- **Compact 3-up frameless Event Heatmap (`2025, 2026, 2027` on top row)** (`public/js/app.js`, `public/css/styles.css`):
+  - Shrunk heatmap cells (`10px + 2px` → `8px + 1px`, ~477px wide per year) and removed inner card borders/rectangles so **3 years sit side-by-side** cleanly on desktop.
+  - Ordered rows newest-triad first left-to-right: **`2025, 2026, 2027`**, then `2022, 2023, 2024`, …, down to `2004, 2005, 2006`.
+- **Wider viewport & 4-column `By Camera` chart** (`public/css/styles.css`, `public/js/app.js`):
+  - Raised desktop `max-width` to `min(2280px, 98vw)` and added `.bar-list.cols-4` (`4` → `3` → `2` → `1` responsive) for **By Camera**.
+- **Cleaner `Year Collections` label in Events** (`public/js/app.js`):
+  - Removed `YYYY-00-00 / 123x` from the KPI sub-line (now `Excluded from event count`).
+- Bumped frontend version and PWA shell cache to `v1.5.12` (`photo-gc-shell-v45`).
+
 ## [1.5.11] - 2026-12-30
 
 ### Added
