@@ -459,8 +459,19 @@ function computeDuplicateGroups(fileRecords, now) {
     );
     const sizeBytes = Number(ordered[0].sizeBytes || 0);
     const extraBytes = ordered.slice(1).reduce((s, r) => s + Number(r.sizeBytes || 0), 0);
+    const canonicalCount = ordered.filter((r) => r.rootRole === "canonical").length;
+    const stagingCount = ordered.filter((r) => r.rootRole === "staging").length;
+    const relation =
+      canonicalCount >= 2
+        ? "canonical_dup"
+        : canonicalCount === 1 && stagingCount >= 1
+        ? "imported_copy"
+        : "staging_dup";
     groups[sha] = {
       sha256: sha,
+      relation,
+      canonicalCount,
+      stagingCount,
       keptFileId: ordered[0].driveFileId,
       keptRelPath: ordered[0].relPath || ordered[0].name || "",
       keptRootRole: ordered[0].rootRole || "staging",
@@ -1148,6 +1159,44 @@ function emptyZoneSummary() {
  * Computes per-zone statistics (`canonical` = LIBRARY, `staging` = RAW, `quarantine`)
  * plus exact SHA-256 cross-zone coverage (`inBoth`, `rawOnly`, `libraryOnly`).
  */
+function computeCopyMultiplicity(countsMap, bytesMap) {
+  let singleCount = 0;
+  let dup2Count = 0;
+  let dup3Count = 0;
+  let dup4Count = 0;
+  let dup5PlusCount = 0;
+  let duplicateGroupCount = 0;
+  let extraFiles = 0;
+  let extraBytes = 0;
+  let maxCopies = 0;
+  for (const [sha, cnt] of countsMap.entries()) {
+    if (cnt > maxCopies) maxCopies = cnt;
+    if (cnt === 1) {
+      singleCount += 1;
+    } else {
+      duplicateGroupCount += 1;
+      extraFiles += cnt - 1;
+      extraBytes += (cnt - 1) * (bytesMap.get(sha) || 0);
+      if (cnt === 2) dup2Count += 1;
+      else if (cnt === 3) dup3Count += 1;
+      else if (cnt === 4) dup4Count += 1;
+      else dup5PlusCount += 1;
+    }
+  }
+  return {
+    unique: countsMap.size,
+    singleCount,
+    dup2Count,
+    dup3Count,
+    dup4Count,
+    dup5PlusCount,
+    duplicateGroupCount,
+    extraFiles,
+    extraBytes,
+    maxCopies,
+  };
+}
+
 function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = new Date().toISOString() }) {
   const zones = {
     canonical: emptyZoneSummary(),
@@ -1159,6 +1208,7 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
   const shaYears = { canonical: new Map(), staging: new Map() };
   const shaCountsPerZone = { canonical: new Map(), staging: new Map() };
   const withoutHash = { canonical: 0, staging: 0 };
+  const rawSources = new Map();
 
   for (const f of Object.values(folderMap || {})) {
     if (!f) continue;
@@ -1200,6 +1250,25 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
 
     if (role === "canonical" || role === "staging") {
       const sha = typeof rec.sha256 === "string" && rec.sha256 ? rec.sha256.toLowerCase() : "";
+      if (role === "staging") {
+        const srcName = extractRawSourceName(rec.relPath || "");
+        let src = rawSources.get(srcName);
+        if (!src) {
+          src = {
+            source: srcName,
+            isFrozenBaseline: srcName.toLowerCase() === "ds216",
+            totalFiles: 0,
+            totalBytes: 0,
+            noHashCount: 0,
+            shaCounts: new Map(),
+          };
+          rawSources.set(srcName, src);
+        }
+        src.totalFiles += 1;
+        src.totalBytes += sizeBytes;
+        if (!sha) src.noHashCount += 1;
+        else src.shaCounts.set(sha, (src.shaCounts.get(sha) || 0) + 1);
+      }
       if (!sha) {
         withoutHash[role] += 1;
       } else {
@@ -1222,16 +1291,11 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
     z.byExtension = sortKeys(z.byExtension);
     z.byCamera = sortKeys(z.byCamera);
     if (role === "canonical" || role === "staging") {
-      let dupGroups = 0;
-      let dupExtra = 0;
-      for (const [sha, cnt] of shaCountsPerZone[role].entries()) {
-        if (cnt > 1) {
-          dupGroups += 1;
-          dupExtra += (cnt - 1) * (shaSizes[role].get(sha) || 0);
-        }
-      }
-      z.duplicateGroupCount = dupGroups;
-      z.duplicateExtraBytes = dupExtra;
+      const mult = computeCopyMultiplicity(shaCountsPerZone[role], shaSizes[role]);
+      z.multiplicity = mult;
+      z.duplicateGroupCount = mult.duplicateGroupCount;
+      z.duplicateExtraBytes = mult.extraBytes;
+      z.withoutHashCount = withoutHash[role];
     }
   }
 
@@ -1269,11 +1333,64 @@ function computeZoneStatsAndOverlap({ fileRecords = {}, folderMap = {}, now = ne
     }
   }
 
+  const canonUnique = shaSizes.canonical.size;
+  const combinedUnique = new Set([...shaSizes.canonical.keys(), ...shaSizes.staging.keys()]).size;
+
+  const sources = Array.from(rawSources.values())
+    .map((s) => {
+      let importedSha = 0;
+      let unimportedSha = 0;
+      for (const sha of s.shaCounts.keys()) {
+        if (shaSizes.canonical.has(sha)) importedSha += 1;
+        else unimportedSha += 1;
+      }
+      const uniqueSha = s.shaCounts.size;
+      return {
+        source: s.source,
+        isFrozenBaseline: s.isFrozenBaseline,
+        totalFiles: s.totalFiles,
+        totalBytes: s.totalBytes,
+        noHashCount: s.noHashCount,
+        uniqueSha,
+        importedSha,
+        unimportedSha,
+        shareOfLibraryPct: canonUnique ? Math.round((importedSha / canonUnique) * 10000) / 100 : 0,
+        importedOfSourcePct: uniqueSha ? Math.round((importedSha / uniqueSha) * 10000) / 100 : 0,
+      };
+    })
+    .sort((a, b) => b.totalFiles - a.totalFiles);
+
+  const ds216Src = rawSources.get("ds216") || null;
+  let ds216Parity = null;
+  if (ds216Src) {
+    let libInDs = 0;
+    let libNotInDs = 0;
+    let dsNotInLib = 0;
+    for (const sha of shaSizes.canonical.keys()) {
+      if (ds216Src.shaCounts.has(sha)) libInDs += 1;
+      else libNotInDs += 1;
+    }
+    for (const sha of ds216Src.shaCounts.keys()) {
+      if (!shaSizes.canonical.has(sha)) dsNotInLib += 1;
+    }
+    ds216Parity = {
+      libraryUniqueSha: canonUnique,
+      ds216UniqueSha: ds216Src.shaCounts.size,
+      inBothCount: libInDs,
+      libraryOnlyCount: libNotInDs,
+      ds216OnlyCount: dsNotInLib,
+      matchPct: canonUnique ? Math.round((libInDs / canonUnique) * 10000) / 100 : 0,
+    };
+  }
+
   return {
     zones,
+    sources,
+    ds216Parity,
     overlap: {
-      canonicalUniqueSha: shaSizes.canonical.size,
+      canonicalUniqueSha: canonUnique,
       stagingUniqueSha: shaSizes.staging.size,
+      combinedUniqueSha: combinedUnique,
       inBothCount,
       inBothBytes,
       rawOnlyCount,

@@ -2848,12 +2848,15 @@ exports.analyzeLibraryCuration = onCall(
         }
       }
 
+      const canonMult = zoneSummary?.zones?.canonical?.multiplicity || null;
+      const trueDupGroups = hasCanonicalAny && canonMult ? canonMult.duplicateGroupCount : nextDupIds.size;
+      const trueDupExtraBytes = hasCanonicalAny && canonMult ? canonMult.extraBytes : dupExtraBytes;
       if (statsSnap.exists) {
         ops.push({
           path: "stats/library",
           data: {
-            duplicateGroupCount: nextDupIds.size,
-            duplicateExtraBytes: dupExtraBytes,
+            duplicateGroupCount: trueDupGroups,
+            duplicateExtraBytes: trueDupExtraBytes,
             canonicalFiles,
             stagingFiles,
             quarantinedFiles,

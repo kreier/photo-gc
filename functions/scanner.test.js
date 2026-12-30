@@ -442,7 +442,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v34");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v35");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1058,4 +1058,57 @@ test("v1.5.1: stale folder detection, YYYY-00-00, subfolder audit, cluster years
   const ds216 = impDoc.sources.find((s) => s.source === "ds216");
   assert.equal(ds216.isFrozenBaseline, true);
   assert.equal(ds216.unimportedCount, 0);
+
+  // 6. Single-day vs multi-day vs year collection counters & Library year sorting
+  const cls = mod.classifyLibraryEventFolders([
+    { folderId: "y2025", relPath: "library/2025", totalFileCount: 100 },
+    { folderId: "e_single", relPath: "library/2025/2025-05-01_park", totalFileCount: 20 },
+    { folderId: "e_multi", relPath: "library/2025/2025-07-10_to_07-15_alps", totalFileCount: 50 },
+    { folderId: "e_coll", relPath: "library/2025/2025-00-00_misc", totalFileCount: 30 },
+    { folderId: "y2024", relPath: "library/2024", totalFileCount: 200 },
+    { folderId: "e24_1", relPath: "library/2024/2024-03-01_a", totalFileCount: 10 },
+  ]);
+  assert.equal(cls.summary.totalFolders, 4);
+  assert.equal(cls.summary.totalEvents, 3);
+  assert.equal(cls.summary.singleDayEventCount, 2);
+  assert.equal(cls.summary.multiDayEventCount, 1);
+  assert.equal(cls.summary.yearCollectionCount, 1);
+  assert.equal(mod.sortLibraryYears(cls.years, "events_desc")[0].year, "2025");
+  assert.equal(mod.sortLibraryYears(cls.years, "pictures_desc")[0].year, "2024");
+  assert.equal(mod.sortLibraryYears(cls.years, "year_desc")[0].year, "2025");
+});
+
+test("v1.5.2: copy multiplicity, source parity & imported_copy vs canonical_dup", () => {
+  const fileRecords = {
+    l1: { driveFileId: "l1", state: "present", relPath: "library/2025/a.jpg", rootRole: "canonical", sha256: "aaa", sizeBytes: 100 },
+    l2: { driveFileId: "l2", state: "present", relPath: "library/2025/dup_a.jpg", rootRole: "canonical", sha256: "aaa", sizeBytes: 100 },
+    l3: { driveFileId: "l3", state: "present", relPath: "library/2025/b.jpg", rootRole: "canonical", sha256: "bbb", sizeBytes: 200 },
+    d1: { driveFileId: "d1", state: "present", relPath: "raw/ds216/a.jpg", rootRole: "staging", sha256: "aaa", sizeBytes: 100 },
+    d2: { driveFileId: "d2", state: "present", relPath: "raw/ds216/b.jpg", rootRole: "staging", sha256: "bbb", sizeBytes: 200 },
+    i1: { driveFileId: "i1", state: "present", relPath: "raw/iCloud/c1.jpg", rootRole: "staging", sha256: "ccc", sizeBytes: 300 },
+    i2: { driveFileId: "i2", state: "present", relPath: "raw/iCloud/c2.jpg", rootRole: "staging", sha256: "ccc", sizeBytes: 300 },
+    i3: { driveFileId: "i3", state: "present", relPath: "raw/iCloud/c3.jpg", rootRole: "staging", sha256: "ccc", sizeBytes: 300 },
+    i4: { driveFileId: "i4", state: "present", relPath: "raw/iCloud/b.jpg", rootRole: "staging", sha256: "bbb", sizeBytes: 200 },
+  };
+  const z = computeZoneStatsAndOverlap({ fileRecords, folderMap: {}, now: "2026-12-30T13:20:00Z" });
+  assert.equal(z.overlap.combinedUniqueSha, 3);
+  assert.equal(z.zones.canonical.multiplicity.singleCount, 1);
+  assert.equal(z.zones.canonical.multiplicity.dup2Count, 1);
+  assert.equal(z.zones.canonical.multiplicity.duplicateGroupCount, 1);
+  assert.equal(z.zones.canonical.multiplicity.extraFiles, 1);
+  assert.equal(z.zones.staging.multiplicity.dup2Count, 1); // bbb (ds216 + iCloud)
+  assert.equal(z.zones.staging.multiplicity.dup3Count, 1); // ccc (i1, i2, i3)
+  assert.equal(z.zones.staging.multiplicity.extraFiles, 3);
+  assert.equal(z.ds216Parity.matchPct, 100);
+  assert.equal(z.ds216Parity.libraryOnlyCount, 0);
+  assert.equal(z.ds216Parity.ds216OnlyCount, 0);
+  const icloud = z.sources.find((s) => s.source === "iCloud");
+  assert.equal(icloud.importedSha, 1);
+  assert.equal(icloud.unimportedSha, 1);
+  assert.equal(icloud.shareOfLibraryPct, 50);
+
+  const dups = computeDuplicateGroups(fileRecords, "2026-12-30T13:20:00Z");
+  assert.equal(dups.aaa.relation, "canonical_dup");
+  assert.equal(dups.bbb.relation, "imported_copy");
+  assert.equal(dups.ccc.relation, "staging_dup");
 });

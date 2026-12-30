@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.1";
+import { CatalogClient } from "./catalog.js?v=1.5.2";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -37,6 +37,7 @@ import {
   resolveEffectiveRootRole,
   slugifyEventSegment,
   sortEventsForLeaderboard,
+  sortLibraryYears,
   sortMapDesc,
   sortYearAsc,
   suggestImportFolderName,
@@ -44,8 +45,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.1";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.1";
+} from "./curation.js?v=1.5.2";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.2";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -354,6 +355,7 @@ document.addEventListener("DOMContentLoaded", () => {
       collapseStacks: true,
       showHighlights: true,
       highlightSeed: 0,
+      yearSort: "year_desc", // "year_desc" | "events_desc" | "pictures_desc"
       selectMode: false,
       checkedIds: new Set(),
     },
@@ -1712,10 +1714,38 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const onThisDay = findOnThisDayEvents(events);
     const recentEvents = events
-      .filter((e) => e.totalFiles > 0)
+      .filter((e) => e.totalFiles > 0 && !e.isYearCollection)
       .slice()
       .sort((a, b) => String(b.dateStart || b.year || "").localeCompare(String(a.dateStart || a.year || "")))
       .slice(0, 8);
+
+    const activeYears = sortLibraryYears(
+      analysis.years.filter((y) => y.totalFiles > 0 || y.eventCount > 0 || (y.yearCollectionCount || 0) > 0),
+      state.library.yearSort || "year_desc"
+    );
+    const yearsSelectorHtml = activeYears.length
+      ? `<div class="panel" style="padding:0.8rem 0.95rem;margin-bottom:0.9rem;">
+           <div class="item-row" style="margin-bottom:0.55rem;flex-wrap:wrap;gap:0.4rem;">
+             <strong style="font-size:0.86rem;">Browse by Year (${activeYears.length})</strong>
+             <div class="scale-toggle" role="group" aria-label="Sort years">
+               <button type="button" class="scale-btn ${(state.library.yearSort || "year_desc") === "year_desc" ? "active" : ""}" data-lib-year-sort="year_desc">Year</button>
+               <button type="button" class="scale-btn ${state.library.yearSort === "events_desc" ? "active" : ""}" data-lib-year-sort="events_desc">Events</button>
+               <button type="button" class="scale-btn ${state.library.yearSort === "pictures_desc" ? "active" : ""}" data-lib-year-sort="pictures_desc">Pictures</button>
+             </div>
+           </div>
+           <div class="lib-year-grid">
+             ${activeYears
+               .map(
+                 (y) => `<button type="button" class="lib-year-card" data-lib-select-year="${esc(y.year)}" title="Open photos from ${esc(y.year)}">
+                   <span class="lib-year-num mono">${esc(y.year)}</span>
+                   <span class="lib-year-meta">${Number(y.eventCount || 0)} event${y.eventCount === 1 ? "" : "s"}${y.yearCollectionCount ? ` · ${y.yearCollectionCount} coll.` : ""}</span>
+                   <span class="lib-year-photos">${Number(y.totalFiles || 0).toLocaleString()} pics</span>
+                 </button>`
+               )
+               .join("")}
+           </div>
+         </div>`
+      : "";
 
     const renderEventCard = (e) => `
       <article class="event-strip-card" data-open-event-folder="${esc(e.folderId)}" title="${esc(e.relPath)}">
@@ -1758,9 +1788,12 @@ document.addEventListener("DOMContentLoaded", () => {
           <div>
             <div class="lib-hero-title">Photo Archive Overview</div>
             <div class="lib-hero-sub">
-              <strong>${summary.totalEvents.toLocaleString()}</strong> curated event folders across <strong>${summary.nonEmptyYears}</strong> active years &middot;
-              ${summary.readmeReadyCount.toLocaleString()} with <span class="mono">README.md</span> &middot;
-              ${summary.canonicalCount.toLocaleString()} canonical names
+              <strong>${summary.totalEvents.toLocaleString()}</strong> events
+              (<strong>${summary.singleDayEventCount.toLocaleString()}</strong> single-day &middot;
+              <strong>${summary.multiDayEventCount.toLocaleString()}</strong> multi-day)
+              ${summary.yearCollectionCount ? `&middot; <strong>${summary.yearCollectionCount.toLocaleString()}</strong> year collections` : ""}
+              across <strong>${summary.nonEmptyYears}</strong> active years &middot;
+              ${summary.readmeReadyCount.toLocaleString()} with <span class="mono">README.md</span>
             </div>
           </div>
           <div class="chip-row">
@@ -1779,7 +1812,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <button type="button" class="lib-stat-pill" data-jump-tab="events">
             <span class="lib-stat-pill-label">Events</span>
             <span class="lib-stat-pill-val">${summary.totalEvents.toLocaleString()}</span>
-            <span class="lib-stat-pill-sub">${summary.canonicalCount}/${summary.totalEvents} canonical · ${summary.readmeReadyCount} README</span>
+            <span class="lib-stat-pill-sub">${summary.singleDayEventCount} single · ${summary.multiDayEventCount} multi-day${summary.yearCollectionCount ? ` · ${summary.yearCollectionCount} coll.` : ""}</span>
           </button>
           <button type="button" class="lib-stat-pill" data-jump-tab="events" data-ev-preset="missing_geo">
             <span class="lib-stat-pill-label">Events Geotagged</span>
@@ -1793,6 +1826,7 @@ document.addEventListener("DOMContentLoaded", () => {
           </button>
         </div>
       </section>
+      ${yearsSelectorHtml}
       ${otdHtml}
       ${recentHtml}`;
   }
@@ -2053,6 +2087,24 @@ document.addEventListener("DOMContentLoaded", () => {
           state.eventCuration.page = 1;
         }
         switchTab(btn.dataset.jumpTab);
+      });
+    });
+
+    viewContent.querySelectorAll("[data-lib-year-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.library.yearSort = btn.dataset.libYearSort;
+        drawLibraryView();
+      });
+    });
+
+    viewContent.querySelectorAll("[data-lib-select-year]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.files.filterRole = state.activeZone;
+        state.files.filterParent = "";
+        state.files.filterYear = btn.dataset.libSelectYear;
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        loadFilesPage(false);
       });
     });
 
@@ -3717,6 +3769,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (ec.filterYear && e.year !== ec.filterYear) return false;
       if (ec.filterStatus === "needs_rename" && !e.parsed.needsRename) return false;
       if (ec.filterStatus === "auto" && !e.parsed.autoTransferable) return false;
+      if (ec.filterStatus === "single_day" && e.eventKind !== "single_day") return false;
+      if (ec.filterStatus === "multi_day" && e.eventKind !== "multi_day") return false;
+      if (ec.filterStatus === "year_collection" && !e.isYearCollection) return false;
       if (ec.filterStatus === "easy_single" && e.parsed.category !== "easy_single") return false;
       if (ec.filterStatus === "easy_range" && e.parsed.category !== "easy_range") return false;
       if (ec.filterStatus === "month_only" && e.parsed.category !== "month_only") return false;
@@ -3906,9 +3961,14 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="card-sub">${summary.nonEmptyYears} with content &middot; ${summary.emptyYears.length} empty${summary.emptyYears.length ? ` (${esc(summary.emptyYears.join(", "))})` : ""}</div>
         </div>
         <div class="card">
-          <div class="card-label">Event Folders</div>
+          <div class="card-label">Events</div>
           <div class="card-value">${summary.totalEvents.toLocaleString()}</div>
-          <div class="card-sub">${summary.nestedSubfolderCount} nested &middot; ${summary.nonYearTopCount} non-year top</div>
+          <div class="card-sub">${summary.singleDayEventCount} single-day &middot; ${summary.multiDayEventCount} multi-day</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Year Collections</div>
+          <div class="card-value">${summary.yearCollectionCount.toLocaleString()}</div>
+          <div class="card-sub">YYYY-00-00 / 123x (excluded from event count)</div>
         </div>
         <div class="card">
           <div class="card-label">Canonical Names</div>
@@ -3988,7 +4048,10 @@ document.addEventListener("DOMContentLoaded", () => {
             .join("")}
         </select>
         <select id="evFilterStatus" aria-label="Filter by naming status">
-          <option value="all" ${ec.filterStatus === "all" ? "selected" : ""}>All statuses (${summary.totalEvents})</option>
+          <option value="all" ${ec.filterStatus === "all" ? "selected" : ""}>All folders (${summary.totalFolders})</option>
+          <option value="single_day" ${ec.filterStatus === "single_day" ? "selected" : ""}>Single-day events (${summary.singleDayEventCount})</option>
+          <option value="multi_day" ${ec.filterStatus === "multi_day" ? "selected" : ""}>Multi-day events (${summary.multiDayEventCount})</option>
+          <option value="year_collection" ${ec.filterStatus === "year_collection" ? "selected" : ""}>Year collections (${summary.yearCollectionCount})</option>
           <option value="needs_rename" ${ec.filterStatus === "needs_rename" ? "selected" : ""}>Needs rename (${summary.needsRenameCount})</option>
           <option value="auto" ${ec.filterStatus === "auto" ? "selected" : ""}>Auto-transferable (${summary.autoTransferableCount})</option>
           <option value="easy_single" ${ec.filterStatus === "easy_single" ? "selected" : ""}>Easy single (${summary.easySingleCount})</option>
@@ -6351,47 +6414,147 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
       </div>`;
 
+    const canonZone = state.zoneStats?.zones?.canonical || null;
+    const stageZone = state.zoneStats?.zones?.staging || null;
+    const canonMult = canonZone?.multiplicity || null;
+    const stageMult = stageZone?.multiplicity || null;
+    const sourcesList = Array.isArray(state.zoneStats?.sources) ? state.zoneStats.sources : [];
+    const ds216Parity = state.zoneStats?.ds216Parity || null;
+
+    const multiplicityHtml =
+      canonMult || stageMult
+        ? `<div class="panel" style="margin-bottom:0.85rem;">
+             <div class="section-heading" style="flex-wrap:wrap;">
+               <span>Copy Multiplicity (Exact SHA-256) — Duplicates vs Unique</span>
+               <span class="muted" style="font-size:0.78rem;font-weight:400;">Files appearing in both <strong>Sources (RAW)</strong> and <strong>Library</strong> are counted as <strong>Imported</strong>, not duplicates.</span>
+             </div>
+             <div class="table-wrap">
+               <table>
+                 <thead>
+                   <tr>
+                     <th>Copy Count</th>
+                     <th style="text-align:right;">Library (Unique SHA)</th>
+                     <th style="text-align:right;">Sources / RAW (Unique SHA)</th>
+                   </tr>
+                 </thead>
+                 <tbody>
+                   <tr><td><strong>1×</strong> (single copy)</td><td style="text-align:right;" class="mono">${Number(canonMult?.singleCount || 0).toLocaleString()}</td><td style="text-align:right;" class="mono">${Number(stageMult?.singleCount || 0).toLocaleString()}</td></tr>
+                   <tr><td><strong>2×</strong> (duplicate pair)</td><td style="text-align:right;" class="mono">${Number(canonMult?.dup2Count || 0).toLocaleString()}</td><td style="text-align:right;" class="mono">${Number(stageMult?.dup2Count || 0).toLocaleString()}</td></tr>
+                   <tr><td><strong>3×</strong></td><td style="text-align:right;" class="mono">${Number(canonMult?.dup3Count || 0).toLocaleString()}</td><td style="text-align:right;" class="mono">${Number(stageMult?.dup3Count || 0).toLocaleString()}</td></tr>
+                   <tr><td><strong>4×</strong></td><td style="text-align:right;" class="mono">${Number(canonMult?.dup4Count || 0).toLocaleString()}</td><td style="text-align:right;" class="mono">${Number(stageMult?.dup4Count || 0).toLocaleString()}</td></tr>
+                   <tr><td><strong>5×+</strong></td><td style="text-align:right;" class="mono">${Number(canonMult?.dup5PlusCount || 0).toLocaleString()}</td><td style="text-align:right;" class="mono">${Number(stageMult?.dup5PlusCount || 0).toLocaleString()}</td></tr>
+                   <tr style="border-top:2px solid var(--border);">
+                     <td><strong>Total duplicate groups</strong></td>
+                     <td style="text-align:right;" class="mono"><strong>${Number(canonMult?.duplicateGroupCount || 0).toLocaleString()}</strong> <span class="muted">(${Number(canonMult?.extraFiles || 0).toLocaleString()} extra · ${esc(formatBytes(canonMult?.extraBytes || 0))})</span></td>
+                     <td style="text-align:right;" class="mono"><strong>${Number(stageMult?.duplicateGroupCount || 0).toLocaleString()}</strong> <span class="muted">(${Number(stageMult?.extraFiles || 0).toLocaleString()} extra · ${esc(formatBytes(stageMult?.extraBytes || 0))})</span></td>
+                   </tr>
+                   <tr>
+                     <td class="muted">Max copies of one photo</td>
+                     <td style="text-align:right;" class="mono muted">${Number(canonMult?.maxCopies || 0)}×</td>
+                     <td style="text-align:right;" class="mono muted">${Number(stageMult?.maxCopies || 0)}×</td>
+                   </tr>
+                 </tbody>
+               </table>
+             </div>
+           </div>`
+        : "";
+
+    const sourcesCoverageHtml = sourcesList.length
+      ? `<div class="panel" style="margin-bottom:0.85rem;">
+           <div class="section-heading" style="flex-wrap:wrap;">
+             <span>Sources (RAW) &rarr; Library Coverage (${sourcesList.length} source${sourcesList.length === 1 ? "" : "s"})</span>
+             ${
+               ds216Parity
+                 ? ds216Parity.libraryOnlyCount === 0 && ds216Parity.ds216OnlyCount === 0
+                   ? `<span class="badge ok">raw/ds216 &harr; Library: 100% SHA-256 match (${ds216Parity.inBothCount.toLocaleString()} unique)</span>`
+                   : `<span class="badge warn">raw/ds216 match: ${ds216Parity.matchPct}% (${ds216Parity.libraryOnlyCount} Library-only, ${ds216Parity.ds216OnlyCount} ds216-only)</span>`
+                 : ""
+             }
+           </div>
+           <div class="table-wrap">
+             <table>
+               <thead>
+                 <tr>
+                   <th>Source</th>
+                   <th style="text-align:right;">Files</th>
+                   <th style="text-align:right;">Size</th>
+                   <th style="text-align:right;">Unique SHA</th>
+                   <th style="text-align:right;">Imported</th>
+                   <th style="text-align:right;">Not Yet Imported</th>
+                   <th style="text-align:right;">% of Library</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 ${sourcesList
+                   .map(
+                     (s) => `<tr>
+                       <td class="mono"><strong>raw/${esc(s.source)}</strong>${s.isFrozenBaseline ? ` <span class="badge info">baseline</span>` : ""}</td>
+                       <td style="text-align:right;" class="mono">${Number(s.totalFiles || 0).toLocaleString()}</td>
+                       <td style="text-align:right;" class="mono muted">${esc(formatBytes(s.totalBytes || 0))}</td>
+                       <td style="text-align:right;" class="mono">${Number(s.uniqueSha || 0).toLocaleString()}</td>
+                       <td style="text-align:right;" class="mono"><span class="badge ok">${Number(s.importedSha || 0).toLocaleString()}</span></td>
+                       <td style="text-align:right;" class="mono">${Number(s.unimportedSha || 0) > 0 ? `<span class="badge warn">${Number(s.unimportedSha).toLocaleString()}</span>` : `<span class="muted">0</span>`}</td>
+                       <td style="text-align:right;" class="mono"><strong>${Number(s.shareOfLibraryPct || 0).toFixed(2)}%</strong></td>
+                     </tr>`
+                   )
+                   .join("")}
+               </tbody>
+             </table>
+           </div>
+         </div>`
+      : "";
+
+    const combinedUnique = Number(overlap?.combinedUniqueSha ?? overlap?.stagingUniqueSha ?? data.totalPhotos ?? 0);
+    const importedUnique = Number(overlap?.inBothCount ?? canonZone?.totalPhotos ?? 0);
+    const unimportedUnique = Number(overlap?.rawOnlyCount ?? 0);
+    const libDupGroups = Number(canonMult?.duplicateGroupCount ?? canonZone?.duplicateGroupCount ?? data.duplicateGroupCount ?? 0);
+    const libDupExtra = Number(canonMult?.extraFiles ?? 0);
+    const stageDupGroups = Number(stageMult?.duplicateGroupCount ?? stageZone?.duplicateGroupCount ?? 0);
+    const stageDupExtra = Number(stageMult?.extraFiles ?? 0);
+
     viewContent.innerHTML = `
       <div class="stats-meta">
-        <span class="muted">${esc(syncParts.join(" "))}${isFallback ? " · click Analyze Overlap for exact zone charts (no Drive re-scan)" : ""}</span>
+        <span class="muted">Unified Photo Database · ${esc(syncParts.join(" "))}${isFallback ? " · click Analyze Overlap for exact unique, imported &amp; multiplicity stats (no Drive re-scan)" : ""}</span>
         <div class="chip-row">
           <button class="secondary icon-btn" type="button" data-trigger-scan="counts">Update Counts</button>
           <button class="secondary icon-btn" type="button" data-trigger-scan="curation">Analyze Overlap</button>
           <button class="icon-btn" type="button" data-trigger-scan="full">Scan Metadata &amp; Years</button>
         </div>
       </div>
-      <section class="kpi-grid">
+      <section class="kpi-grid" aria-label="Unified photo database statistics">
         <div class="card">
-          <div class="card-label">${esc(zoneLabel)} Photos</div>
-          <div class="card-value">${(data.totalPhotos ?? 0).toLocaleString()}</div>
-          <div class="card-sub">${(data.totalFiles ?? 0).toLocaleString()} files</div>
+          <div class="card-label">Unique Photos</div>
+          <div class="card-value">${combinedUnique.toLocaleString()}</div>
+          <div class="card-sub">Across Library &amp; Sources</div>
         </div>
         <div class="card">
-          <div class="card-label">Storage Size</div>
-          <div class="card-value">${esc(formatBytes(data.totalBytes ?? 0))}</div>
-          <div class="card-sub">${esc(zoneLabel)}</div>
+          <div class="card-label">Imported (Library)</div>
+          <div class="card-value">${importedUnique.toLocaleString()}</div>
+          <div class="card-sub">${Number(canonZone?.totalFiles ?? data.totalFiles ?? 0).toLocaleString()} files · ${esc(formatBytes(canonZone?.totalBytes ?? data.totalBytes ?? 0))}</div>
         </div>
         <div class="card">
-          <div class="card-label">Folders</div>
-          <div class="card-value">${(data.totalFolders ?? 0).toLocaleString()}</div>
-          <div class="card-sub">Indexed tree</div>
+          <div class="card-label">Not Yet Imported</div>
+          <div class="card-value">${unimportedUnique.toLocaleString()}</div>
+          <div class="card-sub">${esc(formatBytes(overlap?.rawOnlyBytes || 0))} in Sources</div>
         </div>
         <div class="card">
-          <div class="card-label">Duplicates</div>
-          <div class="card-value">${(data.duplicateGroupCount ?? 0).toLocaleString()}</div>
-          <div class="card-sub">${esc(formatBytes(data.duplicateExtraBytes ?? 0))} extra</div>
+          <div class="card-label">Library Duplicates</div>
+          <div class="card-value">${libDupGroups.toLocaleString()}</div>
+          <div class="card-sub">${libDupExtra ? `${libDupExtra.toLocaleString()} extra · ` : ""}${esc(formatBytes(canonMult?.extraBytes ?? canonZone?.duplicateExtraBytes ?? data.duplicateExtraBytes ?? 0))}</div>
         </div>
         <div class="card">
-          <div class="card-label">With GPS</div>
+          <div class="card-label">Sources Duplicates</div>
+          <div class="card-value">${stageDupGroups.toLocaleString()}</div>
+          <div class="card-sub">${stageDupExtra ? `${stageDupExtra.toLocaleString()} extra · ` : ""}${esc(formatBytes(stageMult?.extraBytes ?? stageZone?.duplicateExtraBytes ?? 0))}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">With GPS (${esc(zoneLabel)})</div>
           <div class="card-value">${(data.hasGpsCount ?? 0).toLocaleString()}</div>
           <div class="card-sub">${gpsPct}% geotagged</div>
         </div>
-        <div class="card">
-          <div class="card-label">Findings</div>
-          <div class="card-value">${(base.findingsCount ?? 0).toLocaleString()}</div>
-          <div class="card-sub">Unclassified</div>
-        </div>
       </section>
+      ${sourcesCoverageHtml}
+      ${multiplicityHtml}
       <section class="charts-stack">
         <div class="card">${yearHeadingHtml}<div id="statsYearChart">${renderColumnChartHtml(sortYearAsc(data.byYear), isFallback ? "Click Analyze Overlap (reads from Firestore, no Drive scan needed)" : "Run Scan Metadata & Years", { clickable: true, scale: state.yearChartScale })}</div></div>
         <div class="charts-grid-2">
@@ -6453,6 +6616,24 @@ document.addEventListener("DOMContentLoaded", () => {
           state.eventCuration.page = 1;
         }
         switchTab(btn.dataset.jumpTab);
+      });
+    });
+
+    viewContent.querySelectorAll("[data-lib-year-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.library.yearSort = btn.dataset.libYearSort;
+        drawLibraryView();
+      });
+    });
+
+    viewContent.querySelectorAll("[data-lib-select-year]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.files.filterRole = state.activeZone;
+        state.files.filterParent = "";
+        state.files.filterYear = btn.dataset.libSelectYear;
+        state.files.filterCuration = "";
+        state.files.filterState = "all";
+        loadFilesPage(false);
       });
     });
 

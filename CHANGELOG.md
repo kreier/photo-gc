@@ -5,6 +5,21 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-30
+
+### Changed
+- **Unified Single-Database Stats & True Duplicates vs Imported Distinction** (`functions/scanner.js`, `functions/index.js`, `public/js/app.js`):
+  - Clarified across the catalog and UI that files appearing in both **Sources (`raw/`)** and **Library (`library/`)** are **Imported** copies, not duplicates.
+  - Added `relation` (`canonical_dup` | `staging_dup` | `imported_copy`), `canonicalCount`, and `stagingCount` to `computeDuplicateGroups`, and updated `stats/library.duplicateGroupCount` to track **within-Library duplicates** instead of counting imported `RAW` copies.
+  - Extended `computeZoneStatsAndOverlap` (`stats/zones`) with:
+    - `zones.<role>.multiplicity`: exact copy-count distribution (`1×`, `2×`, `3×`, `4×`, `5×+`, `duplicateGroupCount`, `extraFiles`, `extraBytes`, `maxCopies`).
+    - `overlap.combinedUniqueSha`: total unique SHA-256 photos across the unified database.
+    - `sources[]`: per-source breakdown (`raw/ds216`, `raw/iCloud`, `raw/S24`, `raw/sCloud`, etc.) with total files, size, unique SHA-256, imported count, not-yet-imported count, and `% of Library`.
+    - `ds216Parity`: exact SHA-256 parity verification between `raw/ds216` and `library/`.
+  - Updated **Stats** tab to present unified top-level KPIs (*Unique Photos*, *Imported (Library)*, *Not Yet Imported*, *Library Duplicates*, *Sources Duplicates*, *With GPS*), a **Sources (RAW) → Library Coverage** table, and a **Copy Multiplicity (`1×` / `2×` / `3×` / `4×` / `5×+`)** comparison table.
+- Verified live Firestore SHA-256 parity: **`raw/ds216` ↔ `library/` is a 100.00% match** (`71,737` unique SHA-256s, `0` missing in either direction; `74,403` files / `153.96 GB` each).
+- Bumped frontend version and PWA shell cache to `v1.5.2` (`photo-gc-shell-v35`).
+
 ## [1.5.1] - 2026-12-30
 
 ### Added
@@ -12,6 +27,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Allowed `YYYY-00-00_event-slug` in `isCanonicalEventFolderName`, `parseEventFolderName`, `buildEventFolderNameFromDates`, and `validateEventFrontmatter` so generic collections can sort to the **beginning** of a year instead of `123x`.
   - Updated `123x_` legacy year-wide suggestions to `${year}-00-00_${slug}`.
   - Converted Event Editor `date_start` / `date_end` inputs from `<input type="date">` to validated text inputs with a **`Set YYYY-00-00`** helper button.
+  - Separated **Events** into **`Single-day events`**, **`Multi-day events`**, and **`Year collections`** (`YYYY-00-00_` / `123x_`, excluded from `totalEvents`), with dedicated KPI cards, Library overview sub-counts, and Events status filters.
+- **Library overview Year Selector** (`public/js/curation.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Added clickable **Browse by Year** cards inside the Library overview showing event count, year collection count, and picture count per year, with **`Year / Events / Pictures`** sort buttons (`sortLibraryYears`).
 - **Multi-day event subfolder schema checker & fix (`YYYY-MM-DD_event-slug`)** (`public/js/curation.js`, `public/js/app.js`):
   - Added `parseEventSubfolderName` and `classifyEventSubfolders` to check nested subfolders (`library/YYYY/<event>/<sub>`) against `YYYY-MM-DD_event-slug`, expanding `DD_event-slug` and `MM-DD_event-slug` using the parent event's year and month (flagging ambiguous cross-month `DD_` folders for manual review).
   - Enhanced **Events → Non-Year & Nested** with status badges, suggested names, single-folder **`Rename Now` / `Queue`**, and **`Queue Subfolder Fixes`**.

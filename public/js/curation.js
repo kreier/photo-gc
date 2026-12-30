@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.1";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v34";
+export const APP_VERSION = "1.5.2";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v35";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -1445,6 +1445,21 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
       const people = draft && Array.isArray(draft.people) ? draft.people : [];
       const tags = draft && Array.isArray(draft.tags) ? draft.tags : [];
       const durationDays = computeEventDurationDays(dateStart, dateEnd);
+      const isYearCollection = Boolean(
+        parsed.isGenericYearBucket ||
+          parsed.category === "special_yearwide" ||
+          (typeof dateStart === "string" && dateStart.endsWith("-00-00")) ||
+          /^\d{4}-00-00_/.test(targetName) ||
+          /^\d{4}-00-00_/.test(folderName)
+      );
+      const isMultiDay =
+        !isYearCollection &&
+        Boolean(
+          parsed.category === "easy_range" ||
+            (dateStart && dateEnd && /^\d{4}-\d{2}-\d{2}$/.test(dateStart) && /^\d{4}-\d{2}-\d{2}$/.test(dateEnd) && dateEnd > dateStart) ||
+            (durationDays && durationDays > 1)
+        );
+      const eventKind = isYearCollection ? "year_collection" : isMultiDay ? "multi_day" : "single_day";
 
       const entry = {
         folderId: f.id,
@@ -1465,6 +1480,8 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
         dateStart,
         dateEnd,
         durationDays,
+        eventKind,
+        isYearCollection,
         location,
         geo,
         hasGeo: Boolean(geo.trim() || location.trim()),
@@ -1482,7 +1499,11 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
         folderId: f.parentId || "",
         relPath: `library/${year}`,
         totalFiles: 0,
+        totalFolderCount: 0,
         eventCount: 0,
+        singleDayCount: 0,
+        multiDayCount: 0,
+        yearCollectionCount: 0,
         canonicalCount: 0,
         easySingleCount: 0,
         easyRangeCount: 0,
@@ -1493,7 +1514,14 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
         readmeDraftCount: 0,
         readmeMissingCount: 0,
       };
-      yr.eventCount += 1;
+      yr.totalFolderCount = (yr.totalFolderCount || 0) + 1;
+      if (eventKind === "year_collection") {
+        yr.yearCollectionCount = (yr.yearCollectionCount || 0) + 1;
+      } else {
+        yr.eventCount += 1;
+        if (eventKind === "multi_day") yr.multiDayCount = (yr.multiDayCount || 0) + 1;
+        else yr.singleDayCount = (yr.singleDayCount || 0) + 1;
+      }
       if (parsed.category === "canonical") yr.canonicalCount += 1;
       else if (parsed.category === "easy_single") yr.easySingleCount += 1;
       else if (parsed.category === "easy_range") yr.easyRangeCount += 1;
@@ -1525,12 +1553,20 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
   nonYearTop.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
 
   const years = Array.from(yearsMap.values()).sort((a, b) => a.year.localeCompare(b.year));
+  const realEvents = events.filter((e) => !e.isYearCollection);
+  const singleDayEventCount = realEvents.filter((e) => e.eventKind === "single_day").length;
+  const multiDayEventCount = realEvents.filter((e) => e.eventKind === "multi_day").length;
+  const yearCollectionCount = events.filter((e) => e.isYearCollection).length;
   const summary = {
     totalYears: years.length,
-    nonEmptyYears: years.filter((y) => y.totalFiles > 0 || y.eventCount > 0).length,
-    emptyYears: years.filter((y) => y.totalFiles === 0 && y.eventCount === 0).map((y) => y.year),
+    nonEmptyYears: years.filter((y) => y.totalFiles > 0 || y.eventCount > 0 || y.yearCollectionCount > 0).length,
+    emptyYears: years.filter((y) => y.totalFiles === 0 && y.eventCount === 0 && (y.yearCollectionCount || 0) === 0).map((y) => y.year),
     nonYearTopCount: nonYearTop.length,
-    totalEvents: events.length,
+    totalFolders: events.length,
+    totalEvents: realEvents.length,
+    singleDayEventCount,
+    multiDayEventCount,
+    yearCollectionCount,
     nestedSubfolderCount: nested.length,
     canonicalCount: events.filter((e) => e.parsed.category === "canonical").length,
     autoTransferableCount: events.filter((e) => e.parsed.autoTransferable).length,
@@ -2139,6 +2175,26 @@ export function suggestImportFolderName(pile = {}, locationText = "", labelText 
   if (/^\d{4}$/.test(key)) return `${key}-00-00_${fullSlug}`;
   const yr = pile.year && /^\d{4}$/.test(String(pile.year)) ? String(pile.year) : "YYYY";
   return `${yr}-00-00_${fullSlug}`;
+}
+
+export function sortLibraryYears(years = [], sortBy = "year_desc") {
+  const arr = (years || []).slice();
+  if (sortBy === "year_asc") return arr.sort((a, b) => String(a.year).localeCompare(String(b.year)));
+  if (sortBy === "events_desc") {
+    return arr.sort((a, b) => {
+      if ((b.eventCount || 0) !== (a.eventCount || 0)) return (b.eventCount || 0) - (a.eventCount || 0);
+      if ((b.totalFiles || 0) !== (a.totalFiles || 0)) return (b.totalFiles || 0) - (a.totalFiles || 0);
+      return String(b.year).localeCompare(String(a.year));
+    });
+  }
+  if (sortBy === "pictures_desc") {
+    return arr.sort((a, b) => {
+      if ((b.totalFiles || 0) !== (a.totalFiles || 0)) return (b.totalFiles || 0) - (a.totalFiles || 0);
+      if ((b.eventCount || 0) !== (a.eventCount || 0)) return (b.eventCount || 0) - (a.eventCount || 0);
+      return String(b.year).localeCompare(String(a.year));
+    });
+  }
+  return arr.sort((a, b) => String(b.year).localeCompare(String(a.year)));
 }
 
 export function filterAndSortImportPiles(piles = [], { year = "", status = "unimported", sortBy = "unimported_desc" } = {}) {
