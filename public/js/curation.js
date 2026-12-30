@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.7";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v40";
+export const APP_VERSION = "1.5.8";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v41";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2206,7 +2206,8 @@ export function getClusterYearBreakdown(byYear = {}, limit = 12) {
 
 export function suggestImportFolderName(pile = {}, locationText = "", labelText = "") {
   const key = String(pile.key || "").trim();
-  const baseSlug = slugifyEventSegment(labelText || pile.folderHint || locationText || "import") || "import";
+  const clueFallback = Array.isArray(pile.clues) && pile.clues.length ? pile.clues[0] : "";
+  const baseSlug = slugifyEventSegment(labelText || pile.folderHint || clueFallback || locationText || "import") || "import";
   const locSlug = slugifyEventSegment(locationText || "");
   const fullSlug =
     locSlug && !baseSlug.includes(locSlug) ? `${locSlug}-${baseSlug}` : baseSlug;
@@ -2290,12 +2291,24 @@ export function parseGoogleMapsInput(raw) {
   return { valid: false, empty: false, error: "Could not parse coordinates or Google Maps URL" };
 }
 
-export function filterAndSortImportPiles(piles = [], { year = "", status = "unimported", sortBy = "unimported_desc" } = {}) {
+export function filterAndSortImportPiles(
+  piles = [],
+  { year = "", status = "unimported", sortBy = "unimported_desc", dateQuality = "dated", extFilter = "all" } = {}
+) {
   const filtered = (piles || []).filter((p) => {
     if (!p) return false;
     if (year && String(p.year || "") !== String(year)) return false;
     if (status === "unimported" && Number(p.unimported || 0) <= 0) return false;
     if (status === "imported" && Number(p.imported || 0) <= 0) return false;
+    const dq = p.dateQuality || "dated";
+    if (dateQuality === "dated" && dq === "fallback") return false;
+    if (dateQuality === "fallback" && dq !== "fallback") return false;
+    if (extFilter !== "all" && p.extCounts && typeof p.extCounts === "object") {
+      const keys = Object.keys(p.extCounts);
+      if (extFilter === "no_video" && keys.every((k) => ["mp4", "mov", "m4v", "3gp", "avi", "mkv"].includes(k))) return false;
+      if (extFilter === "heic_raw" && !keys.some((k) => ["heic", "heif", "dng", "raw", "cr2", "cr3", "nef", "arw"].includes(k))) return false;
+      if (extFilter === "jpg_only" && !keys.some((k) => k === "jpg" || k === "jpeg")) return false;
+    }
     return true;
   });
   filtered.sort((a, b) => {

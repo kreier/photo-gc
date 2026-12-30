@@ -5,6 +5,16 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.8] - 2026-12-30
+
+### Added
+- **Smart Import Helper: EXIF vs upload-date fallback separation & filename clue analyzer** (`functions/scanner.js`, `public/js/curation.js`, `public/js/app.js`):
+  - Upgraded `computeImportPiles` (`stats/imports`, `schemaVersion: 2`) to extract capture dates from **filenames** (`IMG_YYYYMMDD`, `PXL_YYYYMMDD`, `YYYY-MM-DD`, etc.) when EXIF is missing, and separate genuine **EXIF / filename-dated** piles from **upload-date fallback** dumps (so e.g. `13,712` JPGs stamped with export day `2026-12-26` never crowd out real dated events).
+  - Added recurring **filename clue extraction** (`whatsapp`, `screenshot`, `drone`, `panorama`, top recurring tokens), per-pile **extension counts** (`extCounts`), and video counts.
+  - Added **Date source filter** (**`EXIF & filename dates only`** default | `All` | `Upload-date fallback only`) and **File type filter** (`All types` | `HEIC / DNG / RAW` | `JPG only` | `Exclude video-only piles`) plus clue/extension badges in **Review → Import from RAW**.
+  - Updated `suggestImportFolderName` to fall back to detected filename clues when no subfolder hint exists.
+- Bumped frontend version and PWA shell cache to `v1.5.8` (`photo-gc-shell-v41`).
+
 ## [1.5.7] - 2026-12-30
 
 ### Fixed

@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.7";
+import { CatalogClient } from "./catalog.js?v=1.5.8";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -46,8 +46,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.7";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.7";
+} from "./curation.js?v=1.5.8";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.8";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -399,6 +399,8 @@ document.addEventListener("DOMContentLoaded", () => {
       year: "",
       status: "unimported", // "unimported" | "imported" | "all"
       sortBy: "unimported_desc", // "unimported_desc" | "total_desc" | "date_desc" | "date_asc"
+      dateQuality: "dated", // "dated" | "all" | "fallback"
+      extFilter: "all", // "all" | "no_video" | "heic_raw" | "jpg_only"
     },
     duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
@@ -5236,6 +5238,8 @@ document.addEventListener("DOMContentLoaded", () => {
         year: iv.year,
         status: iv.status,
         sortBy: iv.sortBy,
+        dateQuality: iv.dateQuality || "dated",
+        extFilter: iv.extFilter || "all",
       });
 
       const srcCards = sources
@@ -5253,7 +5257,10 @@ document.addEventListener("DOMContentLoaded", () => {
               ${s.noHashCount ? `<span class="badge muted">${s.noHashCount.toLocaleString()} no hash</span>` : ""}
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:${pct}%;"></div></div>
-            <div class="muted" style="font-size:0.72rem;margin-top:0.2rem;">${s.totalFiles.toLocaleString()} total · ${esc(formatBytes(s.totalBytes))} (${pct}% in LIBRARY)</div>
+            <div class="muted" style="font-size:0.72rem;margin-top:0.2rem;">
+              ${s.totalFiles.toLocaleString()} total · ${esc(formatBytes(s.totalBytes))} (${pct}% in LIBRARY)
+              ${typeof s.exifCount === "number" ? `<br/>EXIF/filename dated: <strong>${s.exifCount.toLocaleString()}</strong> · fallback: ${Number(s.fallbackDateCount || 0).toLocaleString()}${s.videoCount ? ` · ${s.videoCount.toLocaleString()} videos` : ""}` : ""}
+            </div>
           </button>`;
         })
         .join("");
@@ -5266,15 +5273,29 @@ document.addEventListener("DOMContentLoaded", () => {
             p.centerLat !== null && p.centerLng !== null
               ? `https://www.google.com/maps?q=${encodeURIComponent(`${p.centerLat},${p.centerLng}`)}`
               : "";
+          const extBadges = p.extCounts
+            ? Object.entries(p.extCounts)
+                .map(([k, v]) => `<span class="badge muted" style="font-size:0.65rem;">${Number(v).toLocaleString()} ${esc(k)}</span>`)
+                .join(" ")
+            : "";
+          const clueBadges = Array.isArray(p.clues) && p.clues.length
+            ? p.clues.map((c) => `<span class="badge info" style="font-size:0.65rem;">clue: ${esc(c)}</span>`).join(" ")
+            : "";
+          const dqBadge =
+            p.dateQuality === "fallback"
+              ? `<span class="badge warn" style="font-size:0.65rem;" title="Date came from Drive upload/export time, not EXIF or filename">upload date</span>`
+              : p.filenameDateCount > 0 && p.exifCount === 0
+              ? `<span class="badge info" style="font-size:0.65rem;" title="Date extracted from filename">filename date</span>`
+              : "";
           return `<tr data-pile-idx="${idx}">
-            <td class="mono" style="white-space:nowrap;"><strong>${esc(p.key)}</strong></td>
+            <td class="mono" style="white-space:nowrap;"><strong>${esc(p.key)}</strong><div>${dqBadge}</div></td>
             <td><strong>${p.unimported.toLocaleString()}</strong></td>
             <td class="muted">${p.imported.toLocaleString()}</td>
             <td class="muted">${p.total.toLocaleString()}</td>
             <td class="muted" style="white-space:nowrap;">${esc(formatBytes(p.unimportedBytes || p.bytes))}</td>
-            <td class="mono" style="font-size:0.76rem;word-break:break-word;">
-              ${esc(p.folderHint || "—")}
-              ${gmap ? ` · <a href="${gmap}" target="_blank" rel="noopener">📍 Map</a>` : ""}
+            <td style="font-size:0.76rem;word-break:break-word;">
+              <div class="mono">${esc(p.folderHint || "—")}${gmap ? ` · <a href="${gmap}" target="_blank" rel="noopener">📍 Map</a>` : ""}</div>
+              <div style="display:flex;gap:0.25rem;flex-wrap:wrap;margin-top:0.2rem;">${extBadges}${clueBadges}</div>
             </td>
             <td style="min-width:210px;">
               <input type="text" class="mono import-target-input" data-pile-target="${idx}" value="${esc(proposed)}" style="width:100%;font-size:0.76rem;padding:0.25rem 0.45rem;" />
@@ -5316,6 +5337,17 @@ document.addEventListener("DOMContentLoaded", () => {
             <option value="unimported" ${iv.status === "unimported" ? "selected" : ""}>Not yet imported</option>
             <option value="imported" ${iv.status === "imported" ? "selected" : ""}>Already imported</option>
             <option value="all" ${iv.status === "all" ? "selected" : ""}>All piles</option>
+          </select>
+          <select id="impDateQuality" aria-label="Filter by date source">
+            <option value="dated" ${(iv.dateQuality || "dated") === "dated" ? "selected" : ""}>EXIF &amp; filename dates only</option>
+            <option value="all" ${iv.dateQuality === "all" ? "selected" : ""}>All (incl. upload-date dumps)</option>
+            <option value="fallback" ${iv.dateQuality === "fallback" ? "selected" : ""}>Upload-date fallback only</option>
+          </select>
+          <select id="impExtFilter" aria-label="Filter by file type">
+            <option value="all" ${(iv.extFilter || "all") === "all" ? "selected" : ""}>All types</option>
+            <option value="heic_raw" ${iv.extFilter === "heic_raw" ? "selected" : ""}>HEIC / DNG / RAW</option>
+            <option value="jpg_only" ${iv.extFilter === "jpg_only" ? "selected" : ""}>JPG only</option>
+            <option value="no_video" ${iv.extFilter === "no_video" ? "selected" : ""}>Exclude video-only piles</option>
           </select>
           <select id="impSort" aria-label="Sort import piles">
             <option value="unimported_desc" ${iv.sortBy === "unimported_desc" ? "selected" : ""}>Sort: Largest unimported</option>
@@ -5366,6 +5398,14 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       container.querySelector("#impStatus")?.addEventListener("change", (e) => {
         iv.status = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#impDateQuality")?.addEventListener("change", (e) => {
+        iv.dateQuality = e.target.value;
+        drawImportView();
+      });
+      container.querySelector("#impExtFilter")?.addEventListener("change", (e) => {
+        iv.extFilter = e.target.value;
         drawImportView();
       });
       container.querySelector("#impSort")?.addEventListener("change", (e) => {

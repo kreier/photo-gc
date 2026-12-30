@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v40");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v41");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1166,4 +1166,37 @@ test("v1.5.6: Google Maps URL parser & archive coherence report (checks 1–6)",
   assert.equal(coh.missingThumbCount, 1);
   assert.equal(coh.invalidRootRoleCount, 1);
   assert.equal(coh.validImageCount, 2);
+});
+
+test("v1.5.8: Import Helper separates EXIF/filename dates from upload-date fallback & extracts clues", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  const imp = computeImportPiles({
+    fileRecords: {
+      h1: { driveFileId: "h1", state: "present", relPath: "raw/iCloud/a.heic", name: "IMG_1.HEIC", ext: "heic", sha256: "h1", takenAt: "2025-07-14T10:00:00Z", takenAtSource: "exif", sizeBytes: 100 },
+      j1: { driveFileId: "j1", state: "present", relPath: "raw/iCloud/b.jpg", name: "singapore_beach_1.jpg", ext: "jpg", sha256: "j1", takenAt: "2026-12-26T10:00:00Z", takenAtSource: "createdTime", sizeBytes: 200 },
+      j2: { driveFileId: "j2", state: "present", relPath: "raw/iCloud/c.jpg", name: "singapore_beach_2.jpg", ext: "jpg", sha256: "j2", takenAt: "2026-12-26T10:05:00Z", takenAtSource: "createdTime", sizeBytes: 200 },
+      f1: { driveFileId: "f1", state: "present", relPath: "raw/iCloud/d.jpg", name: "IMG_20240809_120000.jpg", ext: "jpg", sha256: "f1", takenAt: "2026-12-26T10:10:00Z", takenAtSource: "createdTime", sizeBytes: 150 },
+    },
+  });
+  assert.equal(imp.schemaVersion, 2);
+  const ic = imp.sources.find((s) => s.source === "iCloud");
+  assert.equal(ic.exifCount, 2); // 1 real EXIF + 1 filename date
+  assert.equal(ic.fallbackDateCount, 2);
+  const datedOnly = mod.filterAndSortImportPiles(ic.dayPiles, { dateQuality: "dated", status: "unimported" });
+  assert.equal(datedOnly.length, 2);
+  assert.ok(datedOnly.some((p) => p.key === "2025-07-14" && p.exifCount === 1));
+  assert.ok(datedOnly.some((p) => p.key === "2024-08-09" && p.filenameDateCount === 1));
+  const fallbackOnly = mod.filterAndSortImportPiles(ic.dayPiles, { dateQuality: "fallback", status: "unimported" });
+  assert.equal(fallbackOnly.length, 1);
+  assert.equal(fallbackOnly[0].key, "2026-12-26");
+  assert.ok(fallbackOnly[0].clues.includes("singapore"));
+  assert.equal(mod.suggestImportFolderName(fallbackOnly[0], "", ""), "2026-12-26_singapore");
+  const heicOnly = mod.filterAndSortImportPiles(ic.dayPiles, { dateQuality: "dated", extFilter: "heic_raw", status: "unimported" });
+  assert.equal(heicOnly.length, 1);
+  assert.equal(heicOnly[0].key, "2025-07-14");
 });

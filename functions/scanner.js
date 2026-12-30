@@ -1550,16 +1550,75 @@ function extractIsoDateParts(rec) {
   return { year: y, month: y === "unknown" ? "unknown" : `${y}-00`, day: y === "unknown" ? "unknown" : `${y}-00-00` };
 }
 
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "m4v", "3gp", "avi", "mkv", "webm"]);
+const CLUE_STOPWORDS = new Set([
+  "img", "dsc", "dscn", "dsci", "pxl", "sam", "wp", "vid", "mov", "mp4", "jpg", "jpeg", "heic", "heif", "png",
+  "dng", "raw", "webp", "gif", "copy", "edit", "edited", "final", "image", "photo", "pic", "picture",
+  "dcim", "camera", "export", "icloud", "original", "burst", "live", "hdr", "full", "size", "new", "the", "and",
+]);
+
+function extractDateFromFilename(name) {
+  const s = String(name || "");
+  if (!s) return null;
+  let m = s.match(/(?:^|[^0-9])(19\d{2}|20\d{2})[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+  if (!m) return null;
+  const yr = m[1];
+  const mo = m[2];
+  const da = m[3];
+  const maxByMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (Number(da) > maxByMonth[Number(mo) - 1]) return null;
+  return { year: yr, month: `${yr}-${mo}`, day: `${yr}-${mo}-${da}` };
+}
+
+function extractFilenameClueTokens(name) {
+  const base = String(name || "").replace(/\.[a-z0-9]{1,5}$/i, "");
+  const out = [];
+  if (/whatsapp/i.test(base)) out.push("whatsapp");
+  if (/screenshot|bildschirmfoto/i.test(base)) out.push("screenshot");
+  if (/signal/i.test(base)) out.push("signal");
+  if (/^dji[_-]/i.test(base)) out.push("drone");
+  if (/pano|panorama/i.test(base)) out.push("panorama");
+  const words = base.split(/[^A-Za-zÀ-ɏ]+/).map((w) => w.toLowerCase());
+  for (const w of words) {
+    if (w.length < 3 || w.length > 24) continue;
+    if (CLUE_STOPWORDS.has(w)) continue;
+    if (/^[a-z]+$/.test(w)) out.push(w);
+  }
+  return out;
+}
+
+function classifyImportDate(rec) {
+  const src = String(rec?.takenAtSource || "").toLowerCase();
+  const rawTaken = String((rec && (rec.manual?.takenAt || rec.takenAt)) || "").trim();
+  if (src === "exif" || rec?.manual?.takenAt) {
+    const m = rawTaken.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return { year: m[1], month: `${m[1]}-${m[2]}`, day: `${m[1]}-${m[2]}-${m[3]}`, dateQuality: "exif" };
+  }
+  const fnDate = extractDateFromFilename(rec?.name || "");
+  if (fnDate) {
+    return { ...fnDate, dateQuality: "filename" };
+  }
+  const m = rawTaken.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return { year: m[1], month: `${m[1]}-${m[2]}`, day: `${m[1]}-${m[2]}-${m[3]}`, dateQuality: "fallback" };
+  const y = rec && rec.year && /^\d{4}$/.test(String(rec.year)) ? String(rec.year) : "unknown";
+  return {
+    year: y,
+    month: y === "unknown" ? "unknown" : `${y}-00`,
+    day: y === "unknown" ? "unknown" : `${y}-00-00`,
+    dateQuality: "fallback",
+  };
+}
+
 /**
  * Computes 1-read `stats/imports` document summarizing `raw/<source>` files
  * as already imported (SHA-256 present in `library/`) vs not yet imported,
- * grouped by source, year, and date pile (day/month) so the user can import
- * the largest event piles first.
+ * grouped by source, year, and date pile (day/month) with EXIF vs fallback-date
+ * separation and filename/folder clue extraction.
  */
 function computeImportPiles({
   fileRecords = {},
   now = new Date().toISOString(),
-  maxDayPilesPerSource = 200,
+  maxDayPilesPerSource = 220,
   maxMonthPilesPerSource = 120,
 }) {
   const canonicalShas = new Set();
@@ -1586,11 +1645,13 @@ function computeImportPiles({
     if (role !== "staging") continue;
 
     const source = extractRawSourceName(rec.relPath || "");
-    const { year, month, day } = extractIsoDateParts(rec);
+    const { year, month, day, dateQuality } = classifyImportDate(rec);
     const sha = typeof rec.sha256 === "string" && rec.sha256 ? rec.sha256.toLowerCase() : "";
     const hasHash = Boolean(sha);
     const isImported = hasHash && canonicalShas.has(sha);
     const bytes = Math.max(0, Number(rec.sizeBytes) || 0);
+    const ext = String(rec.ext || normalizeExtension(rec.name || "") || "none").toLowerCase();
+    const isVideo = VIDEO_EXTENSIONS.has(ext) || String(rec.mimeType || "").startsWith("video/");
     const hasGps = Boolean(
       rec.gps &&
         typeof rec.gps.lat === "number" &&
@@ -1602,6 +1663,7 @@ function computeImportPiles({
     );
     const parts = String(rec.relPath || "").replace(/^\/+|\/+$/g, "").split("/");
     const subHint = parts.length >= 4 ? parts[2] : "";
+    const clues = extractFilenameClueTokens(rec.name || "");
 
     let src = sourcesMap.get(source);
     if (!src) {
@@ -1612,6 +1674,9 @@ function computeImportPiles({
         importedCount: 0,
         unimportedCount: 0,
         noHashCount: 0,
+        exifCount: 0,
+        fallbackDateCount: 0,
+        videoCount: 0,
         totalBytes: 0,
         unimportedBytes: 0,
         byYear: {},
@@ -1624,6 +1689,9 @@ function computeImportPiles({
     totalRawFiles += 1;
     src.totalFiles += 1;
     src.totalBytes += bytes;
+    if (dateQuality === "fallback") src.fallbackDateCount += 1;
+    else src.exifCount += 1;
+    if (isVideo) src.videoCount += 1;
     if (!src.byYear[year]) src.byYear[year] = { total: 0, imported: 0, unimported: 0, noHash: 0 };
     src.byYear[year].total += 1;
 
@@ -1642,12 +1710,23 @@ function computeImportPiles({
       src.byYear[year].unimported += 1;
     }
 
-    const updateBucket = (map, key) => {
-      let b = map.get(key);
+    // Separate real dated piles from upload-date fallback piles so e.g. 13k Dec-2026 JPG exports
+    // never mix into genuine EXIF event piles.
+    const qualityTag = dateQuality === "fallback" ? "fallback" : "dated";
+    const dayKey = qualityTag === "fallback" ? `${day}#fallback` : day;
+    const monthKey = qualityTag === "fallback" ? `${month}#fallback` : month;
+
+    const updateBucket = (map, mapKey, displayKey) => {
+      let b = map.get(mapKey);
       if (!b) {
         b = {
-          key,
+          key: displayKey,
           year,
+          dateQuality: qualityTag,
+          exifCount: 0,
+          filenameDateCount: 0,
+          fallbackCount: 0,
+          videoCount: 0,
           total: 0,
           imported: 0,
           unimported: 0,
@@ -1661,11 +1740,18 @@ function computeImportPiles({
           thumbPath: rec.thumbStatus === "ready" && rec.thumbPath ? String(rec.thumbPath) : "",
           parentId: String(rec.parentId || ""),
           subCounts: {},
+          extCounts: {},
+          clueCounts: {},
         };
-        map.set(key, b);
+        map.set(mapKey, b);
       }
       b.total += 1;
       b.bytes += bytes;
+      if (dateQuality === "exif") b.exifCount += 1;
+      else if (dateQuality === "filename") b.filenameDateCount += 1;
+      else b.fallbackCount += 1;
+      if (isVideo) b.videoCount += 1;
+      b.extCounts[ext] = (b.extCounts[ext] || 0) + 1;
       if (!hasHash) b.noHash += 1;
       else if (isImported) b.imported += 1;
       else {
@@ -1678,14 +1764,17 @@ function computeImportPiles({
         b.lngSum += rec.gps.lng;
       }
       if (subHint) b.subCounts[subHint] = (b.subCounts[subHint] || 0) + 1;
+      for (const tok of clues) {
+        b.clueCounts[tok] = (b.clueCounts[tok] || 0) + 1;
+      }
       if (!b.thumbPath && rec.thumbStatus === "ready" && rec.thumbPath) {
         b.sampleId = String(rec.driveFileId || docId);
         b.thumbPath = String(rec.thumbPath);
       }
     };
 
-    updateBucket(src.dayBuckets, day);
-    updateBucket(src.monthBuckets, month);
+    updateBucket(src.dayBuckets, dayKey, day);
+    updateBucket(src.monthBuckets, monthKey, month);
   }
 
   const finalizeBuckets = (map, limit) => {
@@ -1699,9 +1788,26 @@ function computeImportPiles({
             topSub = k;
           }
         }
+        const topClues = Object.entries(b.clueCounts)
+          .filter(([, cnt]) => cnt >= 2 || b.total <= 5)
+          .sort((a, b2) => b2[1] - a[1])
+          .slice(0, 3)
+          .map(([tok]) => tok);
+        const topExts = Object.entries(b.extCounts)
+          .sort((a, b2) => b2[1] - a[1])
+          .slice(0, 4);
+        const extMap = {};
+        for (const [k, v] of topExts) extMap[k] = v;
         return {
           key: b.key,
           year: b.year,
+          dateQuality: b.dateQuality,
+          exifCount: b.exifCount,
+          filenameDateCount: b.filenameDateCount,
+          fallbackCount: b.fallbackCount,
+          videoCount: b.videoCount,
+          extCounts: extMap,
+          clues: topClues,
           total: b.total,
           imported: b.imported,
           unimported: b.unimported,
@@ -1718,6 +1824,8 @@ function computeImportPiles({
         };
       })
       .sort((a, b) => {
+        // Keep genuine EXIF/filename piles ahead of upload-date fallback dumps.
+        if (a.dateQuality !== b.dateQuality) return a.dateQuality === "dated" ? -1 : 1;
         if (b.unimported !== a.unimported) return b.unimported - a.unimported;
         if (b.total !== a.total) return b.total - a.total;
         return b.key.localeCompare(a.key);
@@ -1733,6 +1841,9 @@ function computeImportPiles({
       importedCount: src.importedCount,
       unimportedCount: src.unimportedCount,
       noHashCount: src.noHashCount,
+      exifCount: src.exifCount,
+      fallbackDateCount: src.fallbackDateCount,
+      videoCount: src.videoCount,
       totalBytes: src.totalBytes,
       unimportedBytes: src.unimportedBytes,
       byYear: sortKeys(src.byYear),
@@ -1747,7 +1858,7 @@ function computeImportPiles({
     });
 
   let result = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     updatedAt: now,
     canonicalTotalFiles,
     canonicalUniqueSha: canonicalShas.size,
