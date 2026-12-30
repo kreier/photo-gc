@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.10";
+import { CatalogClient } from "./catalog.js?v=1.5.11";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -14,6 +14,7 @@ import {
   buildBlankReadmeTemplate,
   buildEventCatalogJson,
   buildEventFolderNameFromDates,
+  buildEventHeatmapYearData,
   buildFolderTree,
   classifyEventSubfolders,
   classifyLibraryEventFolders,
@@ -47,8 +48,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.10";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.10";
+} from "./curation.js?v=1.5.11";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.11";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -338,6 +339,8 @@ document.addEventListener("DOMContentLoaded", () => {
     systemSubTab: "scans",
     activeZone: initialZone, // "canonical" (LIBRARY) | "staging" (RAW)
     yearChartScale: initialScale, // "linear" | "log"
+    heatmapColorMode: "single", // "single" | "type"
+    heatmapScaleMode: "count", // "binary" | "count"
     activeScanRootId: "primary",
     stats: null,
     zoneStats: null,
@@ -7614,6 +7617,93 @@ document.addEventListener("DOMContentLoaded", () => {
     const stageDupGroups = Number(stageMult?.duplicateGroupCount ?? stageZone?.duplicateGroupCount ?? 0);
     const stageDupExtra = Number(stageMult?.extraFiles ?? 0);
 
+    const buildHeatmapHtml = () => {
+      const colorMode = state.heatmapColorMode || "single";
+      const scaleMode = state.heatmapScaleMode || "count";
+      const hmYears = [];
+      for (let y = 2027; y >= 2004; y--) hmYears.push(y);
+      const datasets = hmYears.map((y) => buildEventHeatmapYearData(eventAnalysis.events, y));
+      const globalMaxPics = Math.max(1, ...datasets.map((d) => d.maxPics || 0));
+
+      const levelFor = (pics) => {
+        if (scaleMode === "binary") return 3;
+        const ratio = Math.log10(Math.max(1, pics) + 1) / Math.log10(globalMaxPics + 1);
+        if (ratio >= 0.78) return 4;
+        if (ratio >= 0.52) return 3;
+        if (ratio >= 0.28) return 2;
+        return 1;
+      };
+
+      const cards = datasets
+        .map((ds) => {
+          const cols = ds.weeks
+            .map(
+              (col) =>
+                `<div class="heatmap-col">${col
+                  .map((cell) => {
+                    if (!cell.inYear) return `<span class="heatmap-cell is-out"></span>`;
+                    if (!cell.data) return `<span class="heatmap-cell" title="${esc(cell.date)}"></span>`;
+                    const d = cell.data;
+                    const lvl = levelFor(d.pics);
+                    let prefix = "s";
+                    if (colorMode === "type") {
+                      if (d.singleCount > 0 && d.multiCount > 0) prefix = "b";
+                      else if (d.multiCount > 0) prefix = "m";
+                      else prefix = "d";
+                    }
+                    const titles = d.events.slice(0, 4).map((e) => e.title).join(", ");
+                    const tip = `${cell.date}: ${d.events.length} event${d.events.length === 1 ? "" : "s"}, ~${Math.round(d.pics).toLocaleString()} pics — ${titles}`;
+                    const firstFid = d.events[0]?.folderId || "";
+                    return `<button type="button" class="heatmap-cell is-active hm-${prefix}${lvl}" data-hm-folder="${esc(firstFid)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
+                  })
+                  .join("")}</div>`
+            )
+            .join("");
+          return `<div class="heatmap-year-card">
+            <div class="heatmap-year-head">
+              <strong class="mono">${ds.year}</strong>
+              <span class="muted">${ds.totalActiveDays} active day${ds.totalActiveDays === 1 ? "" : "s"}${ds.totalSingleDays || ds.totalMultiDays ? ` (${ds.totalSingleDays} single · ${ds.totalMultiDays} period)` : ""}</span>
+            </div>
+            <div class="heatmap-weeks">${cols}</div>
+          </div>`;
+        })
+        .join("");
+
+      const legend =
+        colorMode === "type"
+          ? `<div class="hm-legend">
+               <span><i class="hm-swatch" style="background:#38bdf8;"></i>Single-day</span>
+               <span><i class="hm-swatch" style="background:#f59e0b;"></i>Multi-day period</span>
+               <span><i class="hm-swatch" style="background:#c084fc;"></i>Both</span>
+             </div>`
+          : `<div class="hm-legend">
+               <span>Less</span>
+               <i class="hm-swatch" style="background:#14532d;"></i>
+               <i class="hm-swatch" style="background:#15803d;"></i>
+               <i class="hm-swatch" style="background:#22c55e;"></i>
+               <i class="hm-swatch" style="background:#86efac;"></i>
+               <span>More</span>
+             </div>`;
+
+      return `<div class="card" id="statsHeatmapCard">
+        <div class="section-heading" style="flex-wrap:wrap;gap:0.5rem;">
+          <span>Event Heatmap (2004–2027)</span>
+          <div class="chip-row" style="align-items:center;flex-wrap:wrap;">
+            ${legend}
+            <div class="scale-toggle" role="group" aria-label="Heatmap color mode">
+              <button type="button" class="scale-btn ${colorMode === "single" ? "active" : ""}" data-hm-color="single">Single color</button>
+              <button type="button" class="scale-btn ${colorMode === "type" ? "active" : ""}" data-hm-color="type">Single vs Period</button>
+            </div>
+            <div class="scale-toggle" role="group" aria-label="Heatmap scale mode">
+              <button type="button" class="scale-btn ${scaleMode === "binary" ? "active" : ""}" data-hm-scale="binary">Binary</button>
+              <button type="button" class="scale-btn ${scaleMode === "count" ? "active" : ""}" data-hm-scale="count">Pictures</button>
+            </div>
+          </div>
+        </div>
+        <div class="heatmap-grid-2">${cards}</div>
+      </div>`;
+    };
+
     viewContent.innerHTML = `
       <div class="stats-meta">
         <span class="muted">Unified Photo Database · ${esc(syncParts.join(" "))}${isFallback ? " · click Analyze Overlap for exact unique, imported &amp; multiplicity stats (no Drive re-scan)" : ""}</span>
@@ -7659,6 +7749,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ${multiplicityHtml}
       <section class="charts-stack">
         <div class="card">${yearHeadingHtml}<div id="statsYearChart">${renderColumnChartHtml(sortYearAsc(data.byYear), isFallback ? "Click Analyze Overlap (reads from Firestore, no Drive scan needed)" : "Run Scan Metadata & Years", { clickable: true, scale: state.yearChartScale })}</div></div>
+        <div id="statsHeatmapSlot">${buildHeatmapHtml()}</div>
         <div class="charts-grid-2">
           <div class="card">${renderChartHeadingHtml("By Extension", data.byExtension)}${renderBarChartHtml(sortMapDesc(data.byExtension), "No data yet", { cols: 2, labelClass: "label-sm" })}</div>
           <div class="card">${renderChartHeadingHtml("By MIME Type", data.byMimeType)}${renderBarChartHtml(sortMapDesc(data.byMimeType), "No data yet", { cols: 2, labelClass: "label-md" })}</div>
@@ -7699,6 +7790,35 @@ document.addEventListener("DOMContentLoaded", () => {
         btn.addEventListener("click", () => switchTab(btn.dataset.jumpTab));
       });
     };
+    const wireHeatmapControls = () => {
+      document.querySelectorAll("[data-hm-color]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.heatmapColorMode = btn.dataset.hmColor;
+          const slot = document.getElementById("statsHeatmapSlot");
+          if (slot) { slot.innerHTML = buildHeatmapHtml(); wireHeatmapControls(); }
+        });
+      });
+      document.querySelectorAll("[data-hm-scale]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.heatmapScaleMode = btn.dataset.hmScale;
+          const slot = document.getElementById("statsHeatmapSlot");
+          if (slot) { slot.innerHTML = buildHeatmapHtml(); wireHeatmapControls(); }
+        });
+      });
+      document.querySelectorAll("[data-hm-folder]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const fid = btn.dataset.hmFolder;
+          if (!fid) return;
+          state.files.filterParent = fid;
+          state.files.filterYear = "";
+          state.files.filterRole = "canonical";
+          state.files.filterCuration = "";
+          state.files.filterState = "all";
+          switchTab("library");
+        });
+      });
+    };
+    wireHeatmapControls();
     wireStatsEventControls();
 
     viewContent.querySelectorAll("[data-trigger-scan]").forEach((btn) => {

@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.10";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v43";
+export const APP_VERSION = "1.5.11";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v44";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2238,6 +2238,96 @@ export function suggestImportFolderName(pile = {}, locationText = "", labelText 
   if (/^\d{4}$/.test(key)) return `${key}-00-00_${fullSlug}`;
   const yr = pile.year && /^\d{4}$/.test(String(pile.year)) ? String(pile.year) : "YYYY";
   return `${yr}-00-00_${fullSlug}`;
+}
+
+/**
+ * Build a GitHub-style calendar heatmap dataset for a single year (2004–2027)
+ * from curated event entries (excluding `YYYY-00-00_` year collections).
+ */
+export function buildEventHeatmapYearData(events = [], yearNum = 2026) {
+  const y = Number(yearNum);
+  const days = new Map(); // "YYYY-MM-DD" -> { date, singleCount, multiCount, pics, events: [] }
+  const startUtc = new Date(Date.UTC(y, 0, 1));
+  const endUtc = new Date(Date.UTC(y, 11, 31));
+  const fmt = (dt) => dt.toISOString().slice(0, 10);
+
+  const ensureDay = (dStr) => {
+    let rec = days.get(dStr);
+    if (!rec) {
+      rec = { date: dStr, singleCount: 0, multiCount: 0, pics: 0, events: [] };
+      days.set(dStr, rec);
+    }
+    return rec;
+  };
+
+  for (const e of events || []) {
+    if (!e || e.isYearCollection) continue;
+    const ds = String(e.dateStart || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ds) || ds.endsWith("-00-00")) continue;
+    const deRaw = String(e.dateEnd || ds).trim();
+    const de = /^\d{4}-\d{2}-\d{2}$/.test(deRaw) && !deRaw.endsWith("-00-00") && deRaw >= ds ? deRaw : ds;
+    const isMulti = de > ds || e.eventKind === "multi_day";
+    const sDt = new Date(`${ds}T00:00:00Z`);
+    const eDt = new Date(`${de}T00:00:00Z`);
+    if (Number.isNaN(sDt.getTime()) || Number.isNaN(eDt.getTime())) continue;
+    if (eDt < startUtc || sDt > endUtc) continue;
+
+    const totalDays = Math.max(1, Math.round((eDt.getTime() - sDt.getTime()) / 86400000) + 1);
+    const picsPerDay = Math.max(0, Number(e.totalFiles || 0)) / totalDays;
+
+    const cur = new Date(Math.max(sDt.getTime(), startUtc.getTime()));
+    const stop = new Date(Math.min(eDt.getTime(), endUtc.getTime()));
+    while (cur <= stop) {
+      const rec = ensureDay(fmt(cur));
+      if (isMulti) rec.multiCount += 1;
+      else rec.singleCount += 1;
+      rec.pics += picsPerDay;
+      rec.events.push({
+        folderId: e.folderId || "",
+        title: e.title || e.currentName || "",
+        isMulti,
+      });
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+  }
+
+  let totalActiveDays = 0;
+  let totalSingleDays = 0;
+  let totalMultiDays = 0;
+  let maxPics = 0;
+  for (const rec of days.values()) {
+    totalActiveDays += 1;
+    if (rec.singleCount > 0) totalSingleDays += 1;
+    if (rec.multiCount > 0) totalMultiDays += 1;
+    if (rec.pics > maxPics) maxPics = rec.pics;
+  }
+
+  // Build week columns starting from Sunday of week containing Jan 1
+  const firstDow = startUtc.getUTCDay(); // 0=Sun..6=Sat
+  const cursor = new Date(startUtc.getTime());
+  cursor.setUTCDate(cursor.getUTCDate() - firstDow);
+  const weeks = [];
+  while (cursor <= endUtc || cursor.getUTCDay() !== 0) {
+    const col = [];
+    for (let d = 0; d < 7; d++) {
+      const inYear = cursor.getUTCFullYear() === y;
+      const dStr = fmt(cursor);
+      const data = inYear ? days.get(dStr) || null : null;
+      col.push({ date: dStr, inYear, data });
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    weeks.push(col);
+    if (cursor > endUtc && cursor.getUTCDay() === 0) break;
+  }
+
+  return {
+    year: y,
+    weeks,
+    totalActiveDays,
+    totalSingleDays,
+    totalMultiDays,
+    maxPics: Math.round(maxPics),
+  };
 }
 
 export function sortLibraryYears(years = [], sortBy = "year_desc") {

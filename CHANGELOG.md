@@ -5,6 +5,20 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.11] - 2026-12-30
+
+### Added
+- **GitHub-style Event Heatmap (2004–2027) under Stats → By Year** (`public/js/curation.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Renders **2 years side-by-side per row** on desktop (`buildEventHeatmapYearData`, zero extra Firestore reads).
+  - Added **`Single color` / `Single vs Period`** color mode switch (GitHub green vs sky-blue single-day / amber multi-day / violet overlap).
+  - Added **`Binary` / `Pictures`** scale switch (event presence highlight vs log-scaled picture count per day).
+  - Clicking any active day square jumps directly to that event folder in **Library**.
+
+### Fixed
+- **Geotag & Import Studio modal width capped at `820px`** (`public/css/styles.css`):
+  - Fixed CSS cascade override where base `.ev-modal` (declared later in the stylesheet) overrode `.geo-studio-modal`. Added `.ev-modal.geo-studio-modal` at higher specificity at the bottom of `styles.css` (`min(1760px, 98vw)`).
+- Bumped frontend version and PWA shell cache to `v1.5.11` (`photo-gc-shell-v44`).
+
 ## [1.5.10] - 2026-12-30
 
 ### Added

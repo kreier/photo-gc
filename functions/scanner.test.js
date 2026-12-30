@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v43");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v44");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1209,4 +1209,31 @@ test("v1.5.8: Import Helper separates EXIF/filename dates from upload-date fallb
   assert.equal(heicOnly[0].key, "2025-07-14");
   assert.equal(mod.suggestImportFolderName({ key: "2018-02-21", folderHint: "iCloud", clues: [] }, "", ""), "2018-02-21_event");
   assert.equal(mod.suggestImportFolderName({ key: "2018-02-21", folderHint: "iCloud", clues: [] }, "Singapore", ""), "2018-02-21_singapore");
+});
+
+test("v1.5.11: buildEventHeatmapYearData builds 2004–2027 GitHub calendar grid", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  const hm = mod.buildEventHeatmapYearData(
+    [
+      { folderId: "e1", title: "Day Trip", dateStart: "2024-07-02", dateEnd: "2024-07-02", eventKind: "single_day", totalFiles: 60 },
+      { folderId: "e2", title: "Summer Tour", dateStart: "2024-07-01", dateEnd: "2024-07-03", eventKind: "multi_day", totalFiles: 90 },
+      { folderId: "yc", title: "Misc", dateStart: "2024-00-00", isYearCollection: true, totalFiles: 50 },
+    ],
+    2024
+  );
+  assert.equal(hm.year, 2024);
+  assert.equal(hm.totalActiveDays, 3);
+  assert.equal(hm.totalSingleDays, 1);
+  assert.equal(hm.totalMultiDays, 3);
+  assert.equal(hm.maxPics, 90);
+  const flat = hm.weeks.flat().filter((c) => c.inYear);
+  assert.equal(flat.length, 366);
+  const jul2 = flat.find((c) => c.date === "2024-07-02");
+  assert.equal(jul2.data.singleCount, 1);
+  assert.equal(jul2.data.multiCount, 1);
 });
