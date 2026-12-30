@@ -5,6 +5,15 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.4] - 2026-12-30
+
+### Added
+- **In-UI `Fix (N)` buttons for non-canonical folders & missing READMEs** (`public/js/app.js`):
+  - Added **`Fix (N)`** right on the **Folder Standardization** progress card and **`Fix Non-Canonical (N)`** in the **Events** toolbar, opening the **Review & Rename Studio** on **all** non-canonical folders (including `123x_`, `MM_`, and `manual` folders — not just `autoTransferable`).
+  - Added **`Fix (N)`** on the **README.md Coverage** progress card to open the **Event Curate** modal directly on folders missing `README.md`.
+  - Added a one-click **`Set YYYY-00-00`** button inside the **Review & Rename Studio** so generic/year-collection folders convert cleanly in one click.
+- Bumped frontend version and PWA shell cache to `v1.5.4` (`photo-gc-shell-v37`).
+
 ## [1.5.3] - 2026-12-30
 
 ### Fixed

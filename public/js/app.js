@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.3";
+import { CatalogClient } from "./catalog.js?v=1.5.4";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -45,8 +45,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.3";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.3";
+} from "./curation.js?v=1.5.4";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.4";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -2838,7 +2838,10 @@ document.addEventListener("DOMContentLoaded", () => {
                   </div>
                   <div style="font-size:1.15rem;color:var(--accent);text-align:center;">→</div>
                   <div class="ev-diff-box">
-                    <div class="ev-diff-label">New Folder Name</div>
+                    <div class="ev-diff-label" style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;">
+                      <span>New Folder Name</span>
+                      <button id="rmBtnGenericYear" type="button" class="secondary icon-btn" style="padding:0.08rem 0.4rem;font-size:0.68rem;" title="Convert to YYYY-00-00_slug year collection">Set ${esc(entry.year || "YYYY")}-00-00</button>
+                    </div>
                     <input id="rmTargetInput" type="text" class="mono" style="width:100%;font-weight:700;padding:0.35rem 0.5rem;font-size:0.85rem;" value="${esc(entry.targetFolderName)}" />
                     <div id="rmTargetVal" class="ev-val-msg ${isCanon ? "ok" : "warn"}">
                       ${isCanon ? "✓ Valid canonical name" : "⚠ Expected YYYY-MM-DD_slug, YYYY-00-00_slug, or YYYY-MM-DD_to_MM-DD_slug"}
@@ -3103,6 +3106,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
       [targetInput, titleInput, locInput, geoInput].forEach((el) => {
         el?.addEventListener("input", refreshRmPreview);
+      });
+      document.getElementById("rmBtnGenericYear")?.addEventListener("click", () => {
+        const y = entry.year || "2026";
+        const slugBasis = targetInput?.value || titleInput?.value || entry.currentName;
+        if (targetInput) {
+          targetInput.value = buildEventFolderNameFromDates(`${y}-00-00`, `${y}-00-00`, slugBasis);
+        }
+        refreshRmPreview();
       });
       lookupBtn?.addEventListener("click", async () => {
         const g = parseGeoCoords(geoInput?.value || "");
@@ -3812,6 +3823,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const filteredAutoRename = filtered.filter(
       (e) => e.parsed.autoTransferable && e.targetFolderName && e.targetFolderName !== e.currentName
     );
+    const filteredNeedsRename = filtered.filter((e) => e.parsed.needsRename);
+    const allNeedsRename = events.filter((e) => e.parsed.needsRename);
+    const allMissingReadme = events.filter((e) => e.readmeStatus === "missing");
     const totalPages = Math.max(1, Math.ceil(filtered.length / ec.pageSize));
     if (ec.page > totalPages) ec.page = totalPages;
     if (ec.page < 1) ec.page = 1;
@@ -4011,16 +4025,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
       <div class="event-progress-row">
         <div class="card">
-          <div class="item-row" style="margin-bottom:0.35rem;">
+          <div class="item-row" style="margin-bottom:0.35rem;gap:0.35rem;flex-wrap:wrap;">
             <strong style="font-size:0.82rem;">Folder Standardization</strong>
-            <button type="button" class="link-btn mono muted" data-ev-quick-filter="needs_rename" title="Show folders that still need renaming">${summary.canonicalCount} / ${summary.totalFolders} (${canonPct}%)</button>
+            <span style="display:inline-flex;gap:0.35rem;align-items:center;">
+              <button type="button" class="link-btn mono muted" data-ev-quick-filter="needs_rename" title="Show folders that still need renaming">${summary.canonicalCount} / ${summary.totalFolders} (${canonPct}%)</button>
+              ${allNeedsRename.length ? `<button id="btnFixNonCanonicalCard" type="button" class="icon-btn" style="padding:0.12rem 0.48rem;font-size:0.72rem;" title="Open Review &amp; Rename Studio for all non-canonical folders">Fix (${allNeedsRename.length})</button>` : ""}
+            </span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, canonPct)}%;"></div></div>
         </div>
         <div class="card">
-          <div class="item-row" style="margin-bottom:0.35rem;">
+          <div class="item-row" style="margin-bottom:0.35rem;gap:0.35rem;flex-wrap:wrap;">
             <strong style="font-size:0.82rem;">README.md Coverage (Draft + Drive)</strong>
-            <button type="button" class="link-btn mono muted" data-ev-quick-filter="readme_missing" title="Show folders missing README.md">${readmeDone} / ${summary.totalFolders} (${readmePct}%)</button>
+            <span style="display:inline-flex;gap:0.35rem;align-items:center;">
+              <button type="button" class="link-btn mono muted" data-ev-quick-filter="readme_missing" title="Show folders missing README.md">${readmeDone} / ${summary.totalFolders} (${readmePct}%)</button>
+              ${allMissingReadme.length ? `<button id="btnFixMissingReadmeCard" type="button" class="secondary icon-btn" style="padding:0.12rem 0.48rem;font-size:0.72rem;" title="Open Event Curate modal for folders missing README.md">Fix (${allMissingReadme.length})</button>` : ""}
+            </span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, readmePct)}%;"></div></div>
         </div>
@@ -4041,7 +4061,8 @@ document.addEventListener("DOMContentLoaded", () => {
       </div>
 
       <div class="toolbar">
-        <button id="btnStartRenameReview" type="button" class="icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Review &amp; Rename (${filteredAutoRename.length})</button>
+        <button id="btnFixNonCanonical" type="button" class="icon-btn" ${filteredNeedsRename.length ? "" : "disabled"}>Fix Non-Canonical (${filteredNeedsRename.length})</button>
+        <button id="btnStartRenameReview" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Review Auto-Transfer (${filteredAutoRename.length})</button>
         <button id="btnToggleEventYears" type="button" class="secondary icon-btn">${ec.showYears ? "Hide" : "Show"} Year Breakdown</button>
         <button id="btnToggleEventExtra" type="button" class="secondary icon-btn">${ec.showExtra ? "Hide" : "Show"} Non-Year &amp; Nested</button>
         <button id="btnReloadEventsLocal" type="button" class="secondary icon-btn">Refresh Local</button>
@@ -4263,6 +4284,21 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    document.getElementById("btnFixNonCanonical")?.addEventListener("click", () => {
+      if (filteredNeedsRename.length) {
+        openRenameReviewModal(filteredNeedsRename, 0, () => drawEventCurationView());
+      }
+    });
+    document.getElementById("btnFixNonCanonicalCard")?.addEventListener("click", () => {
+      if (allNeedsRename.length) {
+        openRenameReviewModal(allNeedsRename, 0, () => drawEventCurationView());
+      }
+    });
+    document.getElementById("btnFixMissingReadmeCard")?.addEventListener("click", () => {
+      if (allMissingReadme.length) {
+        openEventEditorDrawer(allMissingReadme, 0, () => drawEventCurationView());
+      }
+    });
     document.getElementById("btnStartRenameReview")?.addEventListener("click", () => {
       if (filteredAutoRename.length) {
         openRenameReviewModal(filteredAutoRename, 0, () => drawEventCurationView());
