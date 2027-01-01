@@ -5,6 +5,33 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.13] - 2027-01-01
+
+### Added
+- **Template Pool Import Execution — Option B** (`scripts/google_apps_script_templates.js`, `functions/index.js`, `functions/scanner.js`, `src/photo_gc/config.py`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added `scripts/google_apps_script_templates.js` (`createTemplateBatch` / `checkTemplatePool`) to generate 100 user-owned `event-001` .. `event-100` folders with template `README.md` files inside `library/_template/` (reuses `_templates/` if present; re-run anytime to add 100 more).
+  - Excluded `_template/**`, `_templates/**`, `library/_template/**`, and `library/_templates/**` in `DEFAULT_EXCLUDE_PATTERNS` across both Node and Python scanners so unused slots never pollute library stats.
+  - Added `getTemplatePoolStatus` (read-only) and `consumeTemplateAndImport` (requires Drive Edit Mode ON) Cloud Functions: moves & renames 1 slot into `library/YYYY/YYYY-MM-DD_event-slug` (creating `library/YYYY` if missing), overwrites its user-owned `README.md`, moves up to 500 matching RAW files inside (0 extra quota), and updates Firestore `folders/`, `events/`, `files/`, and `scanEvents/`.
+  - Added **Check Pool** & **Apps Script (100 slots)** controls on the **Import** tab, plus live **Import Now (Use 1 Template)** in **Import Studio**.
+- **Browser Back / Forward History Routing** (`public/js/curation.js`, `public/js/app.js`):
+  - Added hash-based `history.pushState` / `popstate` routing (`buildRouteHash`, `parseRouteHash`) covering top-level tabs, `Review` and `System` sub-tabs, `Library` year/folder filters, and closing open Lightbox / Inspector overlays before navigating away from `photo-gc.web.app`.
+  - Preserved backwards compatibility for `#/review/import` redirecting to `#/import`.
+- **Top-level `Import` tab with combined `All RAW sources` & `EXIF dates only` filter** (`public/index.html`, `public/js/app.js`, `public/js/curation.js`):
+  - Promoted **Import** from a `Review` sub-tab to a dedicated top-level tab right after **Events**.
+  - Added `mergeImportSourcePiles` (**All RAW sources** merged view, excluding frozen `ds216` baseline) sorted by largest unimported day first.
+  - Added `exif_only` (**EXIF dates only**) filter option in the Date Source selector.
+- **Multi-day Event Subfolder `README.md` Audit & Fix** (`functions/index.js`, `public/js/curation.js`, `public/js/app.js`):
+  - Extended `syncEventReadmesFromDrive` to detect, parse, and sync `README.md` files on depth-4 nested event subfolders (`library/YYYY/<event>/<day-subfolder>`).
+  - Extended `classifyEventSubfolders` with `readmeStatus` (`ready` / `draft` / `missing`), geo/frontmatter fields, and `multiDayParentsMissingSubReadme` count.
+  - Added **Multi-day Subfolder READMEs** chip + **Fix Missing Subfolder READMEs** batch editor, per-row **Curate** & **README.md** template download (`## Story` section + parent location/GPS inheritance), and **Export README Bundle** JSON download.
+
+### Fixed
+- **Missing WebP previews in Review → Duplicates** (`functions/scanner.js`, `public/js/curation.js`, `public/js/app.js`):
+  - Propagated ready `thumbPath`/`thumbStatus` (and `mimeType`) across all copies sharing a SHA-256 in `computeDuplicateGroups`.
+  - Added `resolveDuplicateCopyThumbPath` fallback to `thumbs/{sha256}.webp` across every copy card in a duplicate group.
+  - Upgraded `hydrateThumbPlaceholders` to deduplicate on-demand thumbnail generation by `data-thumb-sha` so a 10-copy duplicate group triggers `getOrCreateThumbnail` at most once and populates all 10 cards.
+- Bumped frontend version and PWA shell cache to `v1.5.13` (`photo-gc-shell-v46`).
+
 ## [1.5.12] - 2026-12-30
 
 ### Changed

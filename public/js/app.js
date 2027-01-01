@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.12";
+import { CatalogClient } from "./catalog.js?v=1.5.13";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -16,6 +16,8 @@ import {
   buildEventFolderNameFromDates,
   buildEventHeatmapYearData,
   buildFolderTree,
+  buildRouteHash,
+  buildSubfolderReadmeTemplate,
   classifyEventSubfolders,
   classifyLibraryEventFolders,
   collapseBurstStacksForGrid,
@@ -32,11 +34,14 @@ import {
   getClusterYearBreakdown,
   isCanonicalEventFolderName,
   isShortMapUrl,
+  mergeImportSourcePiles,
   normalizeCameraMap,
   parseEventFolderName,
   parseGeoCoords,
   parseGoogleMapsInput,
+  parseRouteHash,
   parseTagList,
+  resolveDuplicateCopyThumbPath,
   resolveEffectiveRootRole,
   slugifyEventSegment,
   sortEventsForLeaderboard,
@@ -48,8 +53,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.12";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.12";
+} from "./curation.js?v=1.5.13";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.13";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -398,15 +403,17 @@ document.addEventListener("DOMContentLoaded", () => {
       regionPanel: null, // { label, minLat, maxLat, minLng, maxLng, year, count, items, cursor, done, loading }
     },
     importView: {
-      source: "",
+      source: "__all__",
       granularity: "day", // "day" | "month"
       year: "",
       status: "unimported", // "unimported" | "imported" | "all"
       sortBy: "unimported_desc", // "unimported_desc" | "total_desc" | "date_desc" | "date_asc"
-      dateQuality: "dated", // "dated" | "all" | "fallback"
+      dateQuality: "dated", // "exif_only" | "dated" | "all" | "fallback"
       extFilter: "all", // "all" | "no_video" | "heic_raw" | "jpg_only"
       fileCreateConfig: { enabled: false, mode: "owner_oauth_or_gas", updatedAt: null, updatedBy: null },
       fileCreateLoaded: false,
+      templatePool: null,
+      templatePoolLoading: false,
     },
     duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
@@ -552,76 +559,133 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const thumbGenInFlight = new Set();
 
+  function inferImageMime(fileObj) {
+    const rawMime = String(fileObj?.mimeType || "").trim();
+    if (rawMime) return rawMime;
+    const name = String(fileObj?.name || fileObj?.relPath || "").toLowerCase();
+    if (/\.(jpe?g)$/.test(name)) return "image/jpeg";
+    if (/\.png$/.test(name)) return "image/png";
+    if (/\.webp$/.test(name)) return "image/webp";
+    if (/\.gif$/.test(name)) return "image/gif";
+    if (/\.heic$/.test(name)) return "image/heic";
+    if (/\.heif$/.test(name)) return "image/heif";
+    if (/\.(tiff?|bmp)$/.test(name)) return "image/tiff";
+    return "";
+  }
+
+  function replacePlaceholderWithImg(placeholder, url) {
+    if (!placeholder || !placeholder.isConnected || !url) return;
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "";
+    if (placeholder.dataset.thumbCls) {
+      img.className = placeholder.dataset.thumbCls;
+    }
+    img.loading = "lazy";
+    placeholder.replaceWith(img);
+  }
+
   function hydrateThumbPlaceholders(rootEl, { autoGenerate = false, fileList = null } = {}) {
+    const sourceItems = Array.isArray(fileList) ? fileList : state.files.items;
+    const fileById = new Map(sourceItems.map((f) => [String(f.driveFileId || f.id), f]));
+    const pendingJobs = [];
+    const seenDedupeKeys = new Set();
+    const placeholdersByDedupe = new Map();
+
+    const registerDedupePlaceholder = (key, el) => {
+      if (!key) return;
+      if (!placeholdersByDedupe.has(key)) placeholdersByDedupe.set(key, []);
+      placeholdersByDedupe.get(key).push(el);
+    };
+
+    const queueAutoGen = (placeholder) => {
+      if (!autoGenerate || !functions) return;
+      const fid = String(placeholder.dataset.thumbFor || "");
+      if (!fid) return;
+      const f = fileById.get(fid);
+      if (!f) return;
+      const mime = inferImageMime(f);
+      if (!mime.startsWith("image/")) return;
+      if (f.thumbStatus === "error") return;
+      const dedupeKey = String(placeholder.dataset.thumbSha || placeholder.dataset.thumbPath || fid);
+      registerDedupePlaceholder(dedupeKey, placeholder);
+      if (seenDedupeKeys.has(dedupeKey) || thumbGenInFlight.has(dedupeKey)) return;
+      seenDedupeKeys.add(dedupeKey);
+      pendingJobs.push({ dedupeKey, fid, file: Object.assign({}, f, { mimeType: mime }) });
+    };
+
+    let workerRunning = false;
+    const drainQueue = () => {
+      if (workerRunning || !pendingJobs.length || !functions) return;
+      workerRunning = true;
+      const CONCURRENCY = 3;
+      let active = 0;
+      const runNext = async () => {
+        while (pendingJobs.length) {
+          const job = pendingJobs.shift();
+          const targets = (placeholdersByDedupe.get(job.dedupeKey) || []).filter((el) => el.isConnected);
+          if (!targets.length) continue;
+          thumbGenInFlight.add(job.dedupeKey);
+          try {
+            // Reset stale cached status if Storage lookup returned null so callable generates it
+            const reqFile = Object.assign({}, job.file, { thumbStatus: "pending" });
+            const res = await catalog.getThumbnailUrl(reqFile, { generateIfMissing: true });
+            if (res && res.url) {
+              const orig = fileById.get(job.fid);
+              if (orig) {
+                orig.thumbPath = res.thumbPath;
+                orig.thumbStatus = "ready";
+              }
+              for (const el of placeholdersByDedupe.get(job.dedupeKey) || []) {
+                replacePlaceholderWithImg(el, res.url);
+              }
+            }
+          } catch (_err) {
+            const orig = fileById.get(job.fid);
+            if (orig) orig.thumbStatus = "error";
+          } finally {
+            thumbGenInFlight.delete(job.dedupeKey);
+          }
+        }
+        active -= 1;
+        if (active === 0) workerRunning = false;
+      };
+      const count = Math.min(CONCURRENCY, pendingJobs.length);
+      active = count;
+      for (let i = 0; i < count; i++) runNext();
+    };
+
     rootEl.querySelectorAll("[data-thumb-path]").forEach((placeholder) => {
       const path = placeholder.dataset.thumbPath;
       if (!path) return;
+      const dedupeKey = String(placeholder.dataset.thumbSha || path);
+      registerDedupePlaceholder(dedupeKey, placeholder);
       catalog
         .getThumbnailUrlByPath(path)
         .then((url) => {
-          if (!url || !placeholder.isConnected) return;
-          const img = document.createElement("img");
-          img.src = url;
-          img.alt = "";
-          if (placeholder.dataset.thumbCls) {
-            img.className = placeholder.dataset.thumbCls;
+          if (url) {
+            replacePlaceholderWithImg(placeholder, url);
+          } else if (autoGenerate && functions && placeholder.dataset.thumbFor) {
+            queueAutoGen(placeholder);
+            drainQueue();
           }
-          img.loading = "lazy";
-          placeholder.replaceWith(img);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (autoGenerate && functions && placeholder.dataset.thumbFor) {
+            queueAutoGen(placeholder);
+            drainQueue();
+          }
+        });
     });
 
     if (!autoGenerate || !functions) return;
-    // Queue missing image thumbnails in the background with gentle concurrency (3 at a time).
-    const sourceItems = Array.isArray(fileList) ? fileList : state.files.items;
-    const fileById = new Map(sourceItems.map((f) => [String(f.driveFileId || f.id), f]));
-    const pending = [];
     rootEl.querySelectorAll("[data-thumb-for]:not([data-thumb-path])").forEach((placeholder) => {
       const fid = String(placeholder.dataset.thumbFor || "");
-      if (!fid || thumbGenInFlight.has(fid)) return;
       const f = fileById.get(fid);
-      if (!f) return;
-      const mime = String(f.mimeType || "");
-      if (!mime.startsWith("image/")) return;
-      if (f.thumbStatus === "ready" || f.thumbStatus === "error") return;
-      pending.push({ fid, file: f, placeholder });
+      if (!f || f.thumbStatus === "ready" || f.thumbStatus === "error") return;
+      queueAutoGen(placeholder);
     });
-
-    if (!pending.length) return;
-    let cursor = 0;
-    const CONCURRENCY = 3;
-    const worker = async () => {
-      while (cursor < pending.length) {
-        const job = pending[cursor++];
-        if (!job.placeholder.isConnected) continue;
-        thumbGenInFlight.add(job.fid);
-        try {
-          const res = await catalog.getThumbnailUrl(job.file, { generateIfMissing: true });
-          if (res && res.url) {
-            job.file.thumbPath = res.thumbPath;
-            job.file.thumbStatus = "ready";
-            if (job.placeholder.isConnected) {
-              const img = document.createElement("img");
-              img.src = res.url;
-              img.alt = "";
-              if (job.placeholder.dataset.thumbCls) {
-                img.className = job.placeholder.dataset.thumbCls;
-              }
-              img.loading = "lazy";
-              job.placeholder.replaceWith(img);
-            }
-          }
-        } catch (_err) {
-          job.file.thumbStatus = "error";
-        } finally {
-          thumbGenInFlight.delete(job.fid);
-        }
-      }
-    };
-    for (let i = 0; i < Math.min(CONCURRENCY, pending.length); i++) {
-      worker();
-    }
+    drainQueue();
   }
 
   async function loadPublicDashboard() {
@@ -4208,7 +4272,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const ec = state.eventCuration;
     const analysis = classifyLibraryEventFolders(state.folders, ec.draftsByFolderId);
     const { summary, years, nonYearTop, events, nested } = analysis;
-    const subfolderAudit = classifyEventSubfolders(nested, events);
+    const subfolderAudit = classifyEventSubfolders(nested, events, ec.draftsByFolderId);
 
     const folderDenom = summary.totalFolders || summary.totalEvents || 0;
     const canonPct = folderDenom
@@ -4310,19 +4374,30 @@ document.addEventListener("DOMContentLoaded", () => {
     const fixableSubfolders = subfolderAudit.items.filter(
       (i) => i.parsed.autoTransferable && i.targetFolderName !== i.currentName
     );
+    const missingSubReadmeItems = subfolderAudit.items.filter(
+      (i) => i.readmeStatus === "missing"
+    );
+    const subReadmeDone =
+      subfolderAudit.summary.readmeReadyCount + subfolderAudit.summary.readmeDraftCount;
+    const subReadmePct = subfolderAudit.summary.total
+      ? Math.round((subReadmeDone / subfolderAudit.summary.total) * 100)
+      : 100;
     const extraHtml = ec.showExtra
       ? `<div class="panel" style="margin-top:0.9rem;">
            <div class="section-heading" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
              <span>Non-Year Top Folders (${nonYearTop.length}) &amp; Nested Sub-Folders (${nested.length})</span>
              <span style="display:inline-flex;gap:0.4rem;align-items:center;flex-wrap:wrap;">
                <span class="badge ok">${subfolderAudit.summary.canonicalCount} YYYY-MM-DD</span>
-               ${subfolderAudit.summary.fixableCount ? `<span class="badge warn">${subfolderAudit.summary.fixableCount} fixable</span>` : ""}
+               <span class="badge ${subfolderAudit.summary.readmeMissingCount ? "warn" : "ok"}">${subReadmeDone}/${subfolderAudit.summary.total} README (${subReadmePct}%)</span>
+               ${subfolderAudit.summary.fixableCount ? `<span class="badge warn">${subfolderAudit.summary.fixableCount} rename fixable</span>` : ""}
                ${subfolderAudit.summary.manualCount ? `<span class="badge muted">${subfolderAudit.summary.manualCount} manual</span>` : ""}
-               ${fixableSubfolders.length ? `<button type="button" class="secondary icon-btn" id="btnQueueFixableSubfolders">Queue ${fixableSubfolders.length} Subfolder Fixes</button>` : ""}
+               ${missingSubReadmeItems.length ? `<button type="button" class="icon-btn" id="btnFixMissingSubReadmes">Fix Missing Subfolder READMEs (${missingSubReadmeItems.length})</button>` : ""}
+               ${missingSubReadmeItems.length ? `<button type="button" class="secondary icon-btn" id="btnExportSubReadmeBundle" title="Download a JSON bundle of missing day-level README.md templates (for Drive owner / Apps Script upload)">Export README Bundle</button>` : ""}
+               ${fixableSubfolders.length ? `<button type="button" class="secondary icon-btn" id="btnQueueFixableSubfolders">Queue ${fixableSubfolders.length} Rename Fixes</button>` : ""}
              </span>
            </div>
            <p class="muted" style="font-size:0.8rem;margin-bottom:0.65rem;">
-             Multi-day event subfolders are checked against <span class="mono">YYYY-MM-DD_event-slug</span> for consistency (e.g. expanding <span class="mono">DD_event-slug</span> or <span class="mono">MM-DD_event-slug</span> using the parent event's year and month).
+             Multi-day event subfolders are checked against <span class="mono">YYYY-MM-DD_event-slug</span> and day-level <span class="mono">README.md</span> (location, GPS, and optional <em>## Story</em>). Click <strong>Check README.md on Drive</strong> above to refresh Drive presence.
            </p>
            <div class="summary-chips" style="margin-bottom:0.65rem;">
              ${nonYearTop
@@ -4332,12 +4407,12 @@ document.addEventListener("DOMContentLoaded", () => {
                )
                .join("")}
            </div>
-           <div class="table-wrap" style="max-height:360px;overflow:auto;">
+           <div class="table-wrap" style="max-height:400px;overflow:auto;">
              <table>
-               <thead><tr><th>Nested Path</th><th>Status</th><th>Suggested Name</th><th>Hint</th><th>Files</th><th>Action</th></tr></thead>
+               <thead><tr><th>Nested Path</th><th>Name Status</th><th>README</th><th>Suggested Name</th><th>Files</th><th>Action</th></tr></thead>
                <tbody>
                  ${subfolderAudit.items
-                   .slice(0, 150)
+                   .slice(0, 200)
                    .map(
                      (n) => `<tr>
                        <td class="mono" style="word-break:break-word;">${esc(n.relPath)}</td>
@@ -4348,25 +4423,29 @@ document.addEventListener("DOMContentLoaded", () => {
                            ? `<span class="badge warn">fixable</span>`
                            : `<span class="badge muted">manual</span>`
                        }</td>
+                       <td>${readmeStatusBadge(n.readmeStatus)}${n.hasGeo ? ` <span class="badge ok" title="Has location/GPS">geo</span>` : ""}</td>
                        <td class="mono" style="word-break:break-word;">${
                          n.targetFolderName !== n.currentName ? esc(n.targetFolderName) : "—"
                        }</td>
-                       <td class="muted" style="font-size:0.76rem;">${esc(n.parsed.note || "—")}</td>
                        <td>${n.totalFiles.toLocaleString()}</td>
-                       <td style="white-space:nowrap;">${
-                         n.targetFolderName !== n.currentName && n.parsed.autoTransferable
-                           ? ec.driveEditConfig.enabled
-                             ? `<button type="button" class="icon-btn" data-live-rename-sub="${esc(n.folderId)}">Rename Now</button>`
-                             : `<button type="button" class="secondary icon-btn" data-queue-rename-sub="${esc(n.folderId)}">Queue</button>`
-                           : ""
-                       }</td>
+                       <td style="white-space:nowrap;display:flex;gap:0.3rem;flex-wrap:wrap;">
+                         <button type="button" class="secondary icon-btn" data-curate-sub="${esc(n.folderId)}" title="Edit day-level README.md frontmatter, location, GPS &amp; story">Curate</button>
+                         ${n.readmeStatus === "missing" ? `<button type="button" class="secondary icon-btn" data-dl-sub-readme="${esc(n.folderId)}" title="Download README.md template for this day">README.md</button>` : ""}
+                         ${
+                           n.targetFolderName !== n.currentName && n.parsed.autoTransferable
+                             ? ec.driveEditConfig.enabled
+                               ? `<button type="button" class="icon-btn" data-live-rename-sub="${esc(n.folderId)}">Rename Now</button>`
+                               : `<button type="button" class="secondary icon-btn" data-queue-rename-sub="${esc(n.folderId)}">Queue</button>`
+                             : ""
+                         }
+                       </td>
                      </tr>`
                    )
                    .join("")}
                </tbody>
              </table>
            </div>
-           ${subfolderAudit.items.length > 150 ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Showing first 150 of ${subfolderAudit.items.length} event sub-folders.</p>` : ""}
+           ${subfolderAudit.items.length > 200 ? `<p class="muted" style="font-size:0.76rem;margin-top:0.4rem;">Showing first 200 of ${subfolderAudit.items.length} event sub-folders.</p>` : ""}
          </div>`
       : "";
 
@@ -4504,7 +4583,8 @@ document.addEventListener("DOMContentLoaded", () => {
         <button id="btnQueueFilteredRenames" type="button" class="secondary icon-btn" ${filteredAutoRename.length ? "" : "disabled"}>Queue Auto Renames (${filteredAutoRename.length})</button>
       </div>
       <div class="summary-chips" style="margin-bottom:0.65rem;">
-        <span class="summary-chip">Subfolders (YYYY): <strong>${subfolderAudit.summary.canonicalCount}/${subfolderAudit.summary.total}</strong> canonical${subfolderAudit.summary.autoFixableCount ? ` · <button type="button" class="link-btn" id="btnJumpSubfolderAudit"><strong>${subfolderAudit.summary.autoFixableCount} fixable</strong></button>` : ""}${subfolderAudit.summary.collectionSubCount ? ` · ${subfolderAudit.summary.collectionSubCount} in _collections/` : ""}</span>
+        <span class="summary-chip">Subfolders (YYYY): <strong>${subfolderAudit.summary.canonicalCount}/${subfolderAudit.summary.total}</strong> canonical${subfolderAudit.summary.autoFixableCount ? ` · <button type="button" class="link-btn" id="btnJumpSubfolderAudit"><strong>${subfolderAudit.summary.autoFixableCount} rename fixable</strong></button>` : ""}${subfolderAudit.summary.collectionSubCount ? ` · ${subfolderAudit.summary.collectionSubCount} in _collections/` : ""}</span>
+        <span class="summary-chip">Multi-day Subfolder READMEs: <strong>${subReadmeDone}/${subfolderAudit.summary.total}</strong> (${subReadmePct}%)${subfolderAudit.summary.readmeMissingCount ? ` · <button type="button" class="link-btn" id="btnJumpMissingSubReadmes"><strong>Fix ${subfolderAudit.summary.readmeMissingCount} missing</strong></button>` : ""}</span>
         <span class="summary-chip">Year mismatch: <strong>${yearMismatchEntries.length}</strong></span>
         <span class="summary-chip">ID mismatch: <strong>${idMismatchEntries.length}</strong></span>
         <span class="summary-chip">Empty years: <strong>${summary.emptyYears.length}</strong></span>
@@ -4788,6 +4868,11 @@ document.addEventListener("DOMContentLoaded", () => {
       drawEventCurationView();
       document.getElementById("btnQueueFixableSubfolders")?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
+    document.getElementById("btnJumpMissingSubReadmes")?.addEventListener("click", () => {
+      ec.showExtra = true;
+      drawEventCurationView();
+      document.getElementById("btnFixMissingSubReadmes")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
 
     document.getElementById("btnToggleEventYears")?.addEventListener("click", () => {
       ec.showYears = !ec.showYears;
@@ -4799,6 +4884,65 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const subById = new Map(subfolderAudit.items.map((s) => [s.folderId, s]));
+    const parentEventByRel = new Map(events.map((e) => [e.relPath, e]));
+    document.getElementById("btnFixMissingSubReadmes")?.addEventListener("click", () => {
+      if (missingSubReadmeItems.length) {
+        const prepared = missingSubReadmeItems.map((s) => {
+          const parentEv = parentEventByRel.get(s.parentRelPath) || null;
+          return Object.assign({}, s, {
+            location: s.location || parentEv?.location || "",
+            geo: s.geo || parentEv?.geo || "",
+            body:
+              s.body && String(s.body).trim()
+                ? s.body
+                : `# ${s.title || s.currentName}\n\n## Story\n\n_Short story or highlights from this day._\n`,
+          });
+        });
+        openEventEditorDrawer(prepared, 0, () => drawEventCurationView());
+      }
+    });
+    document.getElementById("btnExportSubReadmeBundle")?.addEventListener("click", () => {
+      const bundle = {
+        schema: "photo-gc-subfolder-readmes-v1",
+        generatedAt: new Date().toISOString(),
+        count: missingSubReadmeItems.length,
+        files: missingSubReadmeItems.map((s) => {
+          const parentEv = parentEventByRel.get(s.parentRelPath) || null;
+          return {
+            folderId: s.folderId,
+            relPath: `${s.relPath}/README.md`,
+            content: buildSubfolderReadmeTemplate(s, parentEv),
+          };
+        }),
+      };
+      downloadJsonFile("subfolder-readmes-bundle.json", bundle);
+      const msg = document.getElementById("eventActionMsg");
+      if (msg) msg.textContent = `Downloaded subfolder-readmes-bundle.json (${bundle.count} missing day README.md templates).`;
+    });
+    viewContent.querySelectorAll("[data-curate-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const s = subById.get(btn.dataset.curateSub);
+        if (!s) return;
+        const parentEv = parentEventByRel.get(s.parentRelPath) || null;
+        const enriched = Object.assign({}, s, {
+          location: s.location || parentEv?.location || "",
+          geo: s.geo || parentEv?.geo || "",
+          body:
+            s.body && String(s.body).trim()
+              ? s.body
+              : `# ${s.title || s.currentName}\n\n## Story\n\n_Short story or highlights from this day._\n`,
+        });
+        openEventEditorDrawer(enriched, () => drawEventCurationView());
+      });
+    });
+    viewContent.querySelectorAll("[data-dl-sub-readme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const s = subById.get(btn.dataset.dlSubReadme);
+        if (!s) return;
+        const parentEv = parentEventByRel.get(s.parentRelPath) || null;
+        downloadTextFile("README.md", buildSubfolderReadmeTemplate(s, parentEv));
+      });
+    });
     document.getElementById("btnQueueFixableSubfolders")?.addEventListener("click", async () => {
       const msg = document.getElementById("eventActionMsg");
       if (!fixableSubfolders.length) return;
@@ -5088,7 +5232,6 @@ document.addEventListener("DOMContentLoaded", () => {
     return `
       <div class="subtabs" role="tablist" aria-label="Review sections">
         <button class="subtab-btn ${state.reviewSubTab === "duplicates" ? "active" : ""}" type="button" data-review-tab="duplicates">Duplicates${dupCount ? ` (${dupCount})` : ""}</button>
-        <button class="subtab-btn ${state.reviewSubTab === "import" ? "active" : ""}" type="button" data-review-tab="import">Import from RAW</button>
         <button class="subtab-btn ${state.reviewSubTab === "bursts" ? "active" : ""}" type="button" data-review-tab="bursts">Bursts &amp; Stacks</button>
         <button class="subtab-btn ${state.reviewSubTab === "quarantine" ? "active" : ""}" type="button" data-review-tab="quarantine">Quarantine${qCount ? ` (${qCount})` : ""}</button>
         <button class="subtab-btn ${state.reviewSubTab === "tombstones" ? "active" : ""}" type="button" data-review-tab="tombstones">Tombstones${tombCount ? ` (${tombCount})` : ""}</button>
@@ -5148,22 +5291,34 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    // Hydrate file metadata for groups created before v1.1.0 if `filesMeta` is absent.
+    // Hydrate file metadata for groups created before v1.1.0 if `filesMeta` is absent,
+    // and share any ready WebP (or canonical `thumbs/{sha256}.webp`) across all copies.
     const cardsHtml = [];
+    const allDupFiles = [];
     for (const g of visibleDupItems) {
       const copies = Array.isArray(g.filesMeta) && g.filesMeta.length
         ? g.filesMeta
         : (g.fileIds || []).map((id) => ({ driveFileId: id, relPath: id, rootRole: "staging" }));
       const kept = copies[0];
       const boxH = Math.round(sz * 0.75);
+      const groupSha = String(g.sha256 || "").trim().toLowerCase();
 
       const copyCards = copies
         .map((c, idx) => {
           const isKept = idx === 0;
-          const thumbHtml =
-            c.thumbStatus === "ready" && c.thumbPath
-              ? `<span data-thumb-path="${esc(c.thumbPath)}">${esc(c.driveFileId.slice(0, 6))}</span>`
-              : `<span>${esc((c.name || c.driveFileId).slice(0, 8))}</span>`;
+          const resolvedThumbPath = resolveDuplicateCopyThumbPath(g, c);
+          const inferredMime = inferImageMime(c);
+          allDupFiles.push(
+            Object.assign({}, c, {
+              mimeType: inferredMime,
+              thumbPath: resolvedThumbPath || c.thumbPath || null,
+            })
+          );
+          const shaAttr = groupSha ? ` data-thumb-sha="${esc(groupSha)}"` : "";
+          const forAttr = ` data-thumb-for="${esc(c.driveFileId)}"`;
+          const thumbHtml = resolvedThumbPath
+            ? `<span data-thumb-path="${esc(resolvedThumbPath)}"${shaAttr}${forAttr}>${esc((c.name || c.driveFileId).slice(0, 8))}</span>`
+            : `<span${shaAttr}${forAttr}>${esc((c.name || c.driveFileId).slice(0, 8))}</span>`;
           return `
             <div class="dup-copy-card ${isKept ? "is-kept" : ""}" style="width:${sz + 22}px;">
               <div class="dup-thumb-box" style="width:${sz}px;height:${boxH}px;" data-dup-file="${esc(c.driveFileId)}">${thumbHtml}</div>
@@ -5199,7 +5354,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     container.innerHTML = `${headerBar}<div class="list-stack">${cardsHtml.join("")}</div>`;
-    hydrateThumbPlaceholders(container);
+    hydrateThumbPlaceholders(container, { autoGenerate: true, fileList: allDupFiles });
 
     document.getElementById("btnRunCurationAnalyze")?.addEventListener("click", () => triggerScanRequest("curation"));
     document.getElementById("dupRelationFilter")?.addEventListener("change", (e) => {
@@ -5286,6 +5441,8 @@ document.addEventListener("DOMContentLoaded", () => {
       destroyMap();
       const myToken = ++stepToken;
       const pile = piles[idx];
+      const activeSource = sourceName || pile.source || "";
+      const activeSourceDisplay = activeSource ? `raw/${activeSource}` : "raw/ (all sources)";
       const fileCreateEnabled = Boolean(state.importView.fileCreateConfig?.enabled);
       const initialFolder = suggestImportFolderName(pile, "", "");
       const initialTitle =
@@ -5321,7 +5478,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <div style="display:flex;align-items:center;gap:0.6rem;min-width:0;flex-wrap:wrap;">
               <strong style="font-size:0.98rem;">Import Studio</strong>
               <span class="badge info">${idx + 1} / ${piles.length}</span>
-              <span class="mono muted" style="font-size:0.8rem;">raw/${esc(sourceName)} · ${esc(pile.key)}</span>
+              <span class="mono muted" style="font-size:0.8rem;">${esc(activeSourceDisplay)} · ${esc(pile.key)}</span>
               <span class="badge warn">${Number(pile.unimported || 0).toLocaleString()} unimported</span>
             </div>
             <button id="impClose" type="button" class="secondary icon-btn">Close (Esc)</button>
@@ -5378,10 +5535,10 @@ document.addEventListener("DOMContentLoaded", () => {
                     <input id="impExcludeVideos" type="checkbox" checked /> Skip videos
                   </label>
                   <label style="display:inline-flex;gap:0.3rem;align-items:center;cursor:pointer;">
-                    <input type="radio" name="impActionMode" value="copy" checked /> Copy (keep in raw/)
+                    <input type="radio" name="impActionMode" value="move" checked /> Move via Template Pool (0 quota)
                   </label>
                   <label style="display:inline-flex;gap:0.3rem;align-items:center;cursor:pointer;">
-                    <input type="radio" name="impActionMode" value="move" /> Move (0 quota)
+                    <input type="radio" name="impActionMode" value="copy" /> Plan copy (keep in raw/)
                   </label>
                 </div>
 
@@ -5396,7 +5553,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <div>
                   <div class="section-heading" style="margin-bottom:0.3rem;">
                     <span>Pile Preview (up to 8 photos)</span>
-                    <span id="impPreviewMeta" class="muted" style="font-size:0.76rem;">Scanning raw/${esc(sourceName)}…</span>
+                    <span id="impPreviewMeta" class="muted" style="font-size:0.76rem;">Scanning ${esc(activeSourceDisplay)}…</span>
                   </div>
                   <div id="impPreviewStrip" class="rm-preview-strip" style="grid-template-columns:repeat(auto-fill, minmax(110px, 1fr));"></div>
                 </div>
@@ -5410,9 +5567,11 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
 
                 ${
-                  !fileCreateEnabled
-                    ? `<div class="banner warn" style="margin:0;font-size:0.78rem;">File Creation is <strong>OFF</strong> — saving stores this import plan in Firestore for Stage 2 execution (folder creation + README.md + copy/move).</div>`
-                    : `<div class="banner ok" style="margin:0;font-size:0.78rem;">File Creation is <strong>ON</strong> (<code>syncState/file_create</code>) — plan queued for owner OAuth2 / Apps Script executor.</div>`
+                  state.eventCuration.driveEditConfig?.enabled && state.importView.templatePool?.availableCount > 0
+                    ? `<div class="banner ok" style="margin:0;font-size:0.78rem;">Ready to execute live! <strong>${state.importView.templatePool.availableCount}</strong> template slot(s) in <code>library/${esc(state.importView.templatePool.templateFolderName || "_template")}/</code> · Drive Edit Mode is <strong>ON</strong>. Clicking <strong>Import Now</strong> moves 1 template folder, overwrites its <code>README.md</code>, and moves this day's files into <code>library/</code>.</div>`
+                    : !fileCreateEnabled
+                    ? `<div class="banner warn" style="margin:0;font-size:0.78rem;">To execute live with <strong>Option B (Template Pool)</strong>: run the Apps Script generator once, check the pool on the Import tab, and turn ON <strong>Drive Edit Mode</strong> in Events. Otherwise saving stores an import plan in Firestore.</div>`
+                    : `<div class="banner info" style="margin:0;font-size:0.78rem;">File Creation is <strong>ON</strong> (<code>syncState/file_create</code>) — turn ON <strong>Drive Edit Mode</strong> and ensure <code>library/_template/</code> has slots to import live here.</div>`
                 }
               </div>
             </div>
@@ -5422,9 +5581,10 @@ document.addEventListener("DOMContentLoaded", () => {
               <button id="impPrev" type="button" class="secondary" ${idx <= 0 ? "disabled" : ""}>← Prev</button>
               <span class="muted" style="font-size:0.78rem;">Auto reverse-geocodes GPS centroid to name folder</span>
             </div>
-            <div style="display:flex;gap:0.45rem;">
+            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
               <button id="impSkip" type="button" class="secondary">Skip (S)</button>
-              <button id="impSaveNext" type="button">${idx < piles.length - 1 ? "Save Import Plan → Next" : "Save Import Plan &amp; Close"}</button>
+              <button id="impSaveNext" type="button" class="secondary">${idx < piles.length - 1 ? "Save Plan → Next" : "Save Plan &amp; Close"}</button>
+              <button id="impExecuteNow" type="button" ${state.eventCuration.driveEditConfig?.enabled && (state.importView.templatePool?.availableCount ?? 0) > 0 ? "" : "disabled"} title="Consume 1 template folder in library/_template/, rename it, overwrite README.md, and move this day's files into library/">Import Now (Use 1 Template)</button>
             </div>
           </div>
         </div>`;
@@ -5455,7 +5615,7 @@ document.addEventListener("DOMContentLoaded", () => {
           location: (locInp?.value || "").trim(),
           geo: (geoInp?.value || "").trim(),
           people: [],
-          tags: ["imported", `source:${sourceName}`],
+          tags: ["imported", ...(activeSource ? [`source:${activeSource}`] : [])],
           cover: "",
           visibility: "private",
         };
@@ -5584,10 +5744,10 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!targetFolderName) return;
         const mode = backdrop.querySelector(`input[name="impActionMode"]:checked`)?.value || "copy";
         const excludeVideos = Boolean(document.getElementById("impExcludeVideos")?.checked);
-        const planId = `import_${slugifyEventSegment(sourceName)}_${slugifyEventSegment(pile.key)}`;
+        const planId = `import_${slugifyEventSegment(activeSource || "all")}_${slugifyEventSegment(pile.key)}`;
         try {
           await catalog.saveImportPlan(planId, {
-            source: sourceName,
+            source: activeSource || "all",
             dateKey: pile.key,
             year: pile.year,
             targetFolderName,
@@ -5610,6 +5770,83 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
+      document.getElementById("impExecuteNow")?.addEventListener("click", async () => {
+        const targetFolderName = (folderInp?.value || "").trim();
+        const yearStr = /^\d{4}/.test(targetFolderName) ? targetFolderName.slice(0, 4) : String(pile.year || dStart.slice(0, 4));
+        if (!targetFolderName || !/^\d{4}$/.test(yearStr)) {
+          if (saveMsg) saveMsg.textContent = "Target folder must start with YYYY-MM-DD_...";
+          return;
+        }
+        const excludeVideos = Boolean(document.getElementById("impExcludeVideos")?.checked);
+        const execBtn = document.getElementById("impExecuteNow");
+        const ok = window.confirm(
+          `Execute live import using 1 template slot?\n\n` +
+            `• Moves next event-NNN from library/_template/ → library/${yearStr}/${targetFolderName}\n` +
+            `• Overwrites its README.md\n` +
+            `• Moves matching RAW files${excludeVideos ? " (skipping videos)" : ""} into library/${yearStr}/${targetFolderName}\n` +
+            `• Uses 0 extra Drive quota (single canonical copy).`
+        );
+        if (!ok) return;
+        if (execBtn) execBtn.disabled = true;
+        if (saveMsg) saveMsg.textContent = "Collecting matching RAW file IDs…";
+        try {
+          const { driveFileIds, truncated } = await catalog.fetchImportPileFileIds({
+            source: activeSource,
+            dateKey: pile.key,
+            year: pile.year,
+            excludeVideos,
+            maxFiles: 500,
+          });
+          if (!driveFileIds.length) {
+            if (saveMsg) saveMsg.textContent = "No matching unimported RAW files found for this pile.";
+            if (execBtn) execBtn.disabled = false;
+            return;
+          }
+          const meta = {
+            id: targetFolderName,
+            title: (titleInp?.value || "").trim() || initialTitle,
+            date_start: dStart,
+            date_end: dStart,
+            location: (locInp?.value || "").trim(),
+            geo: (geoInp?.value || "").trim(),
+            people: [],
+            tags: ["imported", ...(activeSource ? [`source:${activeSource}`] : [])],
+            cover: "",
+            visibility: "private",
+          };
+          const readmeContent = formatEventReadme(meta, `# ${meta.title}`);
+          if (saveMsg) saveMsg.textContent = `Moving ${driveFileIds.length} file(s) & updating template README.md…`;
+          const planId = `import_${slugifyEventSegment(activeSource || "all")}_${slugifyEventSegment(pile.key)}`;
+          const res = await catalog.consumeTemplateAndImport({
+            year: yearStr,
+            targetFolderName,
+            readmeContent,
+            driveFileIds,
+            source: activeSource || "all",
+            dateKey: pile.key,
+            planId,
+            meta,
+          });
+          if (state.importView.templatePool) {
+            state.importView.templatePool.availableCount = Number(res.remainingTemplates ?? Math.max(0, (state.importView.templatePool.availableCount || 1) - 1));
+          }
+          state.folders = []; // force fresh Events/Folders reload next visit
+          const msgText =
+            `Imported ${res.movedCount} file(s) into ${res.eventRelPath} (used ${res.usedTemplateName}, ${res.remainingTemplates} templates left)` +
+            (res.failedCount ? ` · ${res.failedCount} failed` : "") +
+            (truncated ? " · capped at 500 files" : "");
+          if (saveMsg) saveMsg.textContent = msgText;
+          showScanNotice(`<span><strong>${esc(msgText)}</strong></span>`, res.failedCount ? "warn" : "ok");
+          if (idx < piles.length - 1) {
+            idx += 1;
+            setTimeout(() => { if (backdrop.isConnected) renderStep(); }, 600);
+          }
+        } catch (err) {
+          if (saveMsg) saveMsg.textContent = `Live import failed: ${err.message}`;
+          if (execBtn) execBtn.disabled = false;
+        }
+      });
+
       refreshPreview();
 
       // If we already have a centroid from stats/imports, auto reverse-geocode immediately!
@@ -5623,7 +5860,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Fetch real preview photos + GPS markers from Firestore
       catalog
-        .fetchImportPilePreview({ source: sourceName, dateKey: pile.key, year: pile.year })
+        .fetchImportPilePreview({ source: activeSource, dateKey: pile.key, year: pile.year })
         .then(({ previewFiles, gpsFiles, matchedCount, scannedCount }) => {
           if (myToken !== stepToken) return;
           const metaEl = document.getElementById("impPreviewMeta");
@@ -5688,15 +5925,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function renderImportHelperInto(container) {
     container.innerHTML = `<p class="muted">Loading RAW import helper summary…</p>`;
-    const [impDoc, fcCfg] = await Promise.all([
+    const [impDoc, fcCfg, editCfg] = await Promise.all([
       state.importsDoc ? Promise.resolve(state.importsDoc) : catalog.fetchImportStats().catch(() => null),
       state.importView.fileCreateLoaded
         ? Promise.resolve(state.importView.fileCreateConfig)
         : catalog.fetchFileCreateConfig().catch(() => ({ enabled: false, mode: "owner_oauth_or_gas" })),
+      state.eventCuration.driveEditLoaded
+        ? Promise.resolve(state.eventCuration.driveEditConfig)
+        : catalog.fetchDriveEditConfig().catch(() => ({ enabled: false, mode: "service_account_edit" })),
     ]);
     state.importsDoc = impDoc;
     state.importView.fileCreateConfig = fcCfg;
     state.importView.fileCreateLoaded = true;
+    state.eventCuration.driveEditConfig = editCfg;
+    state.eventCuration.driveEditLoaded = true;
     const doc = state.importsDoc;
     if (!doc || !Array.isArray(doc.sources) || !doc.sources.length) {
       container.innerHTML = `
@@ -5714,13 +5956,31 @@ document.addEventListener("DOMContentLoaded", () => {
     const drawImportView = () => {
       const iv = state.importView;
       const sources = doc.sources || [];
-      if (!iv.source || !sources.some((s) => s.source === iv.source)) {
-        const preferred = sources.find((s) => !s.isFrozenBaseline && s.unimportedCount > 0) || sources[0];
-        iv.source = preferred ? preferred.source : "";
+      const nonFrozen = sources.filter((s) => !s.isFrozenBaseline);
+      const isAllMode = iv.source === "__all__";
+      if (!isAllMode && (!iv.source || !sources.some((s) => s.source === iv.source))) {
+        iv.source = nonFrozen.length > 1 ? "__all__" : (nonFrozen[0]?.source || sources[0]?.source || "");
       }
-      const activeSrc = sources.find((s) => s.source === iv.source) || sources[0];
-      const years = Object.keys(activeSrc?.byYear || {}).sort((a, b) => b.localeCompare(a));
-      const rawPiles = iv.granularity === "month" ? activeSrc?.monthPiles || [] : activeSrc?.dayPiles || [];
+      const allModeActive = iv.source === "__all__";
+      const activeSrc = allModeActive ? null : sources.find((s) => s.source === iv.source) || sources[0];
+      const allYearTotals = {};
+      if (allModeActive) {
+        for (const s of nonFrozen) {
+          for (const [y, ys] of Object.entries(s.byYear || {})) {
+            if (!allYearTotals[y]) allYearTotals[y] = { total: 0, imported: 0, unimported: 0 };
+            allYearTotals[y].total += Number(ys.total || 0);
+            allYearTotals[y].imported += Number(ys.imported || 0);
+            allYearTotals[y].unimported += Number(ys.unimported || 0);
+          }
+        }
+      }
+      const yearMap = allModeActive ? allYearTotals : activeSrc?.byYear || {};
+      const years = Object.keys(yearMap).sort((a, b) => b.localeCompare(a));
+      const rawPiles = allModeActive
+        ? mergeImportSourcePiles(nonFrozen, iv.granularity)
+        : iv.granularity === "month"
+        ? activeSrc?.monthPiles || []
+        : activeSrc?.dayPiles || [];
       const piles = filterAndSortImportPiles(rawPiles, {
         year: iv.year,
         status: iv.status,
@@ -5729,7 +5989,31 @@ document.addEventListener("DOMContentLoaded", () => {
         extFilter: iv.extFilter || "all",
       });
 
-      const srcCards = sources
+      const totalNonFrozenFiles = nonFrozen.reduce((s, x) => s + Number(x.totalFiles || 0), 0);
+      const totalNonFrozenImported = nonFrozen.reduce((s, x) => s + Number(x.importedCount || 0), 0);
+      const totalNonFrozenUnimp = nonFrozen.reduce((s, x) => s + Number(x.unimportedCount || 0), 0);
+      const totalNonFrozenBytes = nonFrozen.reduce((s, x) => s + Number(x.totalBytes || 0), 0);
+      const totalNonFrozenPct = totalNonFrozenFiles ? Math.round((totalNonFrozenImported / totalNonFrozenFiles) * 100) : 0;
+
+      const allCard =
+        nonFrozen.length > 1
+          ? `<button type="button" class="import-source-card${allModeActive ? " is-active" : ""}" data-import-src="__all__">
+               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;">
+                 <strong class="mono">All RAW sources</strong>
+                 <span class="badge info">merged</span>
+               </div>
+               <div style="font-size:0.78rem;margin:0.25rem 0;display:flex;gap:0.5rem;flex-wrap:wrap;">
+                 <span class="badge ok">${totalNonFrozenImported.toLocaleString()} imported</span>
+                 <span class="badge ${totalNonFrozenUnimp > 0 ? "warn" : "muted"}">${totalNonFrozenUnimp.toLocaleString()} remaining</span>
+               </div>
+               <div class="progress-track"><div class="progress-fill" style="width:${totalNonFrozenPct}%;"></div></div>
+               <div class="muted" style="font-size:0.72rem;margin-top:0.2rem;">
+                 ${totalNonFrozenFiles.toLocaleString()} total · ${esc(formatBytes(totalNonFrozenBytes))} (${totalNonFrozenPct}% in LIBRARY)
+               </div>
+             </button>`
+          : "";
+
+      const srcCards = allCard + sources
         .map((s) => {
           const pct = s.totalFiles ? Math.round((s.importedCount / s.totalFiles) * 100) : 0;
           const active = activeSrc && s.source === activeSrc.source ? " is-active" : "";
@@ -5796,19 +6080,35 @@ document.addEventListener("DOMContentLoaded", () => {
         .join("");
 
       const fcEnabled = Boolean(iv.fileCreateConfig?.enabled);
+      const tp = iv.templatePool;
+      const editOn = Boolean(state.eventCuration.driveEditConfig?.enabled);
+      const tpBadge = iv.templatePoolLoading
+        ? `<span class="badge muted">Checking…</span>`
+        : !tp
+        ? `<span class="badge muted">Not checked</span>`
+        : !tp.found
+        ? `<span class="badge warn">Folder missing</span>`
+        : tp.availableCount > 0
+        ? `<span class="badge ok">${tp.availableCount} ready</span>`
+        : `<span class="badge err">0 left — refill</span>`;
       container.innerHTML = `
-        <div class="edit-mode-bar${fcEnabled ? " enabled" : ""}" style="margin-bottom:0.75rem;">
+        <div class="edit-mode-bar${fcEnabled ? " enabled" : ""}" style="margin-bottom:0.6rem;">
           <label class="switch-toggle" for="impFileCreateToggle">
             <input id="impFileCreateToggle" type="checkbox" ${fcEnabled ? "checked" : ""} />
-            <span>File Creation Mode (Import Execution): ${fcEnabled ? `<span class="badge warn">ON — Ready for Stage 2</span>` : `<span class="badge muted">OFF — Planning only</span>`}</span>
+            <span>Template Pool Mode (Option B): ${tpBadge}</span>
           </label>
-          <span class="muted" style="font-size:0.78rem;">
-            ${
-              fcEnabled
-                ? `Enabled in <code>syncState/file_create</code>. Import plans queue folder creation, <code>README.md</code>, and copy/move for the Drive owner OAuth2 / Apps Script executor (Service Account has 0 GB personal Drive quota).`
-                : `Read-only planning mode. Enable deliberately when you are ready to create new event folders, <code>README.md</code> files, and copy/move photos from <code>raw/</code> into <code>library/</code>.`
-            }
-          </span>
+          <div class="chip-row" style="align-items:center;flex-wrap:wrap;">
+            <span class="muted" style="font-size:0.78rem;">
+              ${
+                tp?.found
+                  ? `<code>library/${esc(tp.templateFolderName || "_template")}/</code> (${tp.availableCount}/${tp.totalSlots} with README.md)`
+                  : `Create 100 slots in <code>library/_template/event-001</code> via Google Apps Script`
+              }
+              · Edit Mode: <strong>${editOn ? "ON" : "OFF"}</strong>
+            </span>
+            <button type="button" class="secondary icon-btn" id="btnCheckTemplatePool" ${iv.templatePoolLoading ? "disabled" : ""}>Check Pool</button>
+            <button type="button" class="secondary icon-btn" id="btnOpenAppsScriptModal">Apps Script (100 slots)</button>
+          </div>
         </div>
 
         <div class="stats-meta" style="margin-bottom:0.75rem;">
@@ -5834,7 +6134,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <select id="impYear" aria-label="Filter by year">
             <option value="">All years (${years.length})</option>
             ${years.map((y) => {
-              const ys = activeSrc.byYear[y] || {};
+              const ys = yearMap[y] || {};
               return `<option value="${esc(y)}" ${iv.year === y ? "selected" : ""}>${esc(y)} (${Number(ys.unimported || 0).toLocaleString()} left / ${Number(ys.total || 0).toLocaleString()})</option>`;
             }).join("")}
           </select>
@@ -5844,7 +6144,8 @@ document.addEventListener("DOMContentLoaded", () => {
             <option value="all" ${iv.status === "all" ? "selected" : ""}>All piles</option>
           </select>
           <select id="impDateQuality" aria-label="Filter by date source">
-            <option value="dated" ${(iv.dateQuality || "dated") === "dated" ? "selected" : ""}>EXIF &amp; filename dates only</option>
+            <option value="exif_only" ${iv.dateQuality === "exif_only" ? "selected" : ""}>EXIF dates only</option>
+            <option value="dated" ${(iv.dateQuality || "dated") === "dated" ? "selected" : ""}>EXIF &amp; filename dates</option>
             <option value="all" ${iv.dateQuality === "all" ? "selected" : ""}>All (incl. upload-date dumps)</option>
             <option value="fallback" ${iv.dateQuality === "fallback" ? "selected" : ""}>Upload-date fallback only</option>
           </select>
@@ -5860,7 +6161,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <option value="date_desc" ${iv.sortBy === "date_desc" ? "selected" : ""}>Sort: Newest date</option>
             <option value="date_asc" ${iv.sortBy === "date_asc" ? "selected" : ""}>Sort: Oldest date</option>
           </select>
-          <span class="muted" style="font-size:0.8rem;">${piles.length} pile${piles.length === 1 ? "" : "s"} shown (of ${iv.granularity === "month" ? activeSrc.monthPileCount : activeSrc.dayPileCount})</span>
+          <span class="muted" style="font-size:0.8rem;">${piles.length} pile${piles.length === 1 ? "" : "s"} shown (of ${allModeActive ? rawPiles.length : iv.granularity === "month" ? activeSrc.monthPileCount : activeSrc.dayPileCount})</span>
         </div>
 
         <div id="importActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.45rem;"></div>
@@ -5918,6 +6219,56 @@ document.addEventListener("DOMContentLoaded", () => {
         drawImportView();
       });
       container.querySelector("#btnRefreshImportStats")?.addEventListener("click", () => triggerScanRequest("curation"));
+      container.querySelector("#btnCheckTemplatePool")?.addEventListener("click", async () => {
+        iv.templatePoolLoading = true;
+        drawImportView();
+        try {
+          iv.templatePool = await catalog.getTemplatePoolStatus();
+        } catch (err) {
+          iv.templatePool = { found: false, availableCount: 0, totalSlots: 0 };
+          const msg = container.querySelector("#importActionMsg");
+          if (msg) msg.textContent = `Template pool check failed: ${err.message}`;
+        } finally {
+          iv.templatePoolLoading = false;
+          drawImportView();
+        }
+      });
+      container.querySelector("#btnOpenAppsScriptModal")?.addEventListener("click", () => {
+        const scriptHref = "https://github.com/kreier/photo-gc/blob/main/scripts/google_apps_script_templates.js";
+        openDrawer(
+          "Google Apps Script — Create 100 Template Folders",
+          `<div class="panel" style="margin:0;">
+             <p class="muted" style="font-size:0.84rem;margin-bottom:0.65rem;">
+               Run this script as the Google Drive owner to create <strong>100</strong> user-owned slots (<code>library/_template/event-001</code> … <code>event-100</code>), each with a <code>README.md</code>. Re-run anytime to add 100 more (<code>event-101</code> … <code>event-200</code>).
+             </p>
+             <ol style="font-size:0.84rem;padding-left:1.25rem;display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.75rem;">
+               <li>Open <a href="https://script.google.com" target="_blank" rel="noopener">script.google.com</a> → <strong>New project</strong>.</li>
+               <li>Copy <a href="${scriptHref}" target="_blank" rel="noopener"><code>scripts/google_apps_script_templates.js</code></a> into <code>Code.gs</code> and save.</li>
+               <li>Select <code>createTemplateBatch</code> and click <strong>Run</strong> (takes ~1 min).</li>
+               <li>Back here, click <strong>Check Pool</strong> and enable <strong>Drive Edit Mode</strong> in the <strong>Events</strong> tab.</li>
+             </ol>
+             <div class="chip-row">
+               <button type="button" class="icon-btn" id="btnFetchCopyGas">Copy Script to Clipboard</button>
+               <a href="${scriptHref}" target="_blank" rel="noopener" class="btn secondary icon-btn">Open in GitHub ↗</a>
+             </div>
+             <div id="gasCopyMsg" class="muted" style="font-size:0.78rem;margin-top:0.45rem;"></div>
+           </div>`
+        );
+        document.getElementById("btnFetchCopyGas")?.addEventListener("click", async () => {
+          const msg = document.getElementById("gasCopyMsg");
+          try {
+            const resp = await fetch(
+              "https://raw.githubusercontent.com/kreier/photo-gc/main/scripts/google_apps_script_templates.js"
+            );
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const text = await resp.text();
+            await navigator.clipboard.writeText(text);
+            if (msg) msg.textContent = "Copied Apps Script to clipboard!";
+          } catch (err) {
+            if (msg) msg.textContent = `Could not auto-fetch from GitHub (${err.message}). Open scripts/google_apps_script_templates.js locally or on GitHub.`;
+          }
+        });
+      });
       container.querySelectorAll("[data-copy-import-name]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const inp = container.querySelector(`[data-pile-target="${btn.dataset.copyImportName}"]`);
@@ -5956,12 +6307,12 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
       container.querySelector("#btnOpenImportStudio")?.addEventListener("click", () => {
-        if (piles.length) openImportPileStudio(activeSrc.source, piles, 0);
+        if (piles.length) openImportPileStudio(allModeActive ? "" : activeSrc.source, piles, 0);
       });
       container.querySelectorAll("[data-open-import-folder]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const rowIdx = Number(btn.closest("tr")?.dataset?.pileIdx || 0);
-          openImportPileStudio(activeSrc.source, piles, rowIdx);
+          openImportPileStudio(allModeActive ? (piles[rowIdx]?.source || "") : activeSrc.source, piles, rowIdx);
         });
       });
     };
@@ -6493,21 +6844,30 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function renderReview() {
+    if (state.reviewSubTab === "import") {
+      state.reviewSubTab = "duplicates";
+      await switchTab("import", { replaceHistory: true });
+      return;
+    }
     viewContent.innerHTML = reviewSubtabsHtml();
     viewContent.querySelectorAll("[data-review-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.reviewSubTab = btn.dataset.reviewTab;
+        syncHistoryState();
         renderReview();
       });
     });
     const body = document.getElementById("reviewBody");
-    if (state.reviewSubTab === "import") await renderImportHelperInto(body);
-    else if (state.reviewSubTab === "bursts") await renderBurstsInto(body);
+    if (state.reviewSubTab === "bursts") await renderBurstsInto(body);
     else if (state.reviewSubTab === "quarantine") await renderQuarantineInto(body);
     else if (state.reviewSubTab === "tombstones") await renderTombstonesInto(body);
     else if (state.reviewSubTab === "findings") await renderFindingsInto(body);
     else if (state.reviewSubTab === "operations") await renderOperationsInto(body);
     else await renderDuplicatesInto(body);
+  }
+
+  async function renderImportTab() {
+    await renderImportHelperInto(viewContent);
   }
 
   // --- Tab 4: Exports (ADR-0009 Selective Cloud Export Subset & Burst Collapsing) ---
@@ -8431,6 +8791,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
     viewContent.querySelectorAll("[data-sys-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.systemSubTab = btn.dataset.sysTab;
+        syncHistoryState();
         renderSystem();
       });
     });
@@ -8441,12 +8802,13 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
     else await renderSystemScansInto(body);
   }
 
-  // --- Tab Routing ---
+  // --- Tab Routing & Browser History (Back / Forward) ---
 
   const tabRenderers = {
     library: renderLibrary,
     folders: renderFolders,
     events: renderEventCuration,
+    import: renderImportTab,
     review: renderReview,
     exports: renderExports,
     places: renderPlaces,
@@ -8454,7 +8816,32 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
     system: renderSystem,
   };
 
-  async function switchTab(tab) {
+  let applyingPopState = false;
+
+  function currentHistorySnapshot() {
+    return {
+      tab: state.activeTab,
+      reviewSubTab: state.reviewSubTab,
+      systemSubTab: state.systemSubTab,
+      filterYear: state.files.filterYear || "",
+      filterParent: state.files.filterParent || "",
+    };
+  }
+
+  function syncHistoryState({ replace = false } = {}) {
+    if (applyingPopState || typeof window === "undefined" || !window.history) return;
+    const snap = currentHistorySnapshot();
+    const hash = buildRouteHash(snap);
+    if (replace) {
+      window.history.replaceState(snap, "", hash);
+      return;
+    }
+    if (window.location.hash !== hash) {
+      window.history.pushState(snap, "", hash);
+    }
+  }
+
+  async function switchTab(tab, { skipHistory = false, replaceHistory = false } = {}) {
     if (state.activeTab === "places" && tab !== "places") {
       destroyLocationsMap();
     }
@@ -8462,12 +8849,51 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === state.activeTab);
     });
+    if (!skipHistory) {
+      syncHistoryState({ replace: replaceHistory });
+    }
     try {
       await tabRenderers[state.activeTab]();
     } catch (err) {
       viewContent.innerHTML = `<div class="banner err">Failed to load ${esc(state.activeTab)}: ${esc(err.message)}</div>`;
     }
   }
+
+  // Honor initial URL hash (e.g. `#/events`, `#/import`, `#/review/duplicates`).
+  const initialRoute = parseRouteHash(window.location.hash);
+  if (initialRoute) {
+    state.activeTab = initialRoute.tab;
+    if (initialRoute.reviewSubTab) state.reviewSubTab = initialRoute.reviewSubTab;
+    if (initialRoute.systemSubTab) state.systemSubTab = initialRoute.systemSubTab;
+    if (initialRoute.filterYear) state.files.filterYear = initialRoute.filterYear;
+    if (initialRoute.filterParent) state.files.filterParent = initialRoute.filterParent;
+  }
+
+  window.addEventListener("popstate", (ev) => {
+    // If a lightbox or inspector drawer is open, close it first instead of leaving the app.
+    if (lightbox.isOpen()) {
+      lightbox.close();
+      return;
+    }
+    if (!drawerBackdrop.classList.contains("hidden")) {
+      closeDrawer();
+      return;
+    }
+    const route = (ev.state && ev.state.tab ? ev.state : null) || parseRouteHash(window.location.hash) || { tab: "library" };
+    if (!state.authorized) return;
+    applyingPopState = true;
+    try {
+      if (route.reviewSubTab) state.reviewSubTab = route.reviewSubTab;
+      if (route.systemSubTab) state.systemSubTab = route.systemSubTab;
+      if (route.tab === "library") {
+        state.files.filterYear = route.filterYear || "";
+        state.files.filterParent = route.filterParent || "";
+      }
+      switchTab(route.tab, { skipHistory: true });
+    } finally {
+      applyingPopState = false;
+    }
+  });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -8503,7 +8929,7 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
       workspace.classList.remove("hidden");
       updateReviewBadge();
       startActiveScanListener();
-      switchTab(state.activeTab);
+      switchTab(state.activeTab, { replaceHistory: true });
     } catch (_err) {
       state.authorized = false;
       workspace.classList.add("hidden");

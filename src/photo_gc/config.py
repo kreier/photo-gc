@@ -76,6 +76,10 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "_photo-gc/**",
     "_quarantine/**",
     "_exports/**",
+    "_template/**",
+    "_templates/**",
+    "library/_template/**",
+    "library/_templates/**",
 )
 
 GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."

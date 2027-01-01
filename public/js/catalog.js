@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.12";
+} from "./curation.js?v=1.5.13";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -556,6 +556,115 @@ export class CatalogClient {
       nextCursor: cur,
       done,
     };
+  }
+
+  async getTemplatePoolStatus() {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("getTemplatePoolStatus", { timeout: 60000 });
+    const res = await fn({});
+    return res && res.data ? res.data : {};
+  }
+
+  async consumeTemplateAndImport({
+    year,
+    targetFolderName,
+    readmeContent,
+    driveFileIds = [],
+    source = "",
+    dateKey = "",
+    planId = "",
+    meta = {},
+  } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("consumeTemplateAndImport", { timeout: 300000 });
+    const res = await fn({
+      year,
+      targetFolderName,
+      readmeContent,
+      driveFileIds,
+      source,
+      dateKey,
+      planId,
+      meta,
+    });
+    return res && res.data ? res.data : {};
+  }
+
+  async fetchImportPileFileIds({
+    source = "",
+    dateKey = "",
+    year = "",
+    excludeVideos = true,
+    maxFiles = 500,
+    maxScan = 5000,
+    pageSize = 500,
+  } = {}) {
+    const srcLower = String(source || "").toLowerCase();
+    const prefix = srcLower && srcLower !== "(root)" ? `raw/${srcLower}/` : "raw/";
+    const key = String(dateKey || "").trim();
+    const yNum = /^\d{4}$/.test(String(year || "")) ? Number(year) : null;
+    const videoRe = /\.(mp4|mov|m4v|3gp|avi|mkv|webm)$/i;
+    const ids = [];
+    const seen = new Set();
+    let scanned = 0;
+    let cur = null;
+    let done = false;
+
+    const matchesDateKey = (doc) => {
+      if (!key) return true;
+      const taken = String(doc.manual?.takenAt || doc.takenAt || "");
+      if (taken.startsWith(key)) return true;
+      const fn = String(doc.name || "");
+      const m = fn.match(/(?:^|[^0-9])(19\d{2}|20\d{2})[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+      if (m) {
+        const dStr = `${m[1]}-${m[2]}-${m[3]}`;
+        if (dStr.startsWith(key)) return true;
+      }
+      return false;
+    };
+
+    while (scanned < maxScan && !done && ids.length < maxFiles) {
+      let query = this.db.collection("files");
+      if (yNum !== null) {
+        query = query.where("year", "==", yNum);
+      } else {
+        query = query.where("rootRole", "==", "staging");
+      }
+      query = query.orderBy("takenAt", "desc").limit(pageSize);
+      if (cur) query = query.startAfter(cur);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      scanned += snap.size;
+      if (snap.empty) {
+        done = true;
+        break;
+      }
+      for (const dSnap of snap.docs) {
+        const d = dSnap.data() || {};
+        if (d.state !== "present") continue;
+        if (d.rootRole === "canonical") continue;
+        const rp = String(d.relPath || "").toLowerCase();
+        if (!rp.startsWith(prefix)) continue;
+        if (!matchesDateKey(d)) continue;
+        const mime = String(d.mimeType || "");
+        if (excludeVideos && (mime.startsWith("video/") || videoRe.test(String(d.name || "")))) {
+          continue;
+        }
+        const fid = String(d.driveFileId || dSnap.id);
+        if (!seen.has(fid)) {
+          seen.add(fid);
+          ids.push(fid);
+          if (ids.length >= maxFiles) break;
+        }
+      }
+      if (snap.size < pageSize) done = true;
+      else cur = snap.docs[snap.docs.length - 1];
+    }
+    return { driveFileIds: ids, scannedCount: scanned, truncated: !done && ids.length >= maxFiles };
   }
 
   async renameDriveFolderLive(folderId, newName) {

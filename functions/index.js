@@ -3415,6 +3415,7 @@ exports.syncEventReadmesFromDrive = onCall(
       ]);
 
       const libraryEventFolders = new Map();
+      const librarySubfolders = new Map();
       const previouslyMarked = new Set();
       for (const d of foldersSnap.docs) {
         const fd = d.data() || {};
@@ -3422,6 +3423,8 @@ exports.syncEventReadmesFromDrive = onCall(
         const parts = rp.split("/");
         if (parts.length === 3 && parts[0] === "library" && /^\d{4}$/.test(parts[1])) {
           libraryEventFolders.set(d.id, { id: d.id, ...fd });
+        } else if (parts.length === 4 && parts[0] === "library" && /^\d{4}$/.test(parts[1])) {
+          librarySubfolders.set(d.id, { id: d.id, ...fd });
         }
         if (fd.hasReadme) previouslyMarked.add(d.id);
       }
@@ -3440,12 +3443,17 @@ exports.syncEventReadmesFromDrive = onCall(
 
       const matched = [];
       const foundFolderIds = new Set();
+      let subReadmeFoundCount = 0;
       for (const rf of readmeFiles) {
         const parents = Array.isArray(rf.parents) ? rf.parents : [];
         for (const pid of parents) {
           if (libraryEventFolders.has(pid) && !foundFolderIds.has(pid)) {
             foundFolderIds.add(pid);
-            matched.push({ folderId: pid, file: rf, folder: libraryEventFolders.get(pid) });
+            matched.push({ folderId: pid, file: rf, folder: libraryEventFolders.get(pid), isSubfolder: false });
+          } else if (librarySubfolders.has(pid) && !foundFolderIds.has(pid)) {
+            foundFolderIds.add(pid);
+            subReadmeFoundCount += 1;
+            matched.push({ folderId: pid, file: rf, folder: librarySubfolders.get(pid), isSubfolder: true });
           }
         }
       }
@@ -3460,11 +3468,12 @@ exports.syncEventReadmesFromDrive = onCall(
       for (let i = 0; i < matched.length; i += CONCURRENCY) {
         const wave = matched.slice(i, i + CONCURRENCY);
         await Promise.all(
-          wave.map(async ({ folderId, file, folder }) => {
+          wave.map(async ({ folderId, file, folder, isSubfolder }) => {
             const rp = String(folder.relPath || "");
             const parts = rp.split("/");
             const year = parts[1] || "";
-            const currentName = parts[2] || folder.name || "";
+            const currentName = isSubfolder ? parts[3] || folder.name || "" : parts[2] || folder.name || "";
+            const parentRelPath = isSubfolder ? parts.slice(0, 3).join("/") : "";
 
             ops.push({
               path: `folders/${folderId}`,
@@ -3481,6 +3490,7 @@ exports.syncEventReadmesFromDrive = onCall(
               relPath: rp,
               year,
               currentName,
+              ...(isSubfolder ? { isSubfolder: true, parentRelPath } : {}),
               driveReadmeFileId: file.id,
               readmeModifiedAt: file.modifiedTime || now,
               readmeSyncedAt: now,
@@ -3509,8 +3519,10 @@ exports.syncEventReadmesFromDrive = onCall(
                 evPatch.visibility = fm.visibility || "private";
                 evPatch.body = fm.body || "";
                 parsedCount += 1;
-                if (evPatch.location || evPatch.geo) geotaggedCount += 1;
-                if (evPatch.people.length > 0) withPeopleCount += 1;
+                if (!isSubfolder) {
+                  if (evPatch.location || evPatch.geo) geotaggedCount += 1;
+                  if (evPatch.people.length > 0) withPeopleCount += 1;
+                }
               } catch (err) {
                 parseErrors += 1;
                 logger.warn("Could not parse README.md", {
@@ -3529,7 +3541,7 @@ exports.syncEventReadmesFromDrive = onCall(
       // Clear stale hasReadme flags if README.md was removed from Drive
       let clearedCount = 0;
       for (const fid of previouslyMarked) {
-        if (!foundFolderIds.has(fid) && libraryEventFolders.has(fid)) {
+        if (!foundFolderIds.has(fid) && (libraryEventFolders.has(fid) || librarySubfolders.has(fid))) {
           ops.push({
             path: `folders/${fid}`,
             data: { hasReadme: false, readmeFileId: null },
@@ -3539,10 +3551,14 @@ exports.syncEventReadmesFromDrive = onCall(
         }
       }
 
+      const topReadmeFoundCount = matched.length - subReadmeFoundCount;
       const summary = {
         totalEventFolders: libraryEventFolders.size,
-        readmeFoundCount: matched.length,
-        readmeMissingCount: Math.max(0, libraryEventFolders.size - matched.length),
+        readmeFoundCount: topReadmeFoundCount,
+        readmeMissingCount: Math.max(0, libraryEventFolders.size - topReadmeFoundCount),
+        subfolderTotal: librarySubfolders.size,
+        subfolderReadmeFoundCount: subReadmeFoundCount,
+        subfolderReadmeMissingCount: Math.max(0, librarySubfolders.size - subReadmeFoundCount),
         readmeParsedCount: parsedCount,
         readmeParseErrors: parseErrors,
         clearedStaleFlags: clearedCount,
@@ -3712,6 +3728,493 @@ exports.refreshEventFoldersFromDrive = onCall(
         "internal",
         `Folder refresh failed: ${err && err.message ? err.message.slice(0, 220) : String(err)}`
       );
+    }
+  }
+);
+
+// --- Option B: Template Folder Pool (`library/_template/event-001` .. `event-N`) ---
+
+const TEMPLATE_SLOT_RE = /^event-(\d+)$/i;
+
+function parseTemplateSlotNumber(name) {
+  const m = String(name || "").match(TEMPLATE_SLOT_RE);
+  return m ? parseInt(m[1], 10) : Number.POSITIVE_INFINITY;
+}
+
+async function resolveLibraryFolderId(drive) {
+  const snap = await db.collection("folders").where("relPath", "==", "library").limit(1).get();
+  if (!snap.empty) {
+    return snap.docs[0].id;
+  }
+  const resp = await drive.files.list({
+    q: `name = 'library' and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+    pageSize: 5,
+    fields: "files(id,name)",
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+  });
+  const hits = (resp && resp.data && resp.data.files) || [];
+  return hits.length ? hits[0].id : null;
+}
+
+async function inspectTemplatePool(drive, libraryFolderId) {
+  if (!libraryFolderId) {
+    return {
+      found: false,
+      libraryFolderId: null,
+      templateFolderId: null,
+      templateFolderName: null,
+      totalSlots: 0,
+      availableCount: 0,
+      readySlots: [],
+      sampleNames: [],
+    };
+  }
+
+  const tplResp = await drive.files.list({
+    q: `'${libraryFolderId}' in parents and (name = '_template' or name = '_templates') and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+    pageSize: 5,
+    fields: "files(id,name)",
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+  });
+  const tplFolders = (tplResp && tplResp.data && tplResp.data.files) || [];
+  if (!tplFolders.length) {
+    return {
+      found: false,
+      libraryFolderId,
+      templateFolderId: null,
+      templateFolderName: null,
+      totalSlots: 0,
+      availableCount: 0,
+      readySlots: [],
+      sampleNames: [],
+    };
+  }
+
+  // Prefer `_template` if both somehow exist.
+  tplFolders.sort((a, b) => (a.name === "_template" ? -1 : b.name === "_template" ? 1 : 0));
+  const templateFolder = tplFolders[0];
+
+  const slotFolders = await listAllByQuery(
+    drive,
+    `'${templateFolder.id}' in parents and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+    "id,name"
+  );
+  const matchingSlots = slotFolders
+    .filter((f) => TEMPLATE_SLOT_RE.test(String(f.name || "")))
+    .sort((a, b) => parseTemplateSlotNumber(a.name) - parseTemplateSlotNumber(b.name));
+
+  if (!matchingSlots.length) {
+    return {
+      found: true,
+      libraryFolderId,
+      templateFolderId: templateFolder.id,
+      templateFolderName: templateFolder.name,
+      totalSlots: 0,
+      availableCount: 0,
+      readySlots: [],
+      sampleNames: [],
+    };
+  }
+
+  const slotIds = new Set(matchingSlots.map((f) => f.id));
+  const readmeBySlot = new Map();
+  const readmes = await listAllByQuery(
+    drive,
+    "name = 'README.md' and trashed = false",
+    "id,name,parents"
+  );
+  for (const rf of readmes) {
+    const parents = Array.isArray(rf.parents) ? rf.parents : [];
+    for (const pid of parents) {
+      if (slotIds.has(pid) && !readmeBySlot.has(pid)) {
+        readmeBySlot.set(pid, rf.id);
+      }
+    }
+  }
+
+  const readySlots = matchingSlots
+    .filter((s) => readmeBySlot.has(s.id))
+    .map((s) => ({ id: s.id, name: s.name, readmeFileId: readmeBySlot.get(s.id) }));
+
+  return {
+    found: true,
+    libraryFolderId,
+    templateFolderId: templateFolder.id,
+    templateFolderName: templateFolder.name,
+    totalSlots: matchingSlots.length,
+    availableCount: readySlots.length,
+    readySlots,
+    sampleNames: readySlots.slice(0, 5).map((s) => s.name),
+  };
+}
+
+/**
+ * Read-only check of the `library/_template` (or `_templates`) slot pool.
+ */
+exports.getTemplatePoolStatus = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    try {
+      const drive = await getDriveClient();
+      const libraryFolderId = await resolveLibraryFolderId(drive);
+      const pool = await inspectTemplatePool(drive, libraryFolderId);
+      return {
+        found: pool.found,
+        libraryFolderId: pool.libraryFolderId,
+        templateFolderId: pool.templateFolderId,
+        templateFolderName: pool.templateFolderName,
+        totalSlots: pool.totalSlots,
+        availableCount: pool.availableCount,
+        sampleNames: pool.sampleNames,
+      };
+    } catch (err) {
+      logger.error("getTemplatePoolStatus failed", { error: err && err.message });
+      throw new HttpsError(
+        "internal",
+        `Template pool check failed: ${err && err.message ? err.message.slice(0, 220) : String(err)}`
+      );
+    }
+  }
+);
+
+/**
+ * Consume one pre-created `library/_template/event-NNN` folder (with its
+ * user-owned `README.md`), move it to `library/YYYY/`, rename it to
+ * `targetFolderName`, overwrite `README.md`, and move the specified Drive files
+ * into it (0 extra quota, preserves `driveFileId`).
+ *
+ * Requires `syncState/drive_edit.enabled === true`.
+ */
+exports.consumeTemplateAndImport = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    maxInstances: 2,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    await assertDriveEditEnabled();
+
+    const data = request.data || {};
+    const year = String(data.year || "").trim();
+    if (!/^\d{4}$/.test(year)) {
+      throw new HttpsError("invalid-argument", "Valid 4-digit year is required.");
+    }
+    const nameCheck = validateDriveFolderName(data.targetFolderName);
+    if (!nameCheck.valid) {
+      throw new HttpsError("invalid-argument", nameCheck.error);
+    }
+    const targetFolderName = nameCheck.name;
+
+    const readmeContent = typeof data.readmeContent === "string" ? data.readmeContent : "";
+    if (!readmeContent.trim()) {
+      throw new HttpsError("invalid-argument", "readmeContent cannot be empty.");
+    }
+    if (readmeContent.length > 200000) {
+      throw new HttpsError("invalid-argument", "readmeContent exceeds 200 KB limit.");
+    }
+
+    const rawFileIds = Array.isArray(data.driveFileIds) ? data.driveFileIds : [];
+    const driveFileIds = Array.from(
+      new Set(
+        rawFileIds
+          .map((id) => String(id || "").trim())
+          .filter((id) => DRIVE_ID_RE.test(id))
+      )
+    );
+    if (driveFileIds.length > 500) {
+      throw new HttpsError("invalid-argument", "Maximum 500 files per import call.");
+    }
+
+    const source = String(data.source || "").trim();
+    const dateKey = String(data.dateKey || "").trim();
+    const planId = String(data.planId || "").trim();
+    const meta = data.meta && typeof data.meta === "object" ? data.meta : {};
+
+    try {
+      const drive = await getDriveWriteClient();
+      const libraryFolderId = await resolveLibraryFolderId(drive);
+      if (!libraryFolderId) {
+        throw new HttpsError("failed-precondition", "Could not find `library/` folder on Google Drive.");
+      }
+
+      const pool = await inspectTemplatePool(drive, libraryFolderId);
+      if (!pool.found || !pool.templateFolderId) {
+        throw new HttpsError(
+          "failed-precondition",
+          "No `library/_template` (or `_templates`) folder found. Run the Google Apps Script generator first."
+        );
+      }
+      if (!pool.readySlots.length) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Template pool is empty (0 unused `event-NNN` folders with `README.md`). Re-run the Google Apps Script generator to add 100 more slots."
+        );
+      }
+
+      // Resolve or create `library/YYYY` (creating a folder uses 0 bytes of quota).
+      let yearFolderId = null;
+      const yearSnap = await db
+        .collection("folders")
+        .where("relPath", "==", `library/${year}`)
+        .limit(1)
+        .get();
+      if (!yearSnap.empty) {
+        yearFolderId = yearSnap.docs[0].id;
+      } else {
+        const yList = await drive.files.list({
+          q: `'${libraryFolderId}' in parents and name = '${year}' and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+          pageSize: 5,
+          fields: "files(id,name)",
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        });
+        const yHits = (yList && yList.data && yList.data.files) || [];
+        if (yHits.length) {
+          yearFolderId = yHits[0].id;
+        } else {
+          const createdYear = await drive.files.create({
+            requestBody: {
+              name: year,
+              mimeType: GOOGLE_FOLDER_MIME,
+              parents: [libraryFolderId],
+            },
+            fields: "id,name",
+            supportsAllDrives: true,
+          });
+          yearFolderId = createdYear.data.id;
+        }
+      }
+
+      // Refuse colliding with an existing folder of the same name under `library/YYYY`.
+      const safeEsc = targetFolderName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      const dupResp = await drive.files.list({
+        q: `'${yearFolderId}' in parents and name = '${safeEsc}' and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+        pageSize: 5,
+        fields: "files(id,name)",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      const dupHits = (dupResp && dupResp.data && dupResp.data.files) || [];
+      if (dupHits.length) {
+        throw new HttpsError(
+          "already-exists",
+          `Folder library/${year}/${targetFolderName} already exists (id ${dupHits[0].id}). Choose a different name.`
+        );
+      }
+
+      // 1. Move & rename the chosen template slot folder into `library/YYYY/<targetFolderName>`.
+      const slot = pool.readySlots[0];
+      await drive.files.update({
+        fileId: slot.id,
+        addParents: yearFolderId,
+        removeParents: pool.templateFolderId,
+        requestBody: { name: targetFolderName },
+        fields: "id,name,parents",
+        supportsAllDrives: true,
+      });
+
+      // 2. Overwrite its existing user-owned `README.md`.
+      await drive.files.update({
+        fileId: slot.readmeFileId,
+        media: {
+          mimeType: "text/markdown",
+          body: Readable.from([Buffer.from(readmeContent, "utf8")]),
+        },
+        fields: "id,name,modifiedTime",
+        supportsAllDrives: true,
+      });
+
+      const eventRelPath = `library/${year}/${targetFolderName}`;
+      const now = new Date().toISOString();
+
+      // 3. Move files from RAW into the new canonical event folder (0 extra quota).
+      const movedFiles = [];
+      const failedFiles = [];
+      const MOVE_CONCURRENCY = 6;
+      for (let i = 0; i < driveFileIds.length; i += MOVE_CONCURRENCY) {
+        const wave = driveFileIds.slice(i, i + MOVE_CONCURRENCY);
+        await Promise.all(
+          wave.map(async (fid) => {
+            try {
+              const fMeta = await drive.files.get({
+                fileId: fid,
+                fields: "id,name,parents,trashed",
+                supportsAllDrives: true,
+              });
+              const fd = fMeta && fMeta.data ? fMeta.data : {};
+              if (fd.trashed) {
+                failedFiles.push({ driveFileId: fid, error: "File is in Trash" });
+                return;
+              }
+              const oldParents = Array.isArray(fd.parents) ? fd.parents.filter((p) => p !== slot.id) : [];
+              await drive.files.update({
+                fileId: fid,
+                addParents: slot.id,
+                removeParents: oldParents.length ? oldParents.join(",") : undefined,
+                fields: "id,parents",
+                supportsAllDrives: true,
+              });
+              movedFiles.push({
+                driveFileId: fid,
+                name: String(fd.name || fid),
+                previousParentId: oldParents[0] || "",
+              });
+            } catch (err) {
+              failedFiles.push({
+                driveFileId: fid,
+                error: err && err.message ? err.message.slice(0, 180) : String(err),
+              });
+            }
+          })
+        );
+      }
+
+      // 4. Persist Firestore folder, event, file pointers, plan status & audit log.
+      const actor = (request.auth && request.auth.token && request.auth.token.email) || "authorized_user";
+      const ops = [
+        {
+          path: `folders/${yearFolderId}`,
+          data: {
+            folderId: yearFolderId,
+            parentId: libraryFolderId,
+            name: year,
+            relPath: `library/${year}`,
+            rootRole: "canonical",
+            scanRootId: "primary",
+            lastSeenAt: now,
+          },
+          merge: true,
+        },
+        {
+          path: `folders/${slot.id}`,
+          data: {
+            folderId: slot.id,
+            parentId: yearFolderId,
+            name: targetFolderName,
+            relPath: eventRelPath,
+            rootRole: "canonical",
+            scanRootId: "primary",
+            hasReadme: true,
+            readmeFileId: slot.readmeFileId,
+            readmeUpdatedAt: now,
+            directFileCount: movedFiles.length,
+            totalFileCount: movedFiles.length,
+            lastSeenAt: now,
+          },
+          merge: true,
+        },
+        {
+          path: `events/${slot.id}`,
+          data: {
+            folderId: slot.id,
+            eventId: meta.id || targetFolderName,
+            relPath: eventRelPath,
+            year,
+            currentName: targetFolderName,
+            targetFolderName,
+            title: meta.title || targetFolderName,
+            date_start: meta.date_start || dateKey || "",
+            date_end: meta.date_end || meta.date_start || dateKey || "",
+            location: meta.location || "",
+            geo: meta.geo || "",
+            people: Array.isArray(meta.people) ? meta.people : [],
+            tags: Array.isArray(meta.tags) ? meta.tags : ["imported"],
+            cover: meta.cover || "",
+            visibility: meta.visibility || "private",
+            driveReadmeFileId: slot.readmeFileId,
+            readmeUpdatedAt: now,
+            importedFrom: source || "raw",
+            importedTemplateSlot: slot.name,
+            updatedAt: now,
+          },
+          merge: true,
+        },
+        {
+          path: `scanEvents/tpl_imp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+          data: {
+            eventId: `tpl_imp_${slot.id}_${Date.now()}`,
+            scanRunId: `ui_import_${now.slice(0, 10)}`,
+            seq: 0,
+            eventType: "op_import_completed",
+            entityType: "folder",
+            entityId: slot.id,
+            actor,
+            relPath: eventRelPath,
+            occurredAt: now,
+            details: {
+              via: "template_pool_service_account",
+              templateSlot: slot.name,
+              source: source || "all",
+              dateKey,
+              movedCount: movedFiles.length,
+              failedCount: failedFiles.length,
+            },
+          },
+          merge: false,
+        },
+      ];
+
+      for (const mf of movedFiles) {
+        ops.push({
+          path: `files/${mf.driveFileId}`,
+          data: {
+            parentId: slot.id,
+            relPath: `${eventRelPath}/${mf.name}`,
+            rootRole: "canonical",
+            state: "present",
+            previousParentId: mf.previousParentId || null,
+            lastSeenAt: now,
+          },
+          merge: true,
+        });
+      }
+
+      if (planId) {
+        ops.push({
+          path: `events/${planId}`,
+          data: {
+            status: "executed",
+            executedFolderId: slot.id,
+            executedRelPath: eventRelPath,
+            usedTemplateName: slot.name,
+            movedCount: movedFiles.length,
+            failedCount: failedFiles.length,
+            executedAt: now,
+            updatedAt: now,
+          },
+          merge: true,
+        });
+      }
+
+      await commitBatchedWrites(ops);
+      return {
+        status: "completed",
+        eventFolderId: slot.id,
+        eventRelPath,
+        yearFolderId,
+        readmeFileId: slot.readmeFileId,
+        usedTemplateName: slot.name,
+        movedCount: movedFiles.length,
+        failedCount: failedFiles.length,
+        failedFiles: failedFiles.slice(0, 10),
+        remainingTemplates: Math.max(0, pool.availableCount - 1),
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
+      logger.error("consumeTemplateAndImport failed", { year, targetFolderName, error: err && err.message });
+      throw new HttpsError("failed-precondition", formatDriveEditError(err, "Template import"));
     }
   }
 );

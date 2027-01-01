@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.12";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v45";
+export const APP_VERSION = "1.5.13";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v46";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -1536,11 +1536,15 @@ export function classifyLibraryEventFolders(folders = [], eventDraftsByFolderId 
     } else if (parts.length >= 4) {
       nested.push({
         folderId: f.id,
+        parentId: f.parentId || "",
         relPath: f.relPath,
         year: /^\d{4}$/.test(parts[1]) ? parts[1] : parts[1],
         name: parts[parts.length - 1],
         depth: parts.length - 1,
         totalFiles: Number(f.totalFileCount ?? f.directFileCount ?? 0),
+        directFileCount: Number(f.directFileCount ?? 0),
+        hasReadme: Boolean(f.hasReadme),
+        readmeFileId: f.readmeFileId || null,
       });
     }
   }
@@ -2095,15 +2099,17 @@ export function parseEventSubfolderName(subfolderName, parentEventName = "", par
 
 /**
  * Inspect nested subfolders inside `library/YYYY/<event>/...` for consistency with
- * `YYYY-MM-DD_event-slug`.
+ * `YYYY-MM-DD_event-slug` and per-day `README.md` presence/frontmatter (ADR-0010).
  */
-export function classifyEventSubfolders(nested = [], events = []) {
+export function classifyEventSubfolders(nested = [], events = [], eventDraftsByFolderId = {}) {
   const eventByRelPath = new Map();
   for (const e of events || []) {
     if (e && e.relPath) eventByRelPath.set(String(e.relPath), e);
   }
   const items = [];
   let collectionSubCount = 0;
+  const multiDayParentsMissingSubReadme = new Set();
+
   for (const n of nested || []) {
     if (!n || !n.relPath) continue;
     const parts = String(n.relPath).split("/");
@@ -2112,25 +2118,71 @@ export function classifyEventSubfolders(nested = [], events = []) {
       collectionSubCount += 1;
       continue;
     }
+    const folderId = String(n.folderId || n.id || "");
     const year = parts[1];
     const parentEventName = parts[2];
     const parentRelPath = parts.slice(0, 3).join("/");
     const parentEvent = eventByRelPath.get(parentRelPath) || null;
     const parentIsYearCollection = Boolean(parentEvent?.isYearCollection);
+    const parentIsMultiDay = Boolean(parentEvent && !parentEvent.isYearCollection && parentEvent.eventKind === "multi_day");
     const parsed = parseEventSubfolderName(parts[3], parentEventName, year);
+    const draft = (folderId && eventDraftsByFolderId && eventDraftsByFolderId[folderId]) || null;
+    const hasReadmeOnDrive = Boolean(n.hasReadme || (draft && draft.driveReadmeFileId));
+    const hasDraft = Boolean(draft);
+    const readmeStatus = hasReadmeOnDrive ? "ready" : hasDraft ? "draft" : "missing";
+    const targetName =
+      draft && draft.targetFolderName ? String(draft.targetFolderName).trim() : parsed.suggestedFolderName;
+    const targetIsCanonical = isCanonicalEventFolderName(targetName);
+    const dateStart = (draft && draft.date_start) || parsed.dateStart || "";
+    const dateEnd = (draft && draft.date_end) || parsed.dateEnd || dateStart;
+    const location = (draft && draft.location) || "";
+    const geo = (draft && draft.geo) || "";
+    const people = draft && Array.isArray(draft.people) ? draft.people : [];
+    const tags = draft && Array.isArray(draft.tags) ? draft.tags : [];
+    const visibility =
+      draft && VALID_VISIBILITIES.includes(String(draft.visibility || "").toLowerCase())
+        ? String(draft.visibility).toLowerCase()
+        : (parentEvent && parentEvent.visibility) || "private";
+    const title = (draft && draft.title) || parsed.suggestedTitle || parts[3];
+    const body = (draft && draft.body) || "";
+
+    if (parentIsMultiDay && readmeStatus === "missing") {
+      multiDayParentsMissingSubReadme.add(parentRelPath);
+    }
+
     items.push({
-      folderId: String(n.folderId || n.id || ""),
+      folderId,
+      parentId: String(n.parentId || parentEvent?.folderId || ""),
       relPath: n.relPath,
       parentRelPath,
       parentEventName,
+      parentEventTitle: parentEvent?.title || parentEventName,
       parentIsYearCollection,
+      parentIsMultiDay,
+      isSubfolder: true,
       year,
       currentName: parts[3],
       totalFiles: Number(n.totalFiles ?? n.totalFileCount ?? 0),
+      directFiles: Number(n.directFileCount ?? 0),
       depth: parts.length - 1,
       parsed,
-      targetFolderName: parsed.suggestedFolderName,
-      title: parsed.suggestedTitle,
+      draft,
+      readmeStatus,
+      targetFolderName: targetName,
+      targetIsCanonical,
+      eventId: (draft && draft.eventId) || parsed.eventId || targetName,
+      title,
+      dateStart,
+      dateEnd,
+      location,
+      geo,
+      hasGeo: Boolean(geo.trim() || location.trim()),
+      people,
+      hasPeople: people.length > 0,
+      tags,
+      cover: (draft && draft.cover) || "",
+      visibility,
+      body,
     });
   }
   items.sort((a, b) => a.relPath.localeCompare(b.relPath, undefined, { numeric: true, sensitivity: "base" }));
@@ -2145,8 +2197,181 @@ export function classifyEventSubfolders(nested = [], events = []) {
       fixableCount: items.filter((i) => i.parsed.category === "fixable").length,
       autoFixableCount: items.filter((i) => i.parsed.autoTransferable && i.targetFolderName !== i.currentName).length,
       manualCount: items.filter((i) => i.parsed.category === "manual").length,
+      readmeReadyCount: items.filter((i) => i.readmeStatus === "ready").length,
+      readmeDraftCount: items.filter((i) => i.readmeStatus === "draft").length,
+      readmeMissingCount: items.filter((i) => i.readmeStatus === "missing").length,
+      geotaggedCount: items.filter((i) => i.hasGeo).length,
+      missingGeoCount: items.filter((i) => !i.hasGeo).length,
+      multiDayParentsMissingSubReadme: multiDayParentsMissingSubReadme.size,
     },
   };
+}
+
+/**
+ * Generate a day-level README.md template for a nested subfolder inside a multi-day event,
+ * including YAML frontmatter (id, title, dates, location, geo) and a Story section.
+ */
+export function buildSubfolderReadmeTemplate(subfolderItem = {}, parentEvent = null) {
+  const folderName = subfolderItem.targetFolderName || subfolderItem.currentName || "day";
+  const dateStart = subfolderItem.dateStart || parentEvent?.dateStart || "";
+  const dateEnd = subfolderItem.dateEnd || dateStart;
+  const title = subfolderItem.title || folderName;
+  const location = subfolderItem.location || parentEvent?.location || "";
+  const geo = subfolderItem.geo || parentEvent?.geo || "";
+  const meta = {
+    id: subfolderItem.eventId || folderName,
+    title,
+    date_start: dateStart,
+    date_end: dateEnd,
+    location,
+    geo,
+    people: subfolderItem.people || parentEvent?.people || [],
+    tags: subfolderItem.tags || parentEvent?.tags || [],
+    cover: subfolderItem.cover || "",
+    visibility: subfolderItem.visibility || parentEvent?.visibility || "private",
+  };
+  const body =
+    subfolderItem.body && String(subfolderItem.body).trim()
+      ? subfolderItem.body
+      : `# ${title}\n\n## Story\n\n_Short story or highlights from this day._\n`;
+  return formatEventReadme(meta, body);
+}
+
+/**
+ * Resolve the content-addressed WebP thumbnail path for a duplicate copy,
+ * sharing any ready thumbnail (or the canonical `thumbs/{sha256}.webp` path) across
+ * every copy in the SHA-256 group.
+ */
+export function resolveDuplicateCopyThumbPath(group = {}, copy = {}) {
+  if (copy && copy.thumbStatus === "ready" && copy.thumbPath) {
+    return String(copy.thumbPath);
+  }
+  if (group && group.thumbStatus === "ready" && group.thumbPath) {
+    return String(group.thumbPath);
+  }
+  const copies = Array.isArray(group?.filesMeta) ? group.filesMeta : [];
+  const anyReady = copies.find((c) => c && c.thumbStatus === "ready" && c.thumbPath);
+  if (anyReady) return String(anyReady.thumbPath);
+  if (copy && copy.thumbPath) return String(copy.thumbPath);
+  const sha = String(group?.sha256 || "").trim().toLowerCase();
+  if (/^[a-f0-9]{64}$/.test(sha)) {
+    return `thumbs/${sha}.webp`;
+  }
+  return "";
+}
+
+/**
+ * Merge date piles across multiple RAW sources (for the combined "All Sources" Import view).
+ */
+export function mergeImportSourcePiles(sources = [], granularity = "day") {
+  const bucketMap = new Map();
+  for (const src of sources || []) {
+    if (!src || src.isFrozenBaseline) continue;
+    const srcName = String(src.source || "");
+    const list = granularity === "month" ? src.monthPiles || [] : src.dayPiles || [];
+    for (const p of list) {
+      if (!p) continue;
+      const dq = p.dateQuality || "dated";
+      const mapKey = `${p.key}#${dq}`;
+      let agg = bucketMap.get(mapKey);
+      if (!agg) {
+        agg = {
+          key: p.key,
+          year: p.year,
+          dateQuality: dq,
+          exifCount: 0,
+          filenameDateCount: 0,
+          fallbackCount: 0,
+          videoCount: 0,
+          total: 0,
+          imported: 0,
+          unimported: 0,
+          noHash: 0,
+          bytes: 0,
+          unimportedBytes: 0,
+          gpsCount: 0,
+          latWeighted: 0,
+          lngWeighted: 0,
+          sampleId: p.sampleId || "",
+          thumbPath: p.thumbPath || "",
+          parentId: p.parentId || "",
+          folderHint: p.folderHint || srcName,
+          source: srcName,
+          sources: new Set([srcName]),
+          extCounts: {},
+          clues: [],
+          clueSet: new Set(),
+        };
+        bucketMap.set(mapKey, agg);
+      } else {
+        agg.sources.add(srcName);
+        if (Number(p.unimported || 0) > Number(agg.unimported || 0) && p.folderHint) {
+          agg.folderHint = p.folderHint;
+          agg.source = srcName;
+          agg.parentId = p.parentId || agg.parentId;
+        }
+      }
+      agg.exifCount += Number(p.exifCount || 0);
+      agg.filenameDateCount += Number(p.filenameDateCount || 0);
+      agg.fallbackCount += Number(p.fallbackCount || 0);
+      agg.videoCount += Number(p.videoCount || 0);
+      agg.total += Number(p.total || 0);
+      agg.imported += Number(p.imported || 0);
+      agg.unimported += Number(p.unimported || 0);
+      agg.noHash += Number(p.noHash || 0);
+      agg.bytes += Number(p.bytes || 0);
+      agg.unimportedBytes += Number(p.unimportedBytes || 0);
+      if (p.centerLat !== null && p.centerLng !== null && Number(p.gpsCount || 0) > 0) {
+        const w = Number(p.gpsCount);
+        agg.gpsCount += w;
+        agg.latWeighted += Number(p.centerLat) * w;
+        agg.lngWeighted += Number(p.centerLng) * w;
+      }
+      if (!agg.thumbPath && p.thumbPath) {
+        agg.thumbPath = p.thumbPath;
+        agg.sampleId = p.sampleId || agg.sampleId;
+      }
+      if (p.extCounts && typeof p.extCounts === "object") {
+        for (const [k, v] of Object.entries(p.extCounts)) {
+          agg.extCounts[k] = (agg.extCounts[k] || 0) + Number(v || 0);
+        }
+      }
+      if (Array.isArray(p.clues)) {
+        for (const c of p.clues) {
+          if (c && !agg.clueSet.has(c) && agg.clues.length < 4) {
+            agg.clueSet.add(c);
+            agg.clues.push(c);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(bucketMap.values()).map((a) => ({
+    key: a.key,
+    year: a.year,
+    dateQuality: a.dateQuality,
+    exifCount: a.exifCount,
+    filenameDateCount: a.filenameDateCount,
+    fallbackCount: a.fallbackCount,
+    videoCount: a.videoCount,
+    total: a.total,
+    imported: a.imported,
+    unimported: a.unimported,
+    noHash: a.noHash,
+    bytes: a.bytes,
+    unimportedBytes: a.unimportedBytes,
+    sampleId: a.sampleId,
+    thumbPath: a.thumbPath,
+    parentId: a.parentId,
+    folderHint: a.folderHint,
+    source: a.source,
+    sources: Array.from(a.sources).sort(),
+    extCounts: a.extCounts,
+    clues: a.clues,
+    centerLat: a.gpsCount ? Math.round((a.latWeighted / a.gpsCount) * 1000) / 1000 : null,
+    centerLng: a.gpsCount ? Math.round((a.lngWeighted / a.gpsCount) * 1000) / 1000 : null,
+    gpsCount: a.gpsCount,
+  }));
 }
 
 // --- World Map Cluster Year Aggregation Helpers (v1.5.1) ---
@@ -2450,6 +2675,7 @@ export function filterAndSortImportPiles(
     if (status === "unimported" && Number(p.unimported || 0) <= 0) return false;
     if (status === "imported" && Number(p.imported || 0) <= 0) return false;
     const dq = p.dateQuality || "dated";
+    if (dateQuality === "exif_only" && Number(p.exifCount || 0) <= 0) return false;
     if (dateQuality === "dated" && dq === "fallback") return false;
     if (dateQuality === "fallback" && dq !== "fallback") return false;
     if (extFilter !== "all" && p.extCounts && typeof p.extCounts === "object") {
@@ -2473,4 +2699,80 @@ export function filterAndSortImportPiles(
     return String(b.key).localeCompare(String(a.key));
   });
   return filtered;
+}
+
+// --- History / Back-Button URL Hash Routing (v1.5.13) ---
+
+const VALID_APP_TABS = new Set([
+  "library",
+  "folders",
+  "events",
+  "import",
+  "review",
+  "exports",
+  "places",
+  "stats",
+  "system",
+]);
+const VALID_REVIEW_SUBTABS = new Set([
+  "duplicates",
+  "bursts",
+  "quarantine",
+  "tombstones",
+  "findings",
+  "operations",
+]);
+const VALID_SYSTEM_SUBTABS = new Set(["scans", "events", "roots", "backup"]);
+
+export function buildRouteHash({
+  tab = "library",
+  reviewSubTab = "duplicates",
+  systemSubTab = "scans",
+  filterYear = "",
+  filterParent = "",
+} = {}) {
+  const safeTab = VALID_APP_TABS.has(tab) ? tab : "library";
+  let path = `#/${safeTab}`;
+  if (safeTab === "review" && VALID_REVIEW_SUBTABS.has(reviewSubTab)) {
+    path += `/${reviewSubTab}`;
+  } else if (safeTab === "system" && VALID_SYSTEM_SUBTABS.has(systemSubTab)) {
+    path += `/${systemSubTab}`;
+  }
+  const params = new URLSearchParams();
+  if (safeTab === "library") {
+    if (filterYear) params.set("year", String(filterYear));
+    if (filterParent) params.set("parent", String(filterParent));
+  }
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+export function parseRouteHash(hash = "") {
+  const raw = String(hash || "").replace(/^#\/?/, "");
+  if (!raw) return null;
+  const [pathPart, queryPart = ""] = raw.split("?");
+  const segs = pathPart.split("/").filter(Boolean);
+  let tab = (segs[0] || "").toLowerCase();
+  const sub = (segs[1] || "").toLowerCase();
+  if (!VALID_APP_TABS.has(tab)) return null;
+
+  // Backwards-compatibility: `#/review/import` now promotes directly to `#/import`
+  if (tab === "review" && sub === "import") {
+    return {
+      tab: "import",
+      reviewSubTab: null,
+      systemSubTab: null,
+      filterYear: "",
+      filterParent: "",
+    };
+  }
+
+  const params = new URLSearchParams(queryPart);
+  return {
+    tab,
+    reviewSubTab: tab === "review" && VALID_REVIEW_SUBTABS.has(sub) ? sub : null,
+    systemSubTab: tab === "system" && VALID_SYSTEM_SUBTABS.has(sub) ? sub : null,
+    filterYear: params.get("year") || "",
+    filterParent: params.get("parent") || "",
+  };
 }

@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v45");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v46");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1236,4 +1236,92 @@ test("v1.5.11: buildEventHeatmapYearData builds 2004–2027 GitHub calendar grid
   const jul2 = flat.find((c) => c.date === "2024-07-02");
   assert.equal(jul2.data.singleCount, 1);
   assert.equal(jul2.data.multiCount, 1);
+});
+
+test("v1.5.13: duplicate thumb sharing, subfolder README audit, route hash, mergeImportSourcePiles & exif_only filter", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  // 1. computeDuplicateGroups propagates ready thumbPath and mimeType across copies
+  const sha = "5a8bd5f040a1d33aff2a00000000000000000000000000000000000000000001";
+  const groups = computeDuplicateGroups(
+    {
+      f1: { driveFileId: "f1", state: "present", rootRole: "canonical", relPath: "library/2010/1108_SDW_1110/Henry/Feier/DSC00764.jpg", name: "DSC00764.jpg", mimeType: "image/jpeg", sha256: sha, sizeBytes: 1000, thumbStatus: "ready", thumbPath: `thumbs/${sha}.webp` },
+      f2: { driveFileId: "f2", state: "present", rootRole: "canonical", relPath: "library/2010/1108_SDW_1110/Henry/Feier/DSC00758.jpg", name: "DSC00758.jpg", mimeType: "image/jpeg", sha256: sha, sizeBytes: 1000 },
+    },
+    "2027-01-01T00:00:00Z"
+  );
+  assert.equal(groups[sha].thumbPath, `thumbs/${sha}.webp`);
+  assert.equal(groups[sha].thumbStatus, "ready");
+  assert.equal(groups[sha].filesMeta[1].thumbPath, `thumbs/${sha}.webp`);
+  assert.equal(groups[sha].filesMeta[1].thumbStatus, "ready");
+  assert.equal(groups[sha].filesMeta[1].mimeType, "image/jpeg");
+
+  // Frontend fallback resolves canonical SHA-256 thumb path even for older duplicate docs
+  assert.equal(
+    mod.resolveDuplicateCopyThumbPath({ sha256: sha, filesMeta: [{ driveFileId: "f2" }] }, { driveFileId: "f2" }),
+    `thumbs/${sha}.webp`
+  );
+
+  // 2. Subfolder README audit & template generation
+  const subAudit = mod.classifyEventSubfolders(
+    [
+      { folderId: "s1", relPath: "library/2024/2024-07-01_to_07-03_trip/2024-07-01_arrival", totalFiles: 12, hasReadme: true },
+      { folderId: "s2", relPath: "library/2024/2024-07-01_to_07-03_trip/2024-07-02_hike", totalFiles: 25, hasReadme: false },
+    ],
+    [
+      { folderId: "e1", relPath: "library/2024/2024-07-01_to_07-03_trip", eventKind: "multi_day", title: "Summer Trip", location: "Alps", geo: "47.0, 11.0" },
+    ],
+    {}
+  );
+  assert.equal(subAudit.summary.readmeReadyCount, 1);
+  assert.equal(subAudit.summary.readmeMissingCount, 1);
+  assert.equal(subAudit.summary.multiDayParentsMissingSubReadme, 1);
+  const md = mod.buildSubfolderReadmeTemplate(subAudit.items[1], { location: "Alps", geo: "47.0, 11.0", visibility: "private" });
+  assert.ok(md.includes('location: "Alps"'));
+  assert.ok(md.includes("## Story"));
+
+  // 3. History hash routing round-trip & backwards compatibility
+  const h = mod.buildRouteHash({ tab: "review", reviewSubTab: "duplicates" });
+  assert.equal(h, "#/review/duplicates");
+  assert.deepEqual(mod.parseRouteHash(h), {
+    tab: "review",
+    reviewSubTab: "duplicates",
+    systemSubTab: null,
+    filterYear: "",
+    filterParent: "",
+  });
+  assert.equal(mod.parseRouteHash("#/review/import").tab, "import");
+  assert.equal(mod.parseRouteHash("#/import").tab, "import");
+  assert.equal(mod.buildRouteHash({ tab: "library", filterYear: "2024" }), "#/library?year=2024");
+
+  // 4. Merged Import sources & exif_only filter
+  const merged = mod.mergeImportSourcePiles(
+    [
+      { source: "s24", isFrozenBaseline: false, dayPiles: [{ key: "2025-05-01", year: "2025", dateQuality: "dated", exifCount: 10, filenameDateCount: 0, total: 10, unimported: 10, imported: 0, bytes: 100, unimportedBytes: 100, extCounts: { jpg: 10 }, clues: ["trip"], gpsCount: 10, centerLat: 10, centerLng: 20 }] },
+      { source: "iCloud", isFrozenBaseline: false, dayPiles: [{ key: "2025-05-01", year: "2025", dateQuality: "dated", exifCount: 5, filenameDateCount: 0, total: 5, unimported: 5, imported: 0, bytes: 50, unimportedBytes: 50, extCounts: { heic: 5 }, clues: [], gpsCount: 0, centerLat: null, centerLng: null }, { key: "2025-05-02", year: "2025", dateQuality: "dated", exifCount: 0, filenameDateCount: 4, total: 4, unimported: 4, imported: 0, bytes: 40, unimportedBytes: 40, extCounts: { jpg: 4 }, clues: [] }] },
+      { source: "ds216", isFrozenBaseline: true, dayPiles: [{ key: "2010-01-01", year: "2010", dateQuality: "dated", exifCount: 50, total: 50, unimported: 50 }] },
+    ],
+    "day"
+  );
+  assert.equal(merged.length, 2); // ds216 excluded
+  const may1 = merged.find((p) => p.key === "2025-05-01");
+  assert.equal(may1.unimported, 15);
+  assert.equal(may1.exifCount, 15);
+  const exifOnly = mod.filterAndSortImportPiles(merged, { dateQuality: "exif_only", status: "unimported" });
+  assert.equal(exifOnly.length, 1);
+  assert.equal(exifOnly[0].key, "2025-05-01");
+
+  // 5. Option B: template pool folders excluded from photo counts across scanner
+  const { DEFAULT_EXCLUDE_PATTERNS } = require("./scanner");
+  assert.ok(DEFAULT_EXCLUDE_PATTERNS.includes("library/_template/**"));
+  assert.ok(DEFAULT_EXCLUDE_PATTERNS.includes("library/_templates/**"));
+  const tplRes = classifyDriveItem(
+    { name: "README.md", relPath: "library/_template/event-001/README.md", mimeType: "text/markdown" },
+    {}
+  );
+  assert.equal(tplRes.kind, "excluded");
 });

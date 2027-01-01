@@ -32,6 +32,10 @@ const DEFAULT_EXCLUDE_PATTERNS = [
   "_photo-gc/**",
   "_quarantine/**",
   "_exports/**",
+  "_template/**",
+  "_templates/**",
+  "library/_template/**",
+  "library/_templates/**",
 ];
 
 const VALID_ROOT_ROLES = new Set(["canonical", "staging", "quarantine"]);
@@ -467,11 +471,17 @@ function computeDuplicateGroups(fileRecords, now) {
         : canonicalCount === 1 && stagingCount >= 1
         ? "imported_copy"
         : "staging_dup";
+    const readyThumbPath =
+      ordered.find((r) => r.thumbStatus === "ready" && r.thumbPath)?.thumbPath || null;
+    const canonicalThumbPath =
+      readyThumbPath || (/^[a-f0-9]{64}$/i.test(sha) ? `thumbs/${sha.toLowerCase()}.webp` : null);
     groups[sha] = {
       sha256: sha,
       relation,
       canonicalCount,
       stagingCount,
+      thumbPath: readyThumbPath,
+      thumbStatus: readyThumbPath ? "ready" : null,
       keptFileId: ordered[0].driveFileId,
       keptRelPath: ordered[0].relPath || ordered[0].name || "",
       keptRootRole: ordered[0].rootRole || "staging",
@@ -480,6 +490,7 @@ function computeDuplicateGroups(fileRecords, now) {
         driveFileId: r.driveFileId,
         relPath: r.relPath || r.name || "",
         name: r.name || "",
+        mimeType: r.mimeType || "",
         parentId: r.parentId || "",
         scanRootId: r.scanRootId || "primary",
         rootRole: r.rootRole || "staging",
@@ -487,8 +498,8 @@ function computeDuplicateGroups(fileRecords, now) {
         takenAt: r.takenAt || null,
         width: r.width || null,
         height: r.height || null,
-        thumbPath: r.thumbPath || null,
-        thumbStatus: r.thumbStatus || null,
+        thumbPath: r.thumbPath || canonicalThumbPath || null,
+        thumbStatus: r.thumbStatus === "ready" || readyThumbPath ? "ready" : r.thumbStatus || null,
       })),
       photoIds: Array.from(new Set(ordered.map((r) => String(r.photoId || r.driveFileId)))).sort(),
       count: ordered.length,
