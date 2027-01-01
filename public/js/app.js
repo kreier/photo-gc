@@ -5605,13 +5605,17 @@ document.addEventListener("DOMContentLoaded", () => {
                   <span id="impGpsSpread" class="badge muted">Loading GPS…</span>
                 </div>
                 <div id="impMapBox" class="geo-studio-map imp-map-box"></div>
-                ${
-                  state.eventCuration.driveEditConfig?.enabled && state.importView.templatePool?.availableCount > 0
-                    ? `<div class="banner ok" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">Ready! <strong>${state.importView.templatePool.availableCount}</strong> template(s) in <code>library/${esc(state.importView.templatePool.templateFolderName || "_template")}/</code> · Edit Mode <strong>ON</strong>.</div>`
-                    : !fileCreateEnabled
-                    ? `<div class="banner warn" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">Run the Apps Script generator, click <strong>Check Pool</strong>, and turn ON <strong>Drive Edit Mode</strong> in Events to execute live.</div>`
-                    : `<div class="banner info" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">File Creation is <strong>ON</strong> — turn ON <strong>Drive Edit Mode</strong> and ensure <code>library/_template/</code> has slots.</div>`
-                }
+                <div id="impPoolStatusBanner" class="banner ${state.eventCuration.driveEditConfig?.enabled && state.importView.templatePool?.availableCount > 0 ? "ok" : "warn"}" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">
+                  ${
+                    state.eventCuration.driveEditConfig?.enabled && state.importView.templatePool?.availableCount > 0
+                      ? `Ready! <strong>${state.importView.templatePool.availableCount}</strong> template(s) in <code>library/${esc(state.importView.templatePool.templateFolderName || "_template")}/</code> · Edit Mode <strong>ON</strong>.`
+                      : state.importView.templatePoolLoading || state.importView.templatePool === null
+                      ? `Checking template pool in <code>library/_template/</code>…`
+                      : !state.eventCuration.driveEditConfig?.enabled
+                      ? `Turn ON <strong>Drive Edit Mode</strong> in Events to enable live import.`
+                      : `0 ready template slots found in <code>library/_template/</code>. Run the Apps Script generator, then click <strong>Check Pool</strong>.`
+                  }
+                </div>
               </div>
             </div>
           </div>
@@ -5923,6 +5927,59 @@ document.addEventListener("DOMContentLoaded", () => {
         try { localStorage.setItem("photo-gc-imp-thumb-size", String(savedThumbSize)); } catch (_e) {}
       });
 
+      // Auto-check template pool & Drive Edit Mode so "Import Now" enables without manual click
+      const syncExecuteBtnState = () => {
+        const execBtnEl = document.getElementById("impExecuteNow");
+        const poolBannerEl = document.getElementById("impPoolStatusBanner");
+        const editOnNow = Boolean(state.eventCuration.driveEditConfig?.enabled);
+        const tpNow = state.importView.templatePool;
+        const avail = Number(tpNow?.availableCount || 0);
+        const ready = editOnNow && avail > 0;
+        if (execBtnEl) {
+          execBtnEl.disabled = !ready;
+          execBtnEl.title = ready
+            ? `Consume 1 template folder (${avail} left) and move this day's files into library/`
+            : !editOnNow
+            ? "Disabled: Turn ON Drive Edit Mode in Events"
+            : state.importView.templatePoolLoading || tpNow === null
+            ? "Checking template pool in library/_template/…"
+            : "Disabled: 0 ready template slots in library/_template/ (run Apps Script)";
+        }
+        if (poolBannerEl) {
+          if (ready) {
+            poolBannerEl.className = "banner ok";
+            poolBannerEl.innerHTML = `Ready! <strong>${avail}</strong> template(s) in <code>library/${esc(tpNow?.templateFolderName || "_template")}/</code> · Edit Mode <strong>ON</strong>.`;
+          } else if (state.importView.templatePoolLoading || tpNow === null) {
+            poolBannerEl.className = "banner info";
+            poolBannerEl.innerHTML = `Checking template pool in <code>library/_template/</code>…`;
+          } else if (!editOnNow) {
+            poolBannerEl.className = "banner warn";
+            poolBannerEl.innerHTML = `Turn ON <strong>Drive Edit Mode</strong> in Events to enable <strong>Import Now</strong> (${avail} template(s) available).`;
+          } else {
+            poolBannerEl.className = "banner warn";
+            poolBannerEl.innerHTML = `0 ready template slots found in <code>library/_template/</code>. Run the Apps Script generator, then click <strong>Check Pool</strong>.`;
+          }
+        }
+      };
+      syncExecuteBtnState();
+      if (!state.eventCuration.driveEditLoaded || state.importView.templatePool === null) {
+        Promise.all([
+          state.eventCuration.driveEditLoaded
+            ? Promise.resolve(state.eventCuration.driveEditConfig)
+            : catalog.fetchDriveEditConfig().catch(() => ({ enabled: false })),
+          state.importView.templatePool !== null
+            ? Promise.resolve(state.importView.templatePool)
+            : catalog.getTemplatePoolStatus().catch((err) => ({ found: false, availableCount: 0, totalSlots: 0, error: err?.message })),
+        ]).then(([editCfgRes, poolRes]) => {
+          state.eventCuration.driveEditConfig = editCfgRes;
+          state.eventCuration.driveEditLoaded = true;
+          state.importView.templatePool = poolRes;
+          if (myToken === stepToken && backdrop.isConnected) {
+            syncExecuteBtnState();
+          }
+        });
+      }
+
       refreshPreview();
 
       // If we already have a centroid from stats/imports, auto reverse-geocode immediately!
@@ -6101,6 +6158,25 @@ document.addEventListener("DOMContentLoaded", () => {
     state.importView.fileCreateLoaded = true;
     state.eventCuration.driveEditConfig = editCfg;
     state.eventCuration.driveEditLoaded = true;
+
+    // Auto-check template pool on first load so "Import Now" is ready right away
+    if (state.importView.templatePool === null && !state.importView.templatePoolLoading && functions) {
+      state.importView.templatePoolLoading = true;
+      catalog
+        .getTemplatePoolStatus()
+        .then((res) => {
+          state.importView.templatePool = res;
+        })
+        .catch(() => {
+          state.importView.templatePool = { found: false, availableCount: 0, totalSlots: 0 };
+        })
+        .finally(() => {
+          state.importView.templatePoolLoading = false;
+          if (state.activeTab === "import" && typeof drawImportView === "function") {
+            drawImportView();
+          }
+        });
+    }
     const doc = state.importsDoc;
     if (!doc || !Array.isArray(doc.sources) || !doc.sources.length) {
       container.innerHTML = `
