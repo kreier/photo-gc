@@ -5,6 +5,20 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.14] - 2027-01-01
+
+### Added
+- **Same-Day Event Collision & Partial Import Dialog** (`public/js/curation.js`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added `findSameDayLibraryEvents` and `classifyImportCollisions` to detect existing `library/` events on the same date and compare incoming RAW files by exact SHA-256, filename/stem (catching `.HEIC` vs `.JPG` pairs and case differences), resolution, file size, and **GPS preservation**.
+  - Added early **`⚠ exists: <folder>`** badges and **`Compare`** action buttons directly in the **Import** tab table, plus an inline collision alert in **Import Studio**.
+  - Added dedicated **Same-Day Collision & Partial Import** modal with 4 summary cards (`Truly New`, `RAW Upgrades`, `Keep Lib / Review`, `Exact SHA-256`), side-by-side comparison table, selective checkboxes, **Partial Import Selected → Existing Folder** (moves straight into the existing event with **0 template slots consumed** and live chunked progress), and **Mark Day Done (Skip)**.
+  - Root-cause finding verified on `2016-10-06` (`library/2016/2016-10-06_angkor-wat` vs `raw/iCloud`): all 371 larger iCloud copies share the same `3264×2448` resolution and `Apple iPhone 5s` camera as DS216 copies, but DS216 copies had **GPS EXIF stripped** (371/371 iCloud-only GPS) and ~18–22% smaller JPEG compression.
+- **Chunked Live Transfer Progress & Executed Import Tracking** (`functions/index.js`, `public/js/catalog.js`, `public/js/app.js`):
+  - Added `moveFilesToEventFolder` callable (up to 100 files per chunk) and updated **Import Studio** to move files in chunks of 30 with a live progress bar (up to 1,500 files per event).
+  - Updated `consumeTemplateAndImport` to read `slotBefore.data.parents` explicitly before `removeParents`.
+  - Added `fetchExecutedImportKeys()` and next-slot display (`next: event-002`) so completed imports immediately advance to the next unimported day across reloads.
+- Bumped frontend version and PWA shell cache to `v1.5.14` (`photo-gc-shell-v47`).
+
 ## [1.5.13] - 2027-01-01
 
 ### Added

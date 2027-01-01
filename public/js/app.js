@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.13";
+import { CatalogClient } from "./catalog.js?v=1.5.14";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -19,6 +19,7 @@ import {
   buildRouteHash,
   buildSubfolderReadmeTemplate,
   classifyEventSubfolders,
+  classifyImportCollisions,
   classifyLibraryEventFolders,
   collapseBurstStacksForGrid,
   computeEventDurationDays,
@@ -26,6 +27,7 @@ import {
   evaluateExportSubset,
   filterAndSortImportPiles,
   findOnThisDayEvents,
+  findSameDayLibraryEvents,
   flattenVisibleFolderTree,
   formatBytes,
   formatDistance,
@@ -53,8 +55,8 @@ import {
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.13";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.13";
+} from "./curation.js?v=1.5.14";
+import { PhotoLightbox } from "./lightbox.js?v=1.5.14";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -414,6 +416,8 @@ document.addEventListener("DOMContentLoaded", () => {
       fileCreateLoaded: false,
       templatePool: null,
       templatePoolLoading: false,
+      executedKeys: [],
+      executedKeysLoaded: false,
     },
     duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
@@ -5414,7 +5418,309 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  function openImportPileStudio(sourceName, piles = [], startIndex = 0) {
+  function openImportCollisionModal({
+    sourceName = "",
+    pile = {},
+    rawFiles = null,
+    existingEvents = [],
+    libFiles = null,
+    onResolved = null,
+  } = {}) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "ev-modal-backdrop";
+    backdrop.style.zIndex = "1100";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    document.body.appendChild(backdrop);
+
+    const closeModal = () => {
+      document.removeEventListener("keydown", onKey);
+      backdrop.remove();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); closeModal(); }
+    };
+    document.addEventListener("keydown", onKey);
+
+    const primaryEv = existingEvents[0] || null;
+    let activeTab = "new"; // "new" | "upgrade" | "keep" | "exact"
+    let report = null;
+    const selectedIds = new Set();
+
+    const drawShell = () => {
+      backdrop.innerHTML = `
+        <div class="ev-modal geo-studio-modal" style="max-width:1260px;height:88vh;">
+          <div class="ev-modal-header">
+            <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+              <strong style="font-size:1rem;">Same-Day Collision &amp; Partial Import</strong>
+              <span class="badge warn">${esc(pile.key || "")}</span>
+              ${primaryEv ? `<span class="mono muted" style="font-size:0.78rem;">→ ${esc(primaryEv.relPath)}</span>` : ""}
+            </div>
+            <button id="colClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+          </div>
+          <div class="ev-modal-body" id="colBody" style="padding:0.9rem;overflow-y:auto;">
+            <p class="muted">Comparing RAW files against existing <code>library/</code> files on ${esc(pile.key || "")}…</p>
+          </div>
+          <div class="ev-modal-footer" id="colFooter">
+            <span class="muted" style="font-size:0.78rem;">Loading comparison…</span>
+          </div>
+        </div>`;
+      document.getElementById("colClose")?.addEventListener("click", closeModal);
+    };
+
+    const renderReport = () => {
+      if (!report) return;
+      const body = document.getElementById("colBody");
+      const footer = document.getElementById("colFooter");
+      if (!body || !footer) return;
+      const s = report.summary;
+      const editOn = Boolean(state.eventCuration.driveEditConfig?.enabled);
+
+      const upgrades = report.collisions.filter((c) => c.recommendation === "upgrade_raw");
+      const keeps = report.collisions.filter((c) => c.recommendation !== "upgrade_raw");
+
+      let rowsHtml = "";
+      const fmtDims = (f) => (f && f.width && f.height ? `${f.width}×${f.height}` : "—");
+      const fmtGps = (f) => (f && f.hasGps ? `<span class="badge ok">GPS</span>` : `<span class="muted">—</span>`);
+      const fmtCam = (f) => esc([f?.cameraMake, f?.cameraModel].filter(Boolean).join(" ") || "—");
+
+      if (activeTab === "new") {
+        rowsHtml = report.trulyNew.length
+          ? `<thead><tr><th style="width:32px;"></th><th>RAW File</th><th>Dims</th><th>Size</th><th>GPS</th><th>Camera</th><th>Status</th></tr></thead>
+             <tbody>${report.trulyNew
+               .map((f) => {
+                 const fid = String(f.driveFileId || f.id);
+                 return `<tr>
+                   <td><input type="checkbox" data-col-chk="${esc(fid)}" ${selectedIds.has(fid) ? "checked" : ""} /></td>
+                   <td class="mono">${esc(f.name || fid)}</td>
+                   <td class="mono muted">${fmtDims(f)}</td>
+                   <td class="muted">${esc(formatBytes(f.sizeBytes))}</td>
+                   <td>${fmtGps(f)}</td>
+                   <td class="muted">${fmtCam(f)}</td>
+                   <td><span class="badge info">New filename</span></td>
+                 </tr>`;
+               })
+               .join("")}</tbody>`
+          : `<tbody><tr><td class="muted" style="padding:1.25rem;text-align:center;">No truly new filenames on this date.</td></tr></tbody>`;
+      } else if (activeTab === "exact") {
+        rowsHtml = report.exactDupes.length
+          ? `<thead><tr><th>RAW File</th><th>Matches in Library</th><th>Size</th><th>GPS (RAW / Lib)</th></tr></thead>
+             <tbody>${report.exactDupes
+               .map(
+                 (p) => `<tr>
+                   <td class="mono">${esc(p.raw.name)}</td>
+                   <td class="mono muted">${esc(p.lib.relPath || p.lib.name)}</td>
+                   <td class="muted">${esc(formatBytes(p.raw.sizeBytes))}</td>
+                   <td>${fmtGps(p.raw)} / ${fmtGps(p.lib)}</td>
+                 </tr>`
+               )
+               .join("")}</tbody>`
+          : `<tbody><tr><td class="muted" style="padding:1.25rem;text-align:center;">No exact SHA-256 duplicates found.</td></tr></tbody>`;
+      } else {
+        const list = activeTab === "upgrade" ? upgrades : keeps;
+        rowsHtml = list.length
+          ? `<thead><tr><th style="width:32px;"></th><th>RAW File</th><th>Library Match</th><th>Size (RAW vs Lib)</th><th>Dims</th><th>GPS (RAW / Lib)</th><th>Comparison</th></tr></thead>
+             <tbody>${list
+               .map((c) => {
+                 const fid = String(c.raw.driveFileId || c.raw.id);
+                 const recBadge =
+                   c.recommendation === "upgrade_raw"
+                     ? `<span class="badge ok">RAW better</span>`
+                     : c.recommendation === "keep_library"
+                     ? `<span class="badge muted">Keep Library</span>`
+                     : `<span class="badge warn">Review</span>`;
+                 return `<tr>
+                   <td><input type="checkbox" data-col-chk="${esc(fid)}" ${selectedIds.has(fid) ? "checked" : ""} /></td>
+                   <td class="mono">${esc(c.raw.name)}</td>
+                   <td class="mono muted">${esc(c.lib.name)}</td>
+                   <td class="mono" style="white-space:nowrap;">${esc(formatBytes(c.raw.sizeBytes))} <span class="muted">vs</span> ${esc(formatBytes(c.lib.sizeBytes))}</td>
+                   <td class="mono muted" style="white-space:nowrap;">${fmtDims(c.raw)} / ${fmtDims(c.lib)}</td>
+                   <td style="white-space:nowrap;">${fmtGps(c.raw)} / ${fmtGps(c.lib)}</td>
+                   <td>${recBadge} <span class="muted" style="font-size:0.74rem;">${esc(c.reasons.join(" · "))}</span></td>
+                 </tr>`;
+               })
+               .join("")}</tbody>`
+          : `<tbody><tr><td class="muted" style="padding:1.25rem;text-align:center;">No items in this category.</td></tr></tbody>`;
+      }
+
+      body.innerHTML = `
+        ${
+          primaryEv
+            ? `<div class="banner warn" style="margin-bottom:0.75rem;font-size:0.84rem;">
+                 <strong>Existing event detected on ${esc(pile.key)}:</strong>
+                 <code>${esc(primaryEv.relPath)}</code> (${Number(primaryEv.totalFiles || 0).toLocaleString()} files${primaryEv.readmeStatus === "ready" ? ", README.md present" : ""}).
+                 Instead of creating a second event folder (0 templates wasted!), merge only the truly new or upgraded files into this event — or mark the day done.
+               </div>`
+            : `<div class="banner info" style="margin-bottom:0.75rem;font-size:0.84rem;">
+                 Found existing <code>library/</code> files on ${esc(pile.key)} (no canonical event folder prefix yet).
+               </div>`
+        }
+
+        <div class="kpi-grid" style="margin-bottom:0.75rem;">
+          <button type="button" class="card" data-col-tab="new" style="text-align:left;cursor:pointer;${activeTab === "new" ? "border-color:var(--accent);" : ""}">
+            <div class="card-label">Truly New</div>
+            <div class="card-value">${s.newCount}</div>
+            <div class="card-sub">Safe to partial-import</div>
+          </button>
+          <button type="button" class="card" data-col-tab="upgrade" style="text-align:left;cursor:pointer;${activeTab === "upgrade" ? "border-color:var(--accent);" : ""}">
+            <div class="card-label">RAW Upgrades</div>
+            <div class="card-value">${s.upgradeCount}</div>
+            <div class="card-sub">${s.rawHasGpsOnlyCount} keep GPS · ${s.higherResCount} higher res</div>
+          </button>
+          <button type="button" class="card" data-col-tab="keep" style="text-align:left;cursor:pointer;${activeTab === "keep" ? "border-color:var(--accent);" : ""}">
+            <div class="card-label">Keep Lib / Review</div>
+            <div class="card-value">${s.keepLibraryCount + s.reviewCount}</div>
+            <div class="card-sub">${s.formatDiffCount} format diff (e.g. HEIC/JPG)</div>
+          </button>
+          <button type="button" class="card" data-col-tab="exact" style="text-align:left;cursor:pointer;${activeTab === "exact" ? "border-color:var(--accent);" : ""}">
+            <div class="card-label">Exact SHA-256</div>
+            <div class="card-value">${s.exactCount}</div>
+            <div class="card-sub">Already byte-identical</div>
+          </button>
+        </div>
+
+        <div id="colTransferWrap" class="hidden" style="margin-bottom:0.65rem;">
+          <div class="progress-track" style="height:8px;"><div id="colTransferBar" class="progress-fill" style="width:0%;"></div></div>
+          <div id="colTransferText" class="mono muted" style="font-size:0.74rem;margin-top:0.2rem;"></div>
+        </div>
+        <div id="colActionMsg" class="muted" style="font-size:0.8rem;margin-bottom:0.5rem;"></div>
+
+        <div class="table-wrap" style="max-height:46vh;overflow:auto;">
+          <table>${rowsHtml}</table>
+        </div>`;
+
+      footer.innerHTML = `
+        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+          <button id="colSelectNew" type="button" class="secondary icon-btn">Select All New (${s.newCount})</button>
+          <button id="colSelectUpgrades" type="button" class="secondary icon-btn" ${s.upgradeCount ? "" : "disabled"}>+ Add Upgrades (${s.upgradeCount})</button>
+          <button id="colClearSel" type="button" class="secondary icon-btn">Clear (${selectedIds.size})</button>
+        </div>
+        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+          <button id="colMarkDone" type="button" class="secondary">Mark Day Done (Skip)</button>
+          ${
+            primaryEv
+              ? `<button id="colImportSel" type="button" ${editOn && selectedIds.size > 0 ? "" : "disabled"} title="${editOn ? "Move selected files into existing event folder (0 templates used)" : "Turn ON Drive Edit Mode in Events"}">Partial Import Selected (${selectedIds.size}) → Existing Folder</button>`
+              : ""
+          }
+        </div>`;
+
+      body.querySelectorAll("[data-col-tab]").forEach((b) => {
+        b.addEventListener("click", () => { activeTab = b.dataset.colTab; renderReport(); });
+      });
+      body.querySelectorAll("[data-col-chk]").forEach((chk) => {
+        chk.addEventListener("change", (e) => {
+          if (e.target.checked) selectedIds.add(chk.dataset.colChk);
+          else selectedIds.delete(chk.dataset.colChk);
+          renderReport();
+        });
+      });
+      document.getElementById("colSelectNew")?.addEventListener("click", () => {
+        for (const f of report.trulyNew) selectedIds.add(String(f.driveFileId || f.id));
+        renderReport();
+      });
+      document.getElementById("colSelectUpgrades")?.addEventListener("click", () => {
+        for (const c of upgrades) selectedIds.add(String(c.raw.driveFileId || c.raw.id));
+        renderReport();
+      });
+      document.getElementById("colClearSel")?.addEventListener("click", () => {
+        selectedIds.clear();
+        renderReport();
+      });
+      document.getElementById("colMarkDone")?.addEventListener("click", async () => {
+        const planId = `import_${slugifyEventSegment(sourceName || "all")}_${slugifyEventSegment(pile.key)}`;
+        try {
+          await catalog.saveImportPlan(planId, {
+            source: sourceName || "all",
+            dateKey: pile.key,
+            year: pile.year,
+            targetFolderName: primaryEv?.currentName || "",
+            targetRelPath: primaryEv?.relPath || "",
+            status: "executed",
+            note: "Marked handled via Collision Dialog",
+            executedAt: new Date().toISOString(),
+          });
+        } catch (_e) {}
+        if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
+        if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
+        closeModal();
+        if (typeof onResolved === "function") onResolved("skipped");
+      });
+      document.getElementById("colImportSel")?.addEventListener("click", async () => {
+        if (!primaryEv || !selectedIds.size) return;
+        const ids = Array.from(selectedIds);
+        const ok = window.confirm(
+          `Move ${ids.length} selected file(s) into existing folder?\n\n${primaryEv.relPath}\n\n• Uses 0 template slots & keeps your existing README.md.\n• Moves files out of raw/ (0 extra Drive quota).`
+        );
+        if (!ok) return;
+        const btn = document.getElementById("colImportSel");
+        const wrap = document.getElementById("colTransferWrap");
+        const bar = document.getElementById("colTransferBar");
+        const txt = document.getElementById("colTransferText");
+        const msg = document.getElementById("colActionMsg");
+        if (btn) btn.disabled = true;
+        if (wrap) wrap.classList.remove("hidden");
+
+        let moved = 0;
+        let failed = 0;
+        const CHUNK = 30;
+        const planId = `import_${slugifyEventSegment(sourceName || "all")}_${slugifyEventSegment(pile.key)}`;
+        try {
+          for (let i = 0; i < ids.length; i += CHUNK) {
+            const slice = ids.slice(i, i + CHUNK);
+            const pct = Math.round((i / ids.length) * 100);
+            if (bar) bar.style.width = `${Math.max(3, pct)}%`;
+            if (txt) txt.textContent = `Moving ${i + 1}–${Math.min(i + slice.length, ids.length)} / ${ids.length} (${moved} moved)…`;
+            const res = await catalog.moveFilesToEventFolder({
+              eventFolderId: primaryEv.folderId,
+              eventRelPath: primaryEv.relPath,
+              driveFileIds: slice,
+              planId,
+            });
+            moved += Number(res.movedCount || 0);
+            failed += Number(res.failedCount || 0);
+          }
+          if (bar) bar.style.width = "100%";
+          if (txt) txt.textContent = `Done! Moved ${moved} file(s) into ${primaryEv.relPath}${failed ? ` (${failed} failed)` : ""}.`;
+          if (msg) msg.textContent = `Partial import complete (${moved} moved into ${primaryEv.relPath}).`;
+          await catalog.saveImportPlan(planId, {
+            source: sourceName || "all",
+            dateKey: pile.key,
+            year: pile.year,
+            targetFolderName: primaryEv.currentName,
+            targetRelPath: primaryEv.relPath,
+            status: "executed",
+            movedCount: moved,
+            executedAt: new Date().toISOString(),
+          }).catch(() => {});
+          if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
+          if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
+          state.folders = [];
+          if (typeof onResolved === "function") onResolved("partial_imported");
+        } catch (err) {
+          if (msg) msg.textContent = `Partial import failed: ${err.message}`;
+          if (btn) btn.disabled = false;
+        }
+      });
+    };
+
+    drawShell();
+
+    (async () => {
+      const [rawList, existingList] = await Promise.all([
+        rawFiles ? Promise.resolve(rawFiles) : catalog.fetchImportPileAll({ source: sourceName, dateKey: pile.key, year: pile.year, maxFiles: 1500 }).then((r) => r.allFiles),
+        libFiles ? Promise.resolve(libFiles) : catalog.fetchLibraryFilesForDate(pile.key, pile.year),
+      ]);
+      report = classifyImportCollisions(rawList, existingList);
+      for (const f of report.trulyNew) selectedIds.add(String(f.driveFileId || f.id));
+      if (report.summary.newCount === 0 && report.summary.upgradeCount > 0) activeTab = "upgrade";
+      renderReport();
+    })().catch((err) => {
+      const body = document.getElementById("colBody");
+      if (body) body.innerHTML = `<div class="banner err">Could not analyze collisions: ${esc(err.message)}</div>`;
+    });
+  }
+
+  function openImportPileStudio(sourceName, piles = [], startIndex = 0, { onImported = null } = {}) {
     if (!piles.length) return;
     let idx = Math.max(0, Math.min(startIndex, piles.length - 1));
     let impMap = null;
@@ -5583,7 +5889,12 @@ document.addEventListener("DOMContentLoaded", () => {
                   <div class="section-heading" style="margin-bottom:0.25rem;font-size:0.76rem;">README.md Preview</div>
                   <pre id="impReadmePreview" class="event-readme-preview" style="min-height:130px;max-height:180px;"></pre>
                 </div>
+                <div id="impCollisionAlert" class="hidden"></div>
                 <div id="impSaveMsg" class="muted" style="font-size:0.78rem;"></div>
+                <div id="impTransferWrap" class="hidden" style="display:flex;flex-direction:column;gap:0.25rem;">
+                  <div class="progress-track" style="height:8px;"><div id="impTransferBar" class="progress-fill" style="width:0%;transition:width 0.2s ease;"></div></div>
+                  <div id="impTransferText" class="mono muted" style="font-size:0.72rem;"></div>
+                </div>
               </div>
 
               <div class="imp-photos-col">
@@ -5840,17 +6151,27 @@ document.addEventListener("DOMContentLoaded", () => {
         );
         if (!ok) return;
         if (execBtn) execBtn.disabled = true;
-        if (saveMsg) saveMsg.textContent = "Collecting matching RAW file IDs…";
+        const tWrap = document.getElementById("impTransferWrap");
+        const tBar = document.getElementById("impTransferBar");
+        const tText = document.getElementById("impTransferText");
+        const setTransferProgress = (pct, text) => {
+          if (tWrap) tWrap.classList.remove("hidden");
+          if (tBar) tBar.style.width = `${Math.max(2, Math.min(100, Math.round(pct)))}%`;
+          if (tText) tText.textContent = text;
+        };
+        setTransferProgress(4, "Collecting matching RAW file IDs…");
+        if (saveMsg) saveMsg.textContent = "";
         try {
           const { driveFileIds, truncated } = await catalog.fetchImportPileFileIds({
             source: activeSource,
             dateKey: pile.key,
             year: pile.year,
             excludeVideos,
-            maxFiles: 500,
+            maxFiles: 1500,
           });
           if (!driveFileIds.length) {
             if (saveMsg) saveMsg.textContent = "No matching unimported RAW files found for this pile.";
+            if (tWrap) tWrap.classList.add("hidden");
             if (execBtn) execBtn.disabled = false;
             return;
           }
@@ -5867,31 +6188,86 @@ document.addEventListener("DOMContentLoaded", () => {
             visibility: "private",
           };
           const readmeContent = formatEventReadme(meta, `# ${meta.title}`);
-          if (saveMsg) saveMsg.textContent = `Moving ${driveFileIds.length} file(s) & updating template README.md…`;
           const planId = `import_${slugifyEventSegment(activeSource || "all")}_${slugifyEventSegment(pile.key)}`;
-          const res = await catalog.consumeTemplateAndImport({
+
+          // Step 1: Consume 1 template slot (move, rename & overwrite README.md in ~1s)
+          setTransferProgress(10, `Creating library/${yearStr}/${targetFolderName} from template…`);
+          const initRes = await catalog.consumeTemplateAndImport({
             year: yearStr,
             targetFolderName,
             readmeContent,
-            driveFileIds,
+            driveFileIds: [],
             source: activeSource || "all",
             dateKey: pile.key,
             planId,
             meta,
           });
           if (state.importView.templatePool) {
-            state.importView.templatePool.availableCount = Number(res.remainingTemplates ?? Math.max(0, (state.importView.templatePool.availableCount || 1) - 1));
+            state.importView.templatePool.availableCount = Number(
+              initRes.remainingTemplates ?? Math.max(0, (state.importView.templatePool.availableCount || 1) - 1)
+            );
           }
+
+          // Step 2: Move files in chunks of 30 with live progress bar
+          const CHUNK_SIZE = 30;
+          let totalMoved = 0;
+          let totalFailed = 0;
+          for (let offset = 0; offset < driveFileIds.length; offset += CHUNK_SIZE) {
+            const chunk = driveFileIds.slice(offset, offset + CHUNK_SIZE);
+            const pct = 10 + Math.round((offset / driveFileIds.length) * 90);
+            setTransferProgress(
+              pct,
+              `Moving ${offset + 1}–${Math.min(offset + chunk.length, driveFileIds.length)} / ${driveFileIds.length} files (${totalMoved} moved)…`
+            );
+            const chunkRes = await catalog.moveFilesToEventFolder({
+              eventFolderId: initRes.eventFolderId,
+              eventRelPath: initRes.eventRelPath,
+              driveFileIds: chunk,
+              planId,
+            });
+            totalMoved += Number(chunkRes.movedCount || 0);
+            totalFailed += Number(chunkRes.failedCount || 0);
+            const donePct = 10 + Math.round((Math.min(offset + chunk.length, driveFileIds.length) / driveFileIds.length) * 90);
+            setTransferProgress(donePct, `Moved ${totalMoved} / ${driveFileIds.length} file(s)…`);
+          }
+
+          // Step 3: Mark pile executed locally & update parent list immediately
           state.folders = []; // force fresh Events/Folders reload next visit
+          if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
+          if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
+          if (activeSource && !state.importView.executedKeys.includes(`${activeSource.toLowerCase()}::${pile.key}`)) {
+            state.importView.executedKeys.push(`${activeSource.toLowerCase()}::${pile.key}`);
+          }
+          // Update in-memory stats/imports pile so totals drop right away
+          pile.imported = Number(pile.imported || 0) + totalMoved;
+          pile.unimported = Math.max(0, Number(pile.unimported || 0) - totalMoved);
+          if (state.importsDoc) {
+            state.importsDoc.totalImported = Number(state.importsDoc.totalImported || 0) + totalMoved;
+            state.importsDoc.totalUnimported = Math.max(0, Number(state.importsDoc.totalUnimported || 0) - totalMoved);
+          }
+
+          // Refresh live template pool count & parent view
+          catalog.getTemplatePoolStatus().then((pRes) => {
+            state.importView.templatePool = pRes;
+            if (typeof onImported === "function") onImported(pile.key);
+          }).catch(() => {});
+          if (typeof onImported === "function") onImported(pile.key);
+
+          // Remove imported pile from active modal queue so Next opens the next unimported event
+          piles.splice(idx, 1);
+
           const msgText =
-            `Imported ${res.movedCount} file(s) into ${res.eventRelPath} (used ${res.usedTemplateName}, ${res.remainingTemplates} templates left)` +
-            (res.failedCount ? ` · ${res.failedCount} failed` : "") +
-            (truncated ? " · capped at 500 files" : "");
+            `Imported ${totalMoved} file(s) into ${initRes.eventRelPath} (used ${initRes.usedTemplateName}, ${initRes.remainingTemplates} templates left)` +
+            (totalFailed ? ` · ${totalFailed} failed` : "") +
+            (truncated ? " · capped at 1,500 files" : "");
+          setTransferProgress(100, msgText);
           if (saveMsg) saveMsg.textContent = msgText;
-          showScanNotice(`<span><strong>${esc(msgText)}</strong></span>`, res.failedCount ? "warn" : "ok");
-          if (idx < piles.length - 1) {
-            idx += 1;
-            setTimeout(() => { if (backdrop.isConnected) renderStep(); }, 600);
+          showScanNotice(`<span><strong>${esc(msgText)}</strong></span>`, totalFailed ? "warn" : "ok");
+
+          if (idx < piles.length) {
+            setTimeout(() => { if (backdrop.isConnected) renderStep(); }, 900);
+          } else {
+            setTimeout(() => { if (backdrop.isConnected) closeModal(); }, 900);
           }
         } catch (err) {
           if (saveMsg) saveMsg.textContent = `Live import failed: ${err.message}`;
@@ -5977,6 +6353,35 @@ document.addEventListener("DOMContentLoaded", () => {
           if (myToken === stepToken && backdrop.isConnected) {
             syncExecuteBtnState();
           }
+        });
+      }
+
+      // Detect existing same-day Library event (e.g. 2016-10-06_angkor-wat) early!
+      const libEventsCache = state.folders.length
+        ? classifyLibraryEventFolders(state.folders, state.eventCuration.draftsByFolderId || {}).events
+        : [];
+      const sameDayMatches = findSameDayLibraryEvents(pile.key, libEventsCache);
+      const colAlertEl = document.getElementById("impCollisionAlert");
+      if (colAlertEl && sameDayMatches.length) {
+        const firstEv = sameDayMatches[0];
+        colAlertEl.className = "banner warn";
+        colAlertEl.style.cssText = "margin:0;padding:0.5rem 0.65rem;font-size:0.76rem;display:flex;flex-direction:column;gap:0.35rem;";
+        colAlertEl.innerHTML = `
+          <div><strong>⚠ Existing event on ${esc(pile.key)}:</strong> <code>${esc(firstEv.relPath)}</code> (${Number(firstEv.totalFiles || 0).toLocaleString()} files).</div>
+          <button type="button" class="icon-btn" id="btnOpenStudioCollision">Compare / Partial Import (0 templates)</button>`;
+        document.getElementById("btnOpenStudioCollision")?.addEventListener("click", () => {
+          openImportCollisionModal({
+            sourceName: activeSource,
+            pile,
+            rawFiles: loadedImages.length ? loadedImages : null,
+            existingEvents: sameDayMatches,
+            onResolved: () => {
+              piles.splice(idx, 1);
+              if (typeof onImported === "function") onImported(pile.key);
+              if (idx < piles.length) renderStep();
+              else closeModal();
+            },
+          });
         });
       }
 
@@ -6144,7 +6549,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function renderImportHelperInto(container) {
     container.innerHTML = `<p class="muted">Loading RAW import helper summary…</p>`;
-    const [impDoc, fcCfg, editCfg] = await Promise.all([
+    const [impDoc, fcCfg, editCfg, execKeys, foldersLoaded] = await Promise.all([
       state.importsDoc ? Promise.resolve(state.importsDoc) : catalog.fetchImportStats().catch(() => null),
       state.importView.fileCreateLoaded
         ? Promise.resolve(state.importView.fileCreateConfig)
@@ -6152,12 +6557,21 @@ document.addEventListener("DOMContentLoaded", () => {
       state.eventCuration.driveEditLoaded
         ? Promise.resolve(state.eventCuration.driveEditConfig)
         : catalog.fetchDriveEditConfig().catch(() => ({ enabled: false, mode: "service_account_edit" })),
+      state.importView.executedKeysLoaded
+        ? Promise.resolve(state.importView.executedKeys)
+        : catalog.fetchExecutedImportKeys().catch(() => []),
+      state.folders.length ? Promise.resolve(state.folders) : catalog.fetchFolders().catch(() => []),
     ]);
     state.importsDoc = impDoc;
     state.importView.fileCreateConfig = fcCfg;
     state.importView.fileCreateLoaded = true;
     state.eventCuration.driveEditConfig = editCfg;
     state.eventCuration.driveEditLoaded = true;
+    state.importView.executedKeys = Array.isArray(execKeys) ? execKeys : [];
+    state.importView.executedKeysLoaded = true;
+    if (!state.folders.length && Array.isArray(foldersLoaded) && foldersLoaded.length) {
+      state.folders = foldersLoaded;
+    }
 
     // Auto-check template pool on first load so "Import Now" is ready right away
     if (state.importView.templatePool === null && !state.importView.templatePoolLoading && functions) {
@@ -6219,13 +6633,18 @@ document.addEventListener("DOMContentLoaded", () => {
         : iv.granularity === "month"
         ? activeSrc?.monthPiles || []
         : activeSrc?.dayPiles || [];
-      const piles = filterAndSortImportPiles(rawPiles, {
+      const executedSet = new Set(Array.isArray(iv.executedKeys) ? iv.executedKeys : []);
+      const filteredPiles = filterAndSortImportPiles(rawPiles, {
         year: iv.year,
         status: iv.status,
         sortBy: iv.sortBy,
         dateQuality: iv.dateQuality || "dated",
         extFilter: iv.extFilter || "all",
       });
+      const piles =
+        iv.status === "unimported"
+          ? filteredPiles.filter((p) => !executedSet.has(p.key))
+          : filteredPiles;
 
       const totalNonFrozenFiles = nonFrozen.reduce((s, x) => s + Number(x.totalFiles || 0), 0);
       const totalNonFrozenImported = nonFrozen.reduce((s, x) => s + Number(x.importedCount || 0), 0);
@@ -6274,10 +6693,17 @@ document.addEventListener("DOMContentLoaded", () => {
         })
         .join("");
 
+      const libEventsForCollisions = state.folders.length
+        ? classifyLibraryEventFolders(state.folders, state.eventCuration.draftsByFolderId || {}).events
+        : [];
       const rows = piles
         .slice(0, 100)
         .map((p, idx) => {
           const proposed = suggestImportFolderName(p, "", "");
+          const dayHits = findSameDayLibraryEvents(p.key, libEventsForCollisions);
+          const dayBadge = dayHits.length
+            ? `<div><span class="badge warn" style="font-size:0.65rem;" title="Existing event on same date: ${esc(dayHits[0].relPath)}">⚠ exists: ${esc(dayHits[0].currentName)}</span></div>`
+            : "";
           const gmap =
             p.centerLat !== null && p.centerLng !== null
               ? `https://www.google.com/maps?q=${encodeURIComponent(`${p.centerLat},${p.centerLng}`)}`
@@ -6297,7 +6723,7 @@ document.addEventListener("DOMContentLoaded", () => {
               ? `<span class="badge info" style="font-size:0.65rem;" title="Date extracted from filename">filename date</span>`
               : "";
           return `<tr data-pile-idx="${idx}">
-            <td class="mono" style="white-space:nowrap;"><strong>${esc(p.key)}</strong><div>${dqBadge}</div></td>
+            <td class="mono" style="white-space:nowrap;"><strong>${esc(p.key)}</strong><div>${dqBadge}</div>${dayBadge}</td>
             <td><strong>${p.unimported.toLocaleString()}</strong></td>
             <td class="muted">${p.imported.toLocaleString()}</td>
             <td class="muted">${p.total.toLocaleString()}</td>
@@ -6310,8 +6736,9 @@ document.addEventListener("DOMContentLoaded", () => {
               <input type="text" class="mono import-target-input" data-pile-target="${idx}" value="${esc(proposed)}" style="width:100%;font-size:0.76rem;padding:0.25rem 0.45rem;" />
             </td>
             <td style="white-space:nowrap;">
+              ${dayHits.length ? `<button type="button" class="warn-btn icon-btn" data-compare-collision="${idx}" title="Compare same-day collision &amp; partial import into ${esc(dayHits[0].relPath)}">Compare</button>` : ""}
               <button type="button" class="secondary icon-btn" data-copy-import-name="${idx}" title="Copy proposed folder name">Copy</button>
-              ${p.parentId ? `<button type="button" class="secondary icon-btn" data-open-import-folder="${esc(p.parentId)}" title="Open sample folder in Library">Open</button>` : ""}
+              ${p.parentId ? `<button type="button" class="secondary icon-btn" data-open-import-folder="${esc(p.parentId)}" title="Open Import Studio">Open</button>` : ""}
             </td>
           </tr>`;
         })
@@ -6339,7 +6766,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <span class="muted" style="font-size:0.78rem;">
               ${
                 tp?.found
-                  ? `<code>library/${esc(tp.templateFolderName || "_template")}/</code> (${tp.availableCount}/${tp.totalSlots} with README.md)`
+                  ? `<code>library/${esc(tp.templateFolderName || "_template")}/</code> (${tp.availableCount}/${tp.totalSlots} with README.md${tp.sampleNames?.length ? ` · next: <strong>${esc(tp.sampleNames[0])}</strong>` : ""})`
                   : `Create 100 slots in <code>library/_template/event-001</code> via Google Apps Script`
               }
               · Edit Mode: <strong>${editOn ? "ON" : "OFF"}</strong>
@@ -6545,12 +6972,32 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
       container.querySelector("#btnOpenImportStudio")?.addEventListener("click", () => {
-        if (piles.length) openImportPileStudio(allModeActive ? "" : activeSrc.source, piles, 0);
+        if (piles.length) {
+          openImportPileStudio(allModeActive ? "" : activeSrc.source, piles.slice(), 0, {
+            onImported: () => drawImportView(),
+          });
+        }
+      });
+      container.querySelectorAll("[data-compare-collision]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rowIdx = Number(btn.dataset.compareCollision || 0);
+          const pile = piles[rowIdx];
+          if (!pile) return;
+          const dayHits = findSameDayLibraryEvents(pile.key, libEventsForCollisions);
+          openImportCollisionModal({
+            sourceName: allModeActive ? (pile.source || "") : activeSrc.source,
+            pile,
+            existingEvents: dayHits,
+            onResolved: () => drawImportView(),
+          });
+        });
       });
       container.querySelectorAll("[data-open-import-folder]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const rowIdx = Number(btn.closest("tr")?.dataset?.pileIdx || 0);
-          openImportPileStudio(allModeActive ? (piles[rowIdx]?.source || "") : activeSrc.source, piles, rowIdx);
+          openImportPileStudio(allModeActive ? (piles[rowIdx]?.source || "") : activeSrc.source, piles.slice(), rowIdx, {
+            onImported: () => drawImportView(),
+          });
         });
       });
     };

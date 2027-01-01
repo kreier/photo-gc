@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.13";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v46";
+export const APP_VERSION = "1.5.14";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v47";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2774,5 +2774,162 @@ export function parseRouteHash(hash = "") {
     systemSubTab: tab === "system" && VALID_SYSTEM_SUBTABS.has(sub) ? sub : null,
     filterYear: params.get("year") || "",
     filterParent: params.get("parent") || "",
+  };
+}
+
+// --- Same-Day Event & Filename Collision Detection for Partial Import (v1.5.14) ---
+
+function extractFilenameStem(name) {
+  const s = String(name || "").trim().toLowerCase();
+  const dot = s.lastIndexOf(".");
+  return dot > 0 ? s.slice(0, dot) : s;
+}
+
+/**
+ * Find any existing `library/YYYY/...` event folders whose date prefix or
+ * date range matches `dateKey` (`YYYY-MM-DD`).
+ */
+export function findSameDayLibraryEvents(dateKey, libraryEvents = []) {
+  const key = String(dateKey || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return [];
+  const matches = [];
+  for (const ev of libraryEvents || []) {
+    if (!ev || ev.isYearCollection) continue;
+    const ds = String(ev.dateStart || "").trim();
+    const de = String(ev.dateEnd || ds).trim();
+    const cur = String(ev.currentName || "");
+    const tgt = String(ev.targetFolderName || "");
+    if (cur.startsWith(key) || tgt.startsWith(key)) {
+      matches.push(ev);
+      continue;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ds) && /^\d{4}-\d{2}-\d{2}$/.test(de) && key >= ds && key <= de) {
+      matches.push(ev);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Compare incoming RAW files against existing canonical `library/` files from
+ * the same day by exact SHA-256 and case-insensitive filename stem (catching
+ * re-encoded JPEGs, GPS-stripped copies, and HEIC vs JPG format pairs).
+ */
+export function classifyImportCollisions(rawFiles = [], existingLibFiles = []) {
+  const libBySha = new Map();
+  const libByName = new Map();
+  const libByStem = new Map();
+
+  for (const lf of existingLibFiles || []) {
+    if (!lf) continue;
+    const sha = String(lf.sha256 || "").trim().toLowerCase();
+    if (sha && !libBySha.has(sha)) libBySha.set(sha, lf);
+    const lowName = String(lf.name || "").trim().toLowerCase();
+    if (lowName && !libByName.has(lowName)) libByName.set(lowName, lf);
+    const stem = extractFilenameStem(lf.name || "");
+    if (stem && !libByStem.has(stem)) libByStem.set(stem, lf);
+  }
+
+  const exactDupes = [];
+  const collisions = [];
+  const trulyNew = [];
+  let upgradeCount = 0;
+  let keepLibraryCount = 0;
+  let reviewCount = 0;
+  let rawHasGpsOnlyCount = 0;
+  let higherResCount = 0;
+  let formatDiffCount = 0;
+
+  for (const rf of rawFiles || []) {
+    if (!rf) continue;
+    const sha = String(rf.sha256 || "").trim().toLowerCase();
+    const lowName = String(rf.name || "").trim().toLowerCase();
+    const stem = extractFilenameStem(rf.name || "");
+
+    const shaMatch = sha ? libBySha.get(sha) : null;
+    if (shaMatch) {
+      exactDupes.push({ raw: rf, lib: shaMatch, matchType: "sha256" });
+      continue;
+    }
+
+    const nameMatch = libByName.get(lowName) || (stem ? libByStem.get(stem) : null);
+    if (!nameMatch) {
+      trulyNew.push(rf);
+      continue;
+    }
+
+    const rawExt = String(rf.ext || (lowName.includes(".") ? lowName.split(".").pop() : "")).toLowerCase();
+    const libNameLow = String(nameMatch.name || "").toLowerCase();
+    const libExt = String(nameMatch.ext || (libNameLow.includes(".") ? libNameLow.split(".").pop() : "")).toLowerCase();
+    const formatDiff = Boolean(rawExt && libExt && rawExt !== libExt);
+    if (formatDiff) formatDiffCount += 1;
+
+    const rawPx = Number(rf.width || 0) * Number(rf.height || 0);
+    const libPx = Number(nameMatch.width || 0) * Number(nameMatch.height || 0);
+    const rawBytes = Number(rf.sizeBytes || 0);
+    const libBytes = Number(nameMatch.sizeBytes || 0);
+    const rawGps = Boolean(rf.hasGps);
+    const libGps = Boolean(nameMatch.hasGps);
+    const gpsUpgrade = rawGps && !libGps;
+    const resUpgrade = rawPx > 0 && libPx > 0 && rawPx > libPx;
+    const resDowngrade = rawPx > 0 && libPx > 0 && rawPx < libPx;
+
+    if (gpsUpgrade) rawHasGpsOnlyCount += 1;
+    if (resUpgrade) higherResCount += 1;
+
+    const reasons = [];
+    if (gpsUpgrade) reasons.push("RAW has GPS");
+    if (libGps && !rawGps) reasons.push("Library has GPS");
+    if (resUpgrade) reasons.push("higher res");
+    if (resDowngrade) reasons.push("lower res");
+    if (formatDiff) reasons.push(`${rawExt.toUpperCase()} vs ${libExt.toUpperCase()}`);
+    if (rawBytes > libBytes * 1.05) reasons.push(`+${Math.round(((rawBytes - libBytes) / Math.max(1, libBytes)) * 100)}% size`);
+    else if (libBytes > rawBytes * 1.05) reasons.push(`-${Math.round(((libBytes - rawBytes) / Math.max(1, libBytes)) * 100)}% size`);
+
+    let recommendation = "review";
+    if (resUpgrade || (gpsUpgrade && !resDowngrade && rawBytes >= libBytes * 0.9)) {
+      recommendation = "upgrade_raw";
+      upgradeCount += 1;
+    } else if (!gpsUpgrade && rawBytes > libBytes * 1.05 && !resDowngrade) {
+      recommendation = "upgrade_raw";
+      upgradeCount += 1;
+    } else if (resDowngrade || (!gpsUpgrade && libBytes >= rawBytes)) {
+      recommendation = "keep_library";
+      keepLibraryCount += 1;
+    } else {
+      reviewCount += 1;
+    }
+
+    collisions.push({
+      raw: rf,
+      lib: nameMatch,
+      matchType: libByName.has(lowName) ? "filename" : "stem",
+      formatDiff,
+      rawExt,
+      libExt,
+      gpsUpgrade,
+      resUpgrade,
+      resDowngrade,
+      recommendation,
+      reasons,
+    });
+  }
+
+  return {
+    exactDupes,
+    collisions,
+    trulyNew,
+    summary: {
+      total: (rawFiles || []).length,
+      exactCount: exactDupes.length,
+      collisionCount: collisions.length,
+      upgradeCount,
+      keepLibraryCount,
+      reviewCount,
+      newCount: trulyNew.length,
+      rawHasGpsOnlyCount,
+      higherResCount,
+      formatDiffCount,
+    },
   };
 }

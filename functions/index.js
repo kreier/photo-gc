@@ -4016,10 +4016,18 @@ exports.consumeTemplateAndImport = onCall(
 
       // 1. Move & rename the chosen template slot folder into `library/YYYY/<targetFolderName>`.
       const slot = pool.readySlots[0];
+      const slotBefore = await drive.files.get({
+        fileId: slot.id,
+        fields: "id,name,parents",
+        supportsAllDrives: true,
+      });
+      const parentsToRemove = Array.isArray(slotBefore?.data?.parents) && slotBefore.data.parents.length
+        ? slotBefore.data.parents.filter((p) => p !== yearFolderId).join(",")
+        : pool.templateFolderId;
       await drive.files.update({
         fileId: slot.id,
         addParents: yearFolderId,
-        removeParents: pool.templateFolderId,
+        removeParents: parentsToRemove || undefined,
         requestBody: { name: targetFolderName },
         fields: "id,name,parents",
         supportsAllDrives: true,
@@ -4215,6 +4223,155 @@ exports.consumeTemplateAndImport = onCall(
       if (err instanceof HttpsError) throw err;
       logger.error("consumeTemplateAndImport failed", { year, targetFolderName, error: err && err.message });
       throw new HttpsError("failed-precondition", formatDriveEditError(err, "Template import"));
+    }
+  }
+);
+
+/**
+ * Chunked file mover for Import Studio live progress (moves up to 100 files per call
+ * into an already-prepared canonical event folder, updating Firestore pointers and
+ * incrementing `folders/{eventFolderId}` file counts).
+ */
+exports.moveFilesToEventFolder = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 180,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    await assertDriveEditEnabled();
+
+    const data = request.data || {};
+    const eventFolderId = String(data.eventFolderId || "").trim();
+    const eventRelPath = String(data.eventRelPath || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!DRIVE_ID_RE.test(eventFolderId)) {
+      throw new HttpsError("invalid-argument", "Valid eventFolderId is required.");
+    }
+    if (!eventRelPath || !eventRelPath.startsWith("library/")) {
+      throw new HttpsError("invalid-argument", "eventRelPath must start with library/.");
+    }
+
+    const rawFileIds = Array.isArray(data.driveFileIds) ? data.driveFileIds : [];
+    const driveFileIds = Array.from(
+      new Set(
+        rawFileIds
+          .map((id) => String(id || "").trim())
+          .filter((id) => DRIVE_ID_RE.test(id))
+      )
+    );
+    if (!driveFileIds.length) {
+      return { status: "completed", movedCount: 0, failedCount: 0, failedFiles: [] };
+    }
+    if (driveFileIds.length > 100) {
+      throw new HttpsError("invalid-argument", "Maximum 100 files per move chunk.");
+    }
+
+    const planId = String(data.planId || "").trim();
+    try {
+      const drive = await getDriveWriteClient();
+      const movedFiles = [];
+      const failedFiles = [];
+      const MOVE_CONCURRENCY = 6;
+      for (let i = 0; i < driveFileIds.length; i += MOVE_CONCURRENCY) {
+        const wave = driveFileIds.slice(i, i + MOVE_CONCURRENCY);
+        await Promise.all(
+          wave.map(async (fid) => {
+            try {
+              const fMeta = await drive.files.get({
+                fileId: fid,
+                fields: "id,name,parents,trashed",
+                supportsAllDrives: true,
+              });
+              const fd = fMeta && fMeta.data ? fMeta.data : {};
+              if (fd.trashed) {
+                failedFiles.push({ driveFileId: fid, error: "File is in Trash" });
+                return;
+              }
+              const oldParents = Array.isArray(fd.parents)
+                ? fd.parents.filter((p) => p !== eventFolderId)
+                : [];
+              if (oldParents.length || !(Array.isArray(fd.parents) && fd.parents.includes(eventFolderId))) {
+                await drive.files.update({
+                  fileId: fid,
+                  addParents: eventFolderId,
+                  removeParents: oldParents.length ? oldParents.join(",") : undefined,
+                  fields: "id,parents",
+                  supportsAllDrives: true,
+                });
+              }
+              movedFiles.push({
+                driveFileId: fid,
+                name: String(fd.name || fid),
+                previousParentId: oldParents[0] || "",
+              });
+            } catch (err) {
+              failedFiles.push({
+                driveFileId: fid,
+                error: err && err.message ? err.message.slice(0, 180) : String(err),
+              });
+            }
+          })
+        );
+      }
+
+      const now = new Date().toISOString();
+      const ops = [];
+      for (const mf of movedFiles) {
+        ops.push({
+          path: `files/${mf.driveFileId}`,
+          data: {
+            parentId: eventFolderId,
+            relPath: `${eventRelPath}/${mf.name}`,
+            rootRole: "canonical",
+            state: "present",
+            previousParentId: mf.previousParentId || null,
+            lastSeenAt: now,
+          },
+          merge: true,
+        });
+      }
+      if (ops.length) {
+        await commitBatchedWrites(ops);
+      }
+      if (movedFiles.length > 0) {
+        await db
+          .collection("folders")
+          .doc(eventFolderId)
+          .set(
+            {
+              directFileCount: admin.firestore.FieldValue.increment(movedFiles.length),
+              totalFileCount: admin.firestore.FieldValue.increment(movedFiles.length),
+              lastSeenAt: now,
+            },
+            { merge: true }
+          );
+        if (planId) {
+          await db
+            .collection("events")
+            .doc(planId)
+            .set(
+              {
+                movedCount: admin.firestore.FieldValue.increment(movedFiles.length),
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+        }
+      }
+
+      return {
+        status: "completed",
+        movedCount: movedFiles.length,
+        failedCount: failedFiles.length,
+        failedFiles: failedFiles.slice(0, 10),
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
+      logger.error("moveFilesToEventFolder failed", { eventFolderId, error: err && err.message });
+      throw new HttpsError("failed-precondition", formatDriveEditError(err, "File move chunk"));
     }
   }
 );

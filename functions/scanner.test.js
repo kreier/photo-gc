@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v46");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v47");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1324,4 +1324,43 @@ test("v1.5.13: duplicate thumb sharing, subfolder README audit, route hash, merg
     {}
   );
   assert.equal(tplRes.kind, "excluded");
+});
+
+test("v1.5.14: findSameDayLibraryEvents and classifyImportCollisions (GPS/size/res/stem)", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  const hits = mod.findSameDayLibraryEvents("2016-10-06", [
+    { folderId: "e1", currentName: "2016-10-06_angkor-wat", dateStart: "2016-10-06", dateEnd: "2016-10-06", isYearCollection: false },
+    { folderId: "e2", currentName: "2016-10-01_to_10-08_trip", dateStart: "2016-10-01", dateEnd: "2016-10-08", isYearCollection: false },
+    { folderId: "e3", currentName: "2016-00-00_misc", dateStart: "2016-00-00", isYearCollection: true },
+  ]);
+  assert.equal(hits.length, 2);
+
+  const report = mod.classifyImportCollisions(
+    [
+      { driveFileId: "r_exact", name: "IMG_1.JPG", sha256: "aaa", sizeBytes: 1000, width: 3264, height: 2448, hasGps: false },
+      { driveFileId: "r_gps", name: "IMG_2.JPG", sha256: "bbb", sizeBytes: 1562, width: 3264, height: 2448, hasGps: true },
+      { driveFileId: "r_heic", name: "IMG_3.HEIC", sha256: "ccc", sizeBytes: 2200, width: 4032, height: 3024, hasGps: true },
+      { driveFileId: "r_keep", name: "IMG_4.JPG", sha256: "ddd", sizeBytes: 1000, width: 1600, height: 1200, hasGps: false },
+      { driveFileId: "r_new", name: "IMG_5.JPG", sha256: "eee", sizeBytes: 3500, width: 3264, height: 2448, hasGps: true },
+    ],
+    [
+      { driveFileId: "l1", name: "IMG_1.jpg", sha256: "aaa", sizeBytes: 1000, width: 3264, height: 2448, hasGps: false },
+      { driveFileId: "l2", name: "IMG_2.jpg", sha256: "xxx", sizeBytes: 1289, width: 3264, height: 2448, hasGps: false },
+      { driveFileId: "l3", name: "IMG_3.jpg", sha256: "yyy", sizeBytes: 1800, width: 3264, height: 2448, hasGps: false },
+      { driveFileId: "l4", name: "IMG_4.jpg", sha256: "zzz", sizeBytes: 2000, width: 3264, height: 2448, hasGps: false },
+    ]
+  );
+  assert.equal(report.summary.exactCount, 1);
+  assert.equal(report.summary.newCount, 1);
+  assert.equal(report.summary.collisionCount, 3);
+  assert.equal(report.summary.rawHasGpsOnlyCount, 2);
+  assert.equal(report.summary.higherResCount, 1);
+  assert.equal(report.summary.formatDiffCount, 1);
+  assert.equal(report.summary.upgradeCount, 2);
+  assert.equal(report.summary.keepLibraryCount, 1);
 });

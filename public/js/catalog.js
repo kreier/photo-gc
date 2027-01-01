@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.13";
+} from "./curation.js?v=1.5.14";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -468,6 +468,38 @@ export class CatalogClient {
     return { id: String(planId), ...doc };
   }
 
+  async fetchLibraryFilesForDate(dateKey, year = "", { maxFiles = 2000, pageSize = 300 } = {}) {
+    const key = String(dateKey || "").trim();
+    const yNum = /^\d{4}$/.test(String(year || "")) ? Number(year) : /^\d{4}/.test(key) ? Number(key.slice(0, 4)) : null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || yNum === null) return [];
+    const results = [];
+    let cur = null;
+    while (results.length < maxFiles) {
+      let q = this.db
+        .collection("files")
+        .where("year", "==", yNum)
+        .where("takenAt", ">=", key)
+        .where("takenAt", "<=", `${key}\uf8ff`)
+        .orderBy("takenAt", "desc")
+        .limit(pageSize);
+      if (cur) q = q.startAfter(cur);
+      const snap = await q.get();
+      this._recordReads(snap.size);
+      if (snap.empty) break;
+      for (const d of snap.docs) {
+        const data = d.data() || {};
+        if (data.state !== "present") continue;
+        const rp = String(data.relPath || "").toLowerCase();
+        if (data.rootRole === "canonical" || rp.startsWith("library/")) {
+          results.push({ id: d.id, ...data });
+        }
+      }
+      if (snap.size < pageSize) break;
+      cur = snap.docs[snap.docs.length - 1];
+    }
+    return results;
+  }
+
   async fetchImportPileAll({
     source = "",
     dateKey = "",
@@ -744,6 +776,40 @@ export class CatalogClient {
       meta,
     });
     return res && res.data ? res.data : {};
+  }
+
+  async moveFilesToEventFolder({
+    eventFolderId,
+    eventRelPath,
+    driveFileIds = [],
+    planId = "",
+  } = {}) {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("moveFilesToEventFolder", { timeout: 180000 });
+    const res = await fn({ eventFolderId, eventRelPath, driveFileIds, planId });
+    return res && res.data ? res.data : {};
+  }
+
+  async fetchExecutedImportKeys() {
+    const snap = await this.db
+      .collection("events")
+      .where("status", "==", "executed")
+      .limit(500)
+      .get();
+    this._recordReads(snap.size);
+    const keys = new Set();
+    for (const d of snap.docs) {
+      const data = d.data() || {};
+      const dk = String(data.dateKey || data.date_start || "").trim();
+      const src = String(data.source || "").trim().toLowerCase();
+      if (dk) {
+        keys.add(dk);
+        if (src && src !== "all") keys.add(`${src}::${dk}`);
+      }
+    }
+    return Array.from(keys);
   }
 
   async fetchImportPileFileIds({
