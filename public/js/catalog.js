@@ -468,6 +468,158 @@ export class CatalogClient {
     return { id: String(planId), ...doc };
   }
 
+  async fetchImportPileAll({
+    source = "",
+    dateKey = "",
+    year = "",
+    maxFiles = 1500,
+    pageSize = 200,
+    onBatch = null,
+    shouldCancel = null,
+  } = {}) {
+    const srcLower = String(source || "").toLowerCase();
+    const prefix = srcLower && srcLower !== "(root)" ? `raw/${srcLower}/` : "raw/";
+    const key = String(dateKey || "").trim();
+    const yNum = /^\d{4}$/.test(String(year || "")) ? Number(year) : null;
+    const isExactDay = /^\d{4}-\d{2}-\d{2}$/.test(key);
+    const isExactMonth = /^\d{4}-\d{2}$/.test(key);
+    const videoRe = /\.(mp4|mov|m4v|3gp|avi|mkv|webm)$/i;
+
+    const allFiles = [];
+    const images = [];
+    const gpsFiles = [];
+    const seen = new Set();
+    let scanned = 0;
+    let cur = null;
+    let done = false;
+
+    const matchesDateKey = (doc) => {
+      if (!key) return true;
+      const taken = String(doc.manual?.takenAt || doc.takenAt || "");
+      if (taken.startsWith(key)) return true;
+      const fn = String(doc.name || "");
+      const m = fn.match(/(?:^|[^0-9])(19\d{2}|20\d{2})[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+      if (m) {
+        const dStr = `${m[1]}-${m[2]}-${m[3]}`;
+        if (dStr.startsWith(key)) return true;
+      }
+      return false;
+    };
+
+    const runQueryPass = async ({ useRange }) => {
+      cur = null;
+      let passDone = false;
+      while (allFiles.length < maxFiles && !passDone) {
+        if (shouldCancel && shouldCancel()) {
+          passDone = true;
+          break;
+        }
+        let query = this.db.collection("files");
+        if (useRange && yNum !== null && (isExactDay || isExactMonth)) {
+          query = query
+            .where("year", "==", yNum)
+            .where("takenAt", ">=", key)
+            .where("takenAt", "<=", `${key}\uf8ff`);
+        } else if (yNum !== null) {
+          query = query.where("year", "==", yNum);
+        } else {
+          query = query.where("rootRole", "==", "staging");
+        }
+        query = query.orderBy("takenAt", "desc").limit(pageSize);
+        if (cur) query = query.startAfter(cur);
+
+        const snap = await query.get();
+        this._recordReads(snap.size);
+        scanned += snap.size;
+        if (snap.empty) {
+          passDone = true;
+          break;
+        }
+
+        const newImages = [];
+        const newGps = [];
+        for (const dSnap of snap.docs) {
+          const d = { id: dSnap.id, ...dSnap.data() };
+          if (d.state !== "present") continue;
+          const rp = String(d.relPath || "").toLowerCase();
+          if (!rp.startsWith(prefix)) continue;
+          if (!useRange && !matchesDateKey(d)) continue;
+          const fid = String(d.driveFileId || dSnap.id);
+          if (seen.has(fid)) continue;
+          seen.add(fid);
+          allFiles.push(d);
+
+          const mime = String(d.mimeType || "");
+          const isImg =
+            mime.startsWith("image/") ||
+            (!mime.startsWith("video/") && !videoRe.test(String(d.name || "")));
+          if (isImg) {
+            images.push(d);
+            newImages.push(d);
+          }
+          if (
+            d.hasGps &&
+            d.gps &&
+            Number.isFinite(Number(d.gps.lat)) &&
+            Number.isFinite(Number(d.gps.lng))
+          ) {
+            gpsFiles.push(d);
+            newGps.push(d);
+          }
+        }
+
+        if (snap.size < pageSize) passDone = true;
+        else cur = snap.docs[snap.docs.length - 1];
+
+        if (onBatch) {
+          onBatch({
+            allFiles,
+            images,
+            gpsFiles,
+            newImages,
+            newGps,
+            scannedCount: scanned,
+            done: passDone && !(!useRange),
+          });
+        }
+        // Prevent unbounded scans on huge fallback years when nothing is matching
+        if (!useRange && scanned >= 6000) {
+          passDone = true;
+          break;
+        }
+      }
+    };
+
+    // Fast path: exact Firestore range query on `(year, takenAt)` — reads ONLY that day's docs!
+    if (yNum !== null && (isExactDay || isExactMonth)) {
+      try {
+        await runQueryPass({ useRange: true });
+      } catch (_err) {
+        // Fallback cleanly if older data/index fails
+        await runQueryPass({ useRange: false });
+      }
+      // If range query returned 0 (e.g., filename-dated photos whose takenAt is upload date),
+      // fall back to scanning `year` briefly so filename-dated piles still show up.
+      if (allFiles.length === 0) {
+        await runQueryPass({ useRange: false });
+      }
+    } else {
+      await runQueryPass({ useRange: false });
+    }
+
+    done = true;
+    return {
+      allFiles,
+      images,
+      gpsFiles,
+      totalCount: allFiles.length,
+      imageCount: images.length,
+      gpsCount: gpsFiles.length,
+      scannedCount: scanned,
+      done,
+    };
+  }
+
   async fetchImportPilePreview({
     source = "",
     dateKey = "",
@@ -860,16 +1012,30 @@ export class CatalogClient {
     return res && res.data ? res.data : {};
   }
 
-  async fetchFolderPreviewAndGps(folderId, { maxFiles = 40, maxPreview = 5 } = {}) {
-    if (!folderId) return { previewFiles: [], gpsFiles: [], totalFetched: 0 };
-    const snap = await this.db
-      .collection("files")
-      .where("parentId", "==", String(folderId))
-      .orderBy("takenAt", "desc")
-      .limit(maxFiles)
-      .get();
-    this._recordReads(snap.size);
-    const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  async fetchFolderPreviewAndGps(folderId, { maxFiles = 500, maxPreview = 10, maxGps = 500 } = {}) {
+    if (!folderId) {
+      return { previewFiles: [], gpsFiles: [], totalFetched: 0, totalImages: 0, totalGps: 0 };
+    }
+    const docs = [];
+    let cur = null;
+    const pageSize = Math.min(250, Math.max(50, maxFiles));
+    while (docs.length < maxFiles) {
+      let query = this.db
+        .collection("files")
+        .where("parentId", "==", String(folderId))
+        .orderBy("takenAt", "desc")
+        .limit(Math.min(pageSize, maxFiles - docs.length));
+      if (cur) query = query.startAfter(cur);
+      const snap = await query.get();
+      this._recordReads(snap.size);
+      if (snap.empty) break;
+      for (const d of snap.docs) {
+        docs.push({ id: d.id, ...d.data() });
+      }
+      if (snap.size < pageSize) break;
+      cur = snap.docs[snap.docs.length - 1];
+    }
+
     const images = docs.filter((f) => String(f.mimeType || "").startsWith("image/"));
     // Prefer photos that already have ready thumbnails for instant visual preview
     const sortedPreview = images.slice().sort((a, b) => {
@@ -879,16 +1045,21 @@ export class CatalogClient {
       return String(b.takenAt || "").localeCompare(String(a.takenAt || ""));
     });
     const previewFiles = sortedPreview.slice(0, maxPreview);
-    const gpsFiles = docs
-      .filter(
-        (f) =>
-          f.hasGps &&
-          f.gps &&
-          Number.isFinite(Number(f.gps.lat)) &&
-          Number.isFinite(Number(f.gps.lng))
-      )
-      .slice(0, 5);
-    return { previewFiles, gpsFiles, totalFetched: docs.length };
+    const allGps = docs.filter(
+      (f) =>
+        f.hasGps &&
+        f.gps &&
+        Number.isFinite(Number(f.gps.lat)) &&
+        Number.isFinite(Number(f.gps.lng))
+    );
+    const gpsFiles = allGps.slice(0, maxGps);
+    return {
+      previewFiles,
+      gpsFiles,
+      totalFetched: docs.length,
+      totalImages: images.length,
+      totalGps: allGps.length,
+    };
   }
 
   async fetchStackMembers(stackId) {

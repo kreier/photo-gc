@@ -585,7 +585,7 @@ document.addEventListener("DOMContentLoaded", () => {
     placeholder.replaceWith(img);
   }
 
-  function hydrateThumbPlaceholders(rootEl, { autoGenerate = false, fileList = null } = {}) {
+  function hydrateThumbPlaceholders(rootEl, { autoGenerate = false, fileList = null, shouldStop = null } = {}) {
     const sourceItems = Array.isArray(fileList) ? fileList : state.files.items;
     const fileById = new Map(sourceItems.map((f) => [String(f.driveFileId || f.id), f]));
     const pendingJobs = [];
@@ -622,6 +622,10 @@ document.addEventListener("DOMContentLoaded", () => {
       let active = 0;
       const runNext = async () => {
         while (pendingJobs.length) {
+          if (shouldStop && shouldStop()) {
+            pendingJobs.length = 0;
+            break;
+          }
           const job = pendingJobs.shift();
           const targets = (placeholdersByDedupe.get(job.dedupeKey) || []).filter((el) => el.isConnected);
           if (!targets.length) continue;
@@ -3025,10 +3029,10 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
-      // Load up to 10 preview photos + existing geotagged photos from Firestore
+      // Load up to 10 preview photos (auto-generating missing WebPs) + ALL GPS pins (up to 500)
       catalog
-        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 50, maxPreview: 10 })
-        .then(({ previewFiles, gpsFiles }) => {
+        .fetchFolderPreviewAndGps(entry.folderId, { maxFiles: 500, maxPreview: 10, maxGps: 500 })
+        .then(({ previewFiles, gpsFiles, totalFetched, totalGps }) => {
           if (stepToken !== geoStepToken) return;
           const strip = document.getElementById("gtPreviewStrip");
           if (strip) {
@@ -3036,34 +3040,45 @@ document.addEventListener("DOMContentLoaded", () => {
               ? previewFiles
                   .map((f) => {
                     const fid = f.driveFileId || f.id;
+                    const extLabel = esc((f.ext || "img").toUpperCase());
+                    const shaAttr = f.sha256 ? ` data-thumb-sha="${esc(String(f.sha256).toLowerCase())}"` : "";
                     const ph =
                       f.thumbStatus === "ready" && f.thumbPath
-                        ? `<span data-thumb-path="${esc(f.thumbPath)}">…</span>`
-                        : `<span class="mono muted" style="font-size:0.65rem;">${esc((f.ext || "img").toUpperCase())}</span>`;
+                        ? `<span data-thumb-path="${esc(f.thumbPath)}" data-thumb-for="${esc(fid)}"${shaAttr}>${extLabel}</span>`
+                        : `<span class="mono muted" style="font-size:0.65rem;" data-thumb-for="${esc(fid)}"${shaAttr}>${extLabel}</span>`;
                     return `<button type="button" class="rm-preview-tile" data-gt-open-file="${esc(fid)}" title="${esc(f.name || fid)}">${ph}</button>`;
                   })
                   .join("")
               : `<div class="muted" style="font-size:0.74rem;padding:0.35rem 0;">No indexed images yet.</div>`;
-            hydrateThumbPlaceholders(strip);
+            hydrateThumbPlaceholders(strip, { autoGenerate: true, fileList: previewFiles });
             strip.querySelectorAll("[data-gt-open-file]").forEach((btn) => {
-              btn.addEventListener("click", () => lightbox.open(previewFiles, previewFiles.findIndex((x) => (x.driveFileId || x.id) === btn.dataset.gtOpenFile)));
+              btn.addEventListener("click", () => lightbox.open(previewFiles, btn.dataset.gtOpenFile));
             });
           }
           activeGpsPoints = gpsFiles.map((f) => ({ name: f.name || f.id, lat: Number(f.gps.lat), lng: Number(f.gps.lng) }));
           if (gpsBadge) {
-            gpsBadge.className = activeGpsPoints.length ? "badge ok" : "badge muted";
-            gpsBadge.textContent = activeGpsPoints.length ? `${activeGpsPoints.length} geotagged photo(s)` : "No EXIF GPS";
+            const tot = Number(totalFetched || 0);
+            const gCnt = Number(totalGps ?? activeGpsPoints.length);
+            const pct = tot ? Math.round((gCnt / tot) * 100) : 0;
+            gpsBadge.className = gCnt ? "badge ok" : "badge muted";
+            gpsBadge.textContent = gCnt
+              ? `${gCnt} / ${tot} with GPS (${pct}%)`
+              : `0 / ${tot} with GPS`;
           }
           if (centroidBtn) centroidBtn.disabled = !activeGpsPoints.length;
           if (geoMap && typeof L !== "undefined" && activeGpsPoints.length) {
+            const useCluster = activeGpsPoints.length > 120 && typeof L.markerClusterGroup === "function";
+            const layerGroup = useCluster ? L.markerClusterGroup({ maxClusterRadius: 42 }) : geoMap;
             const b = [];
             for (const p of activeGpsPoints) {
-              const cm = L.circleMarker([p.lat, p.lng], { radius: 7, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.75 }).addTo(geoMap);
+              const cm = L.circleMarker([p.lat, p.lng], { radius: 6, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.78 });
               cm.bindTooltip(esc(p.name));
               cm.on("click", () => setPin(p.lat, p.lng, 14));
+              layerGroup.addLayer ? layerGroup.addLayer(cm) : cm.addTo(geoMap);
               photoMarkers.push(cm);
               b.push([p.lat, p.lng]);
             }
+            if (useCluster) layerGroup.addTo(geoMap);
             if (!selectedAnchor) {
               if (b.length === 1) geoMap.setView(b[0], 13);
               else geoMap.fitBounds(b, { padding: [36, 36], maxZoom: 14 });
@@ -5404,7 +5419,16 @@ document.addEventListener("DOMContentLoaded", () => {
     let idx = Math.max(0, Math.min(startIndex, piles.length - 1));
     let impMap = null;
     let impPin = null;
+    let impGpsLayer = null;
     let stepToken = 0;
+    let savedSplitPct = 52;
+    let savedThumbSize = 132;
+    try {
+      const sp = Number(localStorage.getItem("photo-gc-imp-split"));
+      if (Number.isFinite(sp) && sp >= 25 && sp <= 75) savedSplitPct = sp;
+      const ts = Number(localStorage.getItem("photo-gc-imp-thumb-size"));
+      if (Number.isFinite(ts) && ts >= 76 && ts <= 260) savedThumbSize = ts;
+    } catch (_e) {}
 
     const backdrop = document.createElement("div");
     backdrop.className = "ev-modal-backdrop";
@@ -5417,6 +5441,7 @@ document.addEventListener("DOMContentLoaded", () => {
         try { impMap.remove(); } catch (_e) {}
         impMap = null;
         impPin = null;
+        impGpsLayer = null;
       }
     };
     const closeModal = () => {
@@ -5473,7 +5498,7 @@ document.addEventListener("DOMContentLoaded", () => {
         : "";
 
       backdrop.innerHTML = `
-        <div class="ev-modal geo-studio-modal">
+        <div class="ev-modal geo-studio-modal imp-studio-modal">
           <div class="ev-modal-header">
             <div style="display:flex;align-items:center;gap:0.6rem;min-width:0;flex-wrap:wrap;">
               <strong style="font-size:0.98rem;">Import Studio</strong>
@@ -5481,11 +5506,23 @@ document.addEventListener("DOMContentLoaded", () => {
               <span class="mono muted" style="font-size:0.8rem;">${esc(activeSourceDisplay)} · ${esc(pile.key)}</span>
               <span class="badge warn">${Number(pile.unimported || 0).toLocaleString()} unimported</span>
             </div>
-            <button id="impClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+            <div class="imp-split-controls">
+              <label title="Adjust Images vs Map width (16:9 widescreen)">
+                <span>Images / Map</span>
+                <input id="impSplitSlider" type="range" min="25" max="75" step="1" value="${savedSplitPct}" />
+                <span id="impSplitLabel" class="mono">${savedSplitPct}%</span>
+              </label>
+              <label title="Adjust thumbnail tile size">
+                <span>Size</span>
+                <input id="impThumbSlider" type="range" min="76" max="260" step="4" value="${savedThumbSize}" />
+                <span id="impThumbLabel" class="mono">${savedThumbSize}px</span>
+              </label>
+              <button id="impClose" type="button" class="secondary icon-btn">Close (Esc)</button>
+            </div>
           </div>
-          <div class="ev-modal-body" style="padding:0.85rem;">
-            <div class="geo-studio-grid">
-              <div style="display:flex;flex-direction:column;gap:0.65rem;min-width:0;">
+          <div class="ev-modal-body imp-studio-body">
+            <div id="impStudioGrid" class="imp-studio-grid" style="--imp-img-fr:${savedSplitPct}fr;--imp-map-fr:${100 - savedSplitPct}fr;--imp-thumb-px:${savedThumbSize}px;">
+              <div class="imp-meta-col">
                 <div class="panel" style="margin:0;padding:0.65rem;">
                   <div class="chip-row">${extBadges}${clueBadges}</div>
                   <div class="muted" style="font-size:0.76rem;margin-top:0.3rem;">
@@ -5549,29 +5586,31 @@ document.addEventListener("DOMContentLoaded", () => {
                 <div id="impSaveMsg" class="muted" style="font-size:0.78rem;"></div>
               </div>
 
-              <div style="display:flex;flex-direction:column;gap:0.65rem;min-width:0;">
-                <div>
-                  <div class="section-heading" style="margin-bottom:0.3rem;">
-                    <span>Pile Preview (up to 8 photos)</span>
-                    <span id="impPreviewMeta" class="muted" style="font-size:0.76rem;">Scanning ${esc(activeSourceDisplay)}…</span>
+              <div class="imp-photos-col">
+                <div class="imp-pane-head">
+                  <span style="font-weight:600;font-size:0.82rem;">Photos</span>
+                  <div class="chip-row" style="align-items:center;">
+                    <span id="impPreviewMeta" class="badge muted">Loading ${esc(activeSourceDisplay)}…</span>
+                    <button id="impToggleAutoThumb" type="button" class="secondary icon-btn" style="padding:0.12rem 0.45rem;font-size:0.7rem;" title="Pause or resume background WebP thumbnail generation">Pause thumbs</button>
                   </div>
-                  <div id="impPreviewStrip" class="rm-preview-strip" style="grid-template-columns:repeat(auto-fill, minmax(110px, 1fr));"></div>
                 </div>
-
-                <div>
-                  <div class="section-heading" style="margin-bottom:0.3rem;">
-                    <span>Location Map (click map to pin &amp; suggest folder name)</span>
-                    <span id="impGpsSpread" class="badge muted">Loading GPS…</span>
-                  </div>
-                  <div id="impMapBox" class="geo-studio-map" style="height:min(50vh, 460px);"></div>
+                <div id="impPreviewStrip" class="imp-photo-grid">
+                  <div class="muted" style="font-size:0.78rem;padding:0.75rem;grid-column:1 / -1;">Fetching photo list from Firestore…</div>
                 </div>
+              </div>
 
+              <div class="imp-map-col">
+                <div class="imp-pane-head">
+                  <span style="font-weight:600;font-size:0.82rem;">Location Map</span>
+                  <span id="impGpsSpread" class="badge muted">Loading GPS…</span>
+                </div>
+                <div id="impMapBox" class="geo-studio-map imp-map-box"></div>
                 ${
                   state.eventCuration.driveEditConfig?.enabled && state.importView.templatePool?.availableCount > 0
-                    ? `<div class="banner ok" style="margin:0;font-size:0.78rem;">Ready to execute live! <strong>${state.importView.templatePool.availableCount}</strong> template slot(s) in <code>library/${esc(state.importView.templatePool.templateFolderName || "_template")}/</code> · Drive Edit Mode is <strong>ON</strong>. Clicking <strong>Import Now</strong> moves 1 template folder, overwrites its <code>README.md</code>, and moves this day's files into <code>library/</code>.</div>`
+                    ? `<div class="banner ok" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">Ready! <strong>${state.importView.templatePool.availableCount}</strong> template(s) in <code>library/${esc(state.importView.templatePool.templateFolderName || "_template")}/</code> · Edit Mode <strong>ON</strong>.</div>`
                     : !fileCreateEnabled
-                    ? `<div class="banner warn" style="margin:0;font-size:0.78rem;">To execute live with <strong>Option B (Template Pool)</strong>: run the Apps Script generator once, check the pool on the Import tab, and turn ON <strong>Drive Edit Mode</strong> in Events. Otherwise saving stores an import plan in Firestore.</div>`
-                    : `<div class="banner info" style="margin:0;font-size:0.78rem;">File Creation is <strong>ON</strong> (<code>syncState/file_create</code>) — turn ON <strong>Drive Edit Mode</strong> and ensure <code>library/_template/</code> has slots to import live here.</div>`
+                    ? `<div class="banner warn" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">Run the Apps Script generator, click <strong>Check Pool</strong>, and turn ON <strong>Drive Edit Mode</strong> in Events to execute live.</div>`
+                    : `<div class="banner info" style="margin:0;padding:0.45rem 0.65rem;font-size:0.75rem;">File Creation is <strong>ON</strong> — turn ON <strong>Drive Edit Mode</strong> and ensure <code>library/_template/</code> has slots.</div>`
                 }
               </div>
             </div>
@@ -5689,8 +5728,17 @@ document.addEventListener("DOMContentLoaded", () => {
         setTimeout(() => { if (impMap) impMap.invalidateSize(); }, 80);
       }
 
-      folderInp?.addEventListener("input", () => { userEditedFolder = true; refreshPreview(); });
-      titleInp?.addEventListener("input", () => { userEditedTitle = true; refreshPreview(); });
+      folderInp?.addEventListener("input", () => {
+        userEditedFolder = Boolean(folderInp.value.trim());
+        refreshPreview();
+      });
+      titleInp?.addEventListener("input", () => {
+        userEditedTitle = true;
+        if (!userEditedFolder && folderInp) {
+          folderInp.value = buildEventFolderNameFromDates(dStart, dStart, titleInp.value);
+        }
+        refreshPreview();
+      });
       locInp?.addEventListener("input", refreshPreview);
       geoInp?.addEventListener("input", () => {
         const p = parseGoogleMapsInput(geoInp.value);
@@ -5847,6 +5895,34 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
+      const splitSlider = document.getElementById("impSplitSlider");
+      const splitLabel = document.getElementById("impSplitLabel");
+      const thumbSlider = document.getElementById("impThumbSlider");
+      const thumbLabel = document.getElementById("impThumbLabel");
+      const studioGrid = document.getElementById("impStudioGrid");
+      const toggleAutoBtn = document.getElementById("impToggleAutoThumb");
+      let autoThumbsActive = true;
+
+      splitSlider?.addEventListener("input", () => {
+        savedSplitPct = Number(splitSlider.value) || 52;
+        if (splitLabel) splitLabel.textContent = `${savedSplitPct}%`;
+        if (studioGrid) {
+          studioGrid.style.setProperty("--imp-img-fr", `${savedSplitPct}fr`);
+          studioGrid.style.setProperty("--imp-map-fr", `${100 - savedSplitPct}fr`);
+        }
+        try { localStorage.setItem("photo-gc-imp-split", String(savedSplitPct)); } catch (_e) {}
+        if (impMap) impMap.invalidateSize();
+      });
+
+      thumbSlider?.addEventListener("input", () => {
+        savedThumbSize = Number(thumbSlider.value) || 132;
+        if (thumbLabel) thumbLabel.textContent = `${savedThumbSize}px`;
+        if (studioGrid) {
+          studioGrid.style.setProperty("--imp-thumb-px", `${savedThumbSize}px`);
+        }
+        try { localStorage.setItem("photo-gc-imp-thumb-size", String(savedThumbSize)); } catch (_e) {}
+      });
+
       refreshPreview();
 
       // If we already have a centroid from stats/imports, auto reverse-geocode immediately!
@@ -5858,65 +5934,151 @@ document.addEventListener("DOMContentLoaded", () => {
         });
       }
 
-      // Fetch real preview photos + GPS markers from Firestore
-      catalog
-        .fetchImportPilePreview({ source: activeSource, dateKey: pile.key, year: pile.year })
-        .then(({ previewFiles, gpsFiles, matchedCount, scannedCount }) => {
-          if (myToken !== stepToken) return;
-          const metaEl = document.getElementById("impPreviewMeta");
-          if (metaEl) metaEl.textContent = `${previewFiles.length} shown (${matchedCount} matched of ${scannedCount.toLocaleString()} scanned)`;
-          const strip = document.getElementById("impPreviewStrip");
-          if (strip) {
-            strip.innerHTML = previewFiles.length
-              ? previewFiles
-                  .map((f) => {
-                    const fid = f.driveFileId || f.id;
-                    const ph =
-                      f.thumbStatus === "ready" && f.thumbPath
-                        ? `<span data-thumb-path="${esc(f.thumbPath)}">…</span>`
-                        : `<span class="mono muted" style="font-size:0.65rem;">${esc((f.ext || "img").toUpperCase())}</span>`;
-                    return `<button type="button" class="rm-preview-tile" data-imp-open-file="${esc(fid)}" title="${esc(f.name || fid)}">${ph}</button>`;
-                  })
-                  .join("")
-              : `<div class="muted" style="font-size:0.76rem;padding:0.4rem 0;">No preview files found in first scanned slice.</div>`;
-            hydrateThumbPlaceholders(strip);
-            strip.querySelectorAll("[data-imp-open-file]").forEach((b) => {
-              b.addEventListener("click", () =>
-                lightbox.open(previewFiles, previewFiles.findIndex((x) => (x.driveFileId || x.id) === b.dataset.impOpenFile))
-              );
-            });
-          }
-          activeGpsPoints = gpsFiles.map((f) => ({ name: f.name || f.id, lat: Number(f.gps.lat), lng: Number(f.gps.lng) }));
-          const spreadEl = document.getElementById("impGpsSpread");
+      // Progressive loader: fetches ALL files & ALL GPS coordinates for this date/pile
+      const strip = document.getElementById("impPreviewStrip");
+      const metaEl = document.getElementById("impPreviewMeta");
+      const spreadEl = document.getElementById("impGpsSpread");
+      let loadedImages = [];
+      let didInitialFit = false;
+      let didAutoGeocode = Boolean(selectedAnchor);
+
+      const buildTileHtml = (f) => {
+        const fid = String(f.driveFileId || f.id);
+        const extLabel = String(f.ext || "").toUpperCase() || (String(f.name || "").split(".").pop() || "IMG").toUpperCase().slice(0, 4);
+        const shaAttr = f.sha256 ? ` data-thumb-sha="${esc(String(f.sha256).toLowerCase())}"` : "";
+        const ph =
+          f.thumbStatus === "ready" && f.thumbPath
+            ? `<span class="imp-tile-ph" data-thumb-path="${esc(f.thumbPath)}" data-thumb-for="${esc(fid)}"${shaAttr}>${esc(extLabel)}</span>`
+            : `<span class="imp-tile-ph" data-thumb-for="${esc(fid)}"${shaAttr}>${esc(extLabel)}</span>`;
+        const gpsDot = f.hasGps && f.gps ? `<span class="imp-tile-gps" title="Has EXIF GPS">📍</span>` : "";
+        return `
+          <button type="button" class="imp-photo-tile" data-imp-open-file="${esc(fid)}" title="${esc(f.name || fid)}">
+            <div class="imp-tile-media">${ph}${gpsDot}</div>
+            <div class="imp-tile-name">${esc(f.name || fid)}</div>
+          </button>`;
+      };
+
+      const renderGpsDots = (gpsList, totalFilesCount) => {
+        activeGpsPoints = gpsList.map((f) => ({
+          name: f.name || f.id,
+          lat: Number(f.gps.lat),
+          lng: Number(f.gps.lng),
+        }));
+        if (spreadEl) {
           if (activeGpsPoints.length) {
             const sum = summarizeGeotaggedPoints(activeGpsPoints, null);
-            if (spreadEl) {
-              spreadEl.className = "badge ok";
-              spreadEl.textContent = `${sum.count} GPS · spread ${formatDistance(sum.maxSpreadKm)}`;
-            }
-            if (centroidBtn) centroidBtn.disabled = false;
-            if (impMap && typeof L !== "undefined") {
-              const b = [];
-              for (const p of activeGpsPoints) {
-                const cm = L.circleMarker([p.lat, p.lng], { radius: 6, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.8 }).addTo(impMap);
-                cm.bindTooltip(esc(p.name));
-                cm.on("click", () => setPin(p.lat, p.lng, { lookup: true, zoom: 14 }));
-                b.push([p.lat, p.lng]);
-              }
-              if (b.length === 1) impMap.setView(b[0], 13);
-              else impMap.fitBounds(b, { padding: [32, 32], maxZoom: 14 });
-            }
-            if (!selectedAnchor && sum.centroid) {
+            const pct = totalFilesCount ? Math.round((activeGpsPoints.length / totalFilesCount) * 100) : 100;
+            spreadEl.className = "badge ok";
+            spreadEl.textContent = `${activeGpsPoints.length} / ${totalFilesCount} GPS (${pct}%) · spread ${formatDistance(sum.maxSpreadKm)}`;
+            if (!didAutoGeocode && sum.centroid) {
+              didAutoGeocode = true;
               setPin(sum.centroid.lat, sum.centroid.lng, { lookup: true });
             }
-          } else if (spreadEl) {
+          } else {
             spreadEl.className = "badge muted";
-            spreadEl.textContent = "No GPS in preview";
+            spreadEl.textContent = `0 / ${totalFilesCount} GPS`;
           }
+        }
+        if (centroidBtn) centroidBtn.disabled = !activeGpsPoints.length;
+        if (!impMap || typeof L === "undefined" || !activeGpsPoints.length) return;
+        if (impGpsLayer) {
+          try { impMap.removeLayer(impGpsLayer); } catch (_e) {}
+          impGpsLayer = null;
+        }
+        const useCluster = activeGpsPoints.length > 150 && typeof L.markerClusterGroup === "function";
+        const grp = useCluster ? L.markerClusterGroup({ maxClusterRadius: 42 }) : L.layerGroup();
+        const bounds = [];
+        for (const p of activeGpsPoints) {
+          const cm = L.circleMarker([p.lat, p.lng], {
+            radius: activeGpsPoints.length > 120 ? 5 : 6,
+            color: "#38bdf8",
+            fillColor: "#38bdf8",
+            fillOpacity: 0.78,
+            weight: 1.5,
+          });
+          cm.bindTooltip(esc(p.name));
+          cm.on("click", () => setPin(p.lat, p.lng, { lookup: true, zoom: 14 }));
+          grp.addLayer(cm);
+          bounds.push([p.lat, p.lng]);
+        }
+        grp.addTo(impMap);
+        impGpsLayer = grp;
+        if (!didInitialFit && bounds.length) {
+          didInitialFit = true;
+          if (bounds.length === 1) impMap.setView(bounds[0], 13);
+          else impMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 14 });
+        }
+      };
+
+      const wireTileClicks = () => {
+        if (!strip) return;
+        strip.querySelectorAll("[data-imp-open-file]:not([data-wired])").forEach((b) => {
+          b.dataset.wired = "1";
+          b.addEventListener("click", () => lightbox.open(loadedImages, b.dataset.impOpenFile));
+        });
+      };
+
+      toggleAutoBtn?.addEventListener("click", () => {
+        autoThumbsActive = !autoThumbsActive;
+        toggleAutoBtn.textContent = autoThumbsActive ? "Pause thumbs" : "Resume thumbs";
+        if (autoThumbsActive && strip) {
+          hydrateThumbPlaceholders(strip, {
+            autoGenerate: true,
+            fileList: loadedImages,
+            shouldStop: () => !autoThumbsActive || myToken !== stepToken || !backdrop.isConnected,
+          });
+        }
+      });
+
+      catalog
+        .fetchImportPileAll({
+          source: activeSource,
+          dateKey: pile.key,
+          year: pile.year,
+          maxFiles: 1500,
+          shouldCancel: () => myToken !== stepToken || !backdrop.isConnected,
+          onBatch: ({ allFiles, images, gpsFiles, newImages, done }) => {
+            if (myToken !== stepToken) return;
+            loadedImages = images;
+            if (metaEl) {
+              const gpsPct = allFiles.length ? Math.round((gpsFiles.length / allFiles.length) * 100) : 0;
+              metaEl.className = images.length ? "badge info" : "badge muted";
+              metaEl.textContent = `${images.length} photos · ${gpsFiles.length}/${allFiles.length} GPS (${gpsPct}%)${done ? "" : " · loading…"}`;
+            }
+            if (strip && newImages.length) {
+              if (strip.dataset.hasTiles !== "1") {
+                strip.innerHTML = "";
+                strip.dataset.hasTiles = "1";
+              }
+              strip.insertAdjacentHTML("beforeend", newImages.map(buildTileHtml).join(""));
+              wireTileClicks();
+              hydrateThumbPlaceholders(strip, {
+                autoGenerate: autoThumbsActive,
+                fileList: loadedImages,
+                shouldStop: () => !autoThumbsActive || myToken !== stepToken || !backdrop.isConnected,
+              });
+            }
+            renderGpsDots(gpsFiles, allFiles.length);
+          },
+        })
+        .then(({ allFiles, images, gpsFiles }) => {
+          if (myToken !== stepToken) return;
+          loadedImages = images;
+          if (metaEl) {
+            const gpsPct = allFiles.length ? Math.round((gpsFiles.length / allFiles.length) * 100) : 0;
+            metaEl.className = images.length ? "badge ok" : "badge warn";
+            metaEl.textContent = `${images.length} photos · ${gpsFiles.length}/${allFiles.length} GPS (${gpsPct}%)`;
+          }
+          if (strip && !images.length) {
+            strip.innerHTML = `<div class="muted" style="font-size:0.78rem;padding:0.75rem;grid-column:1 / -1;">No matching images found for ${esc(pile.key)} in ${esc(activeSourceDisplay)}.</div>`;
+          } else if (strip) {
+            wireTileClicks();
+            hydrateThumbPlaceholders(strip, { autoGenerate: autoThumbsActive, fileList: loadedImages });
+          }
+          renderGpsDots(gpsFiles, allFiles.length);
         })
         .catch(() => {
-          const metaEl = document.getElementById("impPreviewMeta");
-          if (metaEl && myToken === stepToken) metaEl.textContent = "Preview failed";
+          if (metaEl && myToken === stepToken) metaEl.textContent = "Load failed";
         });
     };
 

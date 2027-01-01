@@ -26,6 +26,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Added **Multi-day Subfolder READMEs** chip + **Fix Missing Subfolder READMEs** batch editor, per-row **Curate** & **README.md** template download (`## Story` section + parent location/GPS inheritance), and **Export README Bundle** JSON download.
 
 ### Fixed
+- **16:9 Import Studio: Side-by-Side Photos + Map, Sliders, Progressive Loading & Real GPS Counts** (`public/js/catalog.js`, `public/js/app.js`, `public/css/styles.css`):
+  - Replaced `fetchImportPilePreview`'s capped `maxPreview: 8` / `maxGps: 15` / `maxScan: 1200` scan with `fetchImportPileAll`, using the existing `(year, takenAt)` composite index range query to load **all** photos and **all** GPS pins for the day progressively (with a `Pause / Resume thumbs` control).
+  - Upgraded **Import Studio** to a 16:9 3-column layout (**Metadata | Photos Grid | Map**) with persisted **Images / Map split slider** (`25%–75%`) and **Thumbnail size slider** (`76–260px`), clean tile placeholders (`ext` + filename + `📍`), auto-generating WebP thumbnails (3 concurrent, cancellable via `shouldStop`), and exact GPS count badges (e.g. `287 / 400 GPS (72%) · spread`).
+  - Added clustering (`L.markerClusterGroup`) when >150 GPS points are plotted on the map.
+- **Geotag Studio & Import Studio Lightbox click + auto-thumbs + GPS count** (`public/js/app.js`, `public/js/catalog.js`):
+  - Fixed bug where clicking preview thumbnails called `lightbox.open(previewFiles, index)` instead of `lightbox.open(previewFiles, driveFileId)`.
+  - Enabled `autoGenerate: true` with SHA-256 deduplication in **Geotag Studio** and **Import Studio**.
+  - Removed the `.slice(0, 5)` cap in `fetchFolderPreviewAndGps` and paginated up to 500 files so Geotag Studio shows accurate `X / Y with GPS (%)` counts and all GPS pins.
 - **Missing WebP previews in Review → Duplicates** (`functions/scanner.js`, `public/js/curation.js`, `public/js/app.js`):
   - Propagated ready `thumbPath`/`thumbStatus` (and `mimeType`) across all copies sharing a SHA-256 in `computeDuplicateGroups`.
   - Added `resolveDuplicateCopyThumbPath` fallback to `thumbs/{sha256}.webp` across every copy card in a duplicate group.
