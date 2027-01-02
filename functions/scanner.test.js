@@ -443,7 +443,7 @@ test("v1.1.4: shared photo-gc/ parent root splits library/ into LIBRARY and raw/
   assert.equal(tree[1].sumFileCount, 50);
   assert.equal(tree[1].sumBytes, 5000);
   assert.equal(tree[1].children.map((c) => c.name).join(","), "ds216");
-  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v47");
+  assert.equal(curation.SHELL_CACHE_NAME, "photo-gc-shell-v48");
 });
 
 test("v1.1.5: resumable parent-batched count helpers scope, exclude, dedupe, and finalize cleanly", () => {
@@ -1363,4 +1363,31 @@ test("v1.5.14: findSameDayLibraryEvents and classifyImportCollisions (GPS/size/r
   assert.equal(report.summary.formatDiffCount, 1);
   assert.equal(report.summary.upgradeCount, 2);
   assert.equal(report.summary.keepLibraryCount, 1);
+});
+
+test("v1.6.0: library/data SQLite exclusions and transferLogToCsv", async () => {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const { DEFAULT_EXCLUDE_PATTERNS } = require("./scanner");
+  const mod = await import(
+    pathToFileURL(path.resolve(__dirname, "../public/js/curation.js")).href
+  );
+
+  assert.ok(DEFAULT_EXCLUDE_PATTERNS.includes("library/data/**"));
+  assert.ok(DEFAULT_EXCLUDE_PATTERNS.includes("*.sqlite"));
+  assert.equal(
+    classifyDriveItem({ name: "catalog.sqlite", relPath: "library/data/catalog.sqlite", mimeType: "application/octet-stream" }, {}).kind,
+    "excluded"
+  );
+
+  const csv = mod.transferLogToCsv({
+    transferId: "tr_test",
+    eventRelPath: "library/2019/2019-07-11_doha",
+    movedFiles: [{ driveFileId: "m1", name: "IMG_1.JPG", fromParentId: "raw1" }],
+    failedFiles: [{ driveFileId: "f1", name: "IMG_2.HEIC", error: "Missing Editor, check \"raw/\"" }],
+  });
+  const lines = csv.trim().split("\n");
+  assert.equal(lines.length, 3);
+  assert.ok(lines[1].includes("tr_test,moved,m1,IMG_1.JPG"));
+  assert.ok(lines[2].includes('"Missing Editor, check ""raw/"""'));
 });

@@ -3940,6 +3940,8 @@ exports.consumeTemplateAndImport = onCall(
     const source = String(data.source || "").trim();
     const dateKey = String(data.dateKey || "").trim();
     const planId = String(data.planId || "").trim();
+    const transferId = String(data.transferId || "").trim() || `tr_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const expectedTotal = Math.max(driveFileIds.length, Number(data.expectedTotal || 0));
     const meta = data.meta && typeof data.meta === "object" ? data.meta : {};
 
     try {
@@ -4189,14 +4191,57 @@ exports.consumeTemplateAndImport = onCall(
         });
       }
 
+      const initLogStatus =
+        expectedTotal > 0 && driveFileIds.length === 0
+          ? "in_progress"
+          : failedFiles.length > 0 && movedFiles.length === 0
+          ? "failed"
+          : failedFiles.length > 0
+          ? "partial"
+          : "completed";
+
+      ops.push({
+        path: `transferLogs/${transferId}`,
+        data: {
+          transferId,
+          type: "template_import",
+          status: initLogStatus,
+          eventFolderId: slot.id,
+          eventRelPath,
+          source: source || "all",
+          dateKey,
+          usedTemplateName: slot.name,
+          planId: planId || null,
+          requestedCount: expectedTotal,
+          movedCount: movedFiles.length,
+          failedCount: failedFiles.length,
+          movedFiles: movedFiles.slice(0, 500),
+          failedFiles: failedFiles.slice(0, 500),
+          lastError: failedFiles.length ? String(failedFiles[0].error || "").slice(0, 260) : null,
+          actor,
+          startedAt: now,
+          updatedAt: now,
+        },
+        merge: true,
+      });
+
       if (planId) {
+        const planStatus =
+          initLogStatus === "failed"
+            ? "failed"
+            : initLogStatus === "partial"
+            ? "partial"
+            : initLogStatus === "in_progress"
+            ? "in_progress"
+            : "executed";
         ops.push({
           path: `events/${planId}`,
           data: {
-            status: "executed",
+            status: planStatus,
             executedFolderId: slot.id,
             executedRelPath: eventRelPath,
             usedTemplateName: slot.name,
+            transferId,
             movedCount: movedFiles.length,
             failedCount: failedFiles.length,
             executedAt: now,
@@ -4208,7 +4253,8 @@ exports.consumeTemplateAndImport = onCall(
 
       await commitBatchedWrites(ops);
       return {
-        status: "completed",
+        status: initLogStatus,
+        transferId,
         eventFolderId: slot.id,
         eventRelPath,
         yearFolderId,
@@ -4216,7 +4262,7 @@ exports.consumeTemplateAndImport = onCall(
         usedTemplateName: slot.name,
         movedCount: movedFiles.length,
         failedCount: failedFiles.length,
-        failedFiles: failedFiles.slice(0, 10),
+        failedFiles: failedFiles.slice(0, 20),
         remainingTemplates: Math.max(0, pool.availableCount - 1),
       };
     } catch (err) {
@@ -4270,6 +4316,7 @@ exports.moveFilesToEventFolder = onCall(
     }
 
     const planId = String(data.planId || "").trim();
+    const transferId = String(data.transferId || "").trim();
     try {
       const drive = await getDriveWriteClient();
       const movedFiles = [];
@@ -4279,20 +4326,35 @@ exports.moveFilesToEventFolder = onCall(
         const wave = driveFileIds.slice(i, i + MOVE_CONCURRENCY);
         await Promise.all(
           wave.map(async (fid) => {
+            let fileName = fid;
             try {
               const fMeta = await drive.files.get({
                 fileId: fid,
-                fields: "id,name,parents,trashed",
+                fields: "id,name,parents,trashed,capabilities(canMoveItemWithinDrive,canEdit)",
                 supportsAllDrives: true,
               });
               const fd = fMeta && fMeta.data ? fMeta.data : {};
+              fileName = String(fd.name || fid);
               if (fd.trashed) {
-                failedFiles.push({ driveFileId: fid, error: "File is in Trash" });
+                failedFiles.push({ driveFileId: fid, name: fileName, error: "File is in Trash" });
                 return;
               }
               const oldParents = Array.isArray(fd.parents)
                 ? fd.parents.filter((p) => p !== eventFolderId)
                 : [];
+              if (
+                oldParents.length &&
+                fd.capabilities &&
+                fd.capabilities.canMoveItemWithinDrive === false
+              ) {
+                failedFiles.push({
+                  driveFileId: fid,
+                  name: fileName,
+                  error:
+                    "Service account lacks Editor permission on the source folder (e.g. raw/iCloud, raw/sCloud, raw/S24). Grant Editor to indexer@photo-gc.iam.gserviceaccount.com on raw/.",
+                });
+                return;
+              }
               if (oldParents.length || !(Array.isArray(fd.parents) && fd.parents.includes(eventFolderId))) {
                 await drive.files.update({
                   fileId: fid,
@@ -4304,13 +4366,18 @@ exports.moveFilesToEventFolder = onCall(
               }
               movedFiles.push({
                 driveFileId: fid,
-                name: String(fd.name || fid),
-                previousParentId: oldParents[0] || "",
+                name: fileName,
+                fromParentId: oldParents[0] || "",
               });
             } catch (err) {
+              const rawMsg = err && err.message ? err.message : String(err);
+              const hint = /permission|insufficient|forbidden|403/i.test(rawMsg)
+                ? " (check Editor access on source raw/ folder)"
+                : "";
               failedFiles.push({
                 driveFileId: fid,
-                error: err && err.message ? err.message.slice(0, 180) : String(err),
+                name: fileName,
+                error: `${rawMsg.slice(0, 180)}${hint}`,
               });
             }
           })
@@ -4327,7 +4394,7 @@ exports.moveFilesToEventFolder = onCall(
             relPath: `${eventRelPath}/${mf.name}`,
             rootRole: "canonical",
             state: "present",
-            previousParentId: mf.previousParentId || null,
+            previousParentId: mf.fromParentId || null,
             lastSeenAt: now,
           },
           merge: true,
@@ -4348,30 +4415,226 @@ exports.moveFilesToEventFolder = onCall(
             },
             { merge: true }
           );
-        if (planId) {
-          await db
-            .collection("events")
-            .doc(planId)
-            .set(
-              {
-                movedCount: admin.firestore.FieldValue.increment(movedFiles.length),
-                updatedAt: now,
-              },
-              { merge: true }
-            );
+      }
+      if (planId && (movedFiles.length > 0 || failedFiles.length > 0)) {
+        const planPatch = { updatedAt: now };
+        if (movedFiles.length > 0) {
+          planPatch.movedCount = admin.firestore.FieldValue.increment(movedFiles.length);
         }
+        if (failedFiles.length > 0) {
+          planPatch.failedCount = admin.firestore.FieldValue.increment(failedFiles.length);
+        }
+        await db.collection("events").doc(planId).set(planPatch, { merge: true });
+      }
+      if (transferId) {
+        const logPatch = {
+          transferId,
+          eventFolderId,
+          eventRelPath,
+          updatedAt: now,
+          movedCount: admin.firestore.FieldValue.increment(movedFiles.length),
+          failedCount: admin.firestore.FieldValue.increment(failedFiles.length),
+        };
+        if (movedFiles.length > 0) {
+          logPatch.movedFiles = admin.firestore.FieldValue.arrayUnion(...movedFiles.slice(0, 100));
+        }
+        if (failedFiles.length > 0) {
+          logPatch.failedFiles = admin.firestore.FieldValue.arrayUnion(...failedFiles.slice(0, 100));
+          logPatch.lastError = String(failedFiles[0].error || "").slice(0, 260);
+        }
+        await db.collection("transferLogs").doc(transferId).set(logPatch, { merge: true });
       }
 
       return {
-        status: "completed",
+        status: failedFiles.length && !movedFiles.length ? "failed" : failedFiles.length ? "partial" : "completed",
         movedCount: movedFiles.length,
         failedCount: failedFiles.length,
-        failedFiles: failedFiles.slice(0, 10),
+        movedFiles: movedFiles.slice(0, 30),
+        failedFiles: failedFiles.slice(0, 30),
       };
     } catch (err) {
       if (err instanceof HttpsError) throw err;
       logger.error("moveFilesToEventFolder failed", { eventFolderId, error: err && err.message });
       throw new HttpsError("failed-precondition", formatDriveEditError(err, "File move chunk"));
+    }
+  }
+);
+
+/**
+ * Reconcile previously created template event folders (e.g. `event-001`..`event-010`)
+ * whose media moves failed silently before transfer logging was added, populating
+ * `transferLogs/` with their exact waiting `raw/` files for 1-click Retry.
+ */
+exports.reconcileEmptyTemplateImports = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "512MiB",
+    timeoutSeconds: 180,
+    maxInstances: 2,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    try {
+      const drive = await getDriveClient();
+      const impEvs = await db.collection("events").where("importedTemplateSlot", "!=", "").get();
+      const now = new Date().toISOString();
+      const actor = (request.auth && request.auth.token && request.auth.token.email) || "authorized_user";
+      const results = [];
+      const ops = [];
+
+      for (const doc of impEvs.docs) {
+        const ev = doc.data() || {};
+        const folderId = doc.id;
+        const dateKey = String(ev.date_start || "").trim();
+        const yearNum = Number(ev.year || (dateKey ? dateKey.slice(0, 4) : 0));
+        const source = String(ev.importedFrom || "").trim();
+        if (!dateKey || !yearNum) continue;
+
+        // Count actual media inside Drive event folder
+        let children = [];
+        let pt = null;
+        do {
+          const r = await drive.files.list({
+            q: `'${folderId}' in parents and trashed = false`,
+            pageSize: 1000,
+            pageToken: pt || undefined,
+            fields: "nextPageToken,files(id,name)",
+            supportsAllDrives: true,
+            includeItemsFromAllDrives: true,
+          });
+          children.push(...((r.data && r.data.files) || []));
+          pt = (r.data && r.data.nextPageToken) || null;
+        } while (pt);
+        const mediaInDrive = children.filter((c) => c.name !== "README.md").length;
+
+        // Find matching files still in raw/ for this date & source
+        const fsSnap = await db
+          .collection("files")
+          .where("year", "==", yearNum)
+          .where("takenAt", ">=", dateKey)
+          .where("takenAt", "<=", `${dateKey}\uf8ff`)
+          .orderBy("takenAt", "desc")
+          .get();
+        const srcPrefix = source && source !== "all" ? `raw/${source.toLowerCase()}/` : "raw/";
+        const waiting = [];
+        for (const fd of fsSnap.docs) {
+          const x = fd.data() || {};
+          if (x.state !== "present") continue;
+          if (x.parentId === folderId) continue;
+          if (x.rootRole !== "staging") continue;
+          if (!String(x.relPath || "").toLowerCase().startsWith(srcPrefix)) continue;
+          if (String(x.mimeType || "").startsWith("video/")) continue;
+          waiting.push({
+            driveFileId: fd.id,
+            name: String(x.name || fd.id),
+            error: "Source folder lacked Editor permission during original import — grant Editor on raw/ and click Retry.",
+          });
+        }
+
+        const transferId = `reconcile_${String(ev.importedTemplateSlot || folderId).replace(/[^a-zA-Z0-9_-]/g, "_")}_${dateKey}`;
+        const status =
+          waiting.length === 0 && mediaInDrive > 0
+            ? "completed"
+            : mediaInDrive > 0 && waiting.length > 0
+            ? "partial"
+            : waiting.length > 0
+            ? "failed"
+            : "completed";
+
+        ops.push({
+          path: `transferLogs/${transferId}`,
+          data: {
+            transferId,
+            type: "template_import",
+            status,
+            eventFolderId: folderId,
+            eventRelPath: ev.relPath || "",
+            source: source || "all",
+            dateKey,
+            usedTemplateName: ev.importedTemplateSlot || "",
+            requestedCount: mediaInDrive + waiting.length,
+            movedCount: mediaInDrive,
+            failedCount: waiting.length,
+            failedFiles: waiting.slice(0, 500),
+            lastError: waiting.length ? waiting[0].error : null,
+            reconciledAt: now,
+            actor,
+            startedAt: ev.updatedAt || now,
+            updatedAt: now,
+          },
+          merge: true,
+        });
+
+        results.push({
+          transferId,
+          templateSlot: ev.importedTemplateSlot,
+          eventRelPath: ev.relPath,
+          mediaInDrive,
+          waitingInRaw: waiting.length,
+          status,
+        });
+      }
+
+      if (ops.length) await commitBatchedWrites(ops);
+      return { status: "completed", checked: results.length, results };
+    } catch (err) {
+      logger.error("reconcileEmptyTemplateImports failed", { error: err && err.message });
+      throw new HttpsError("internal", `Reconcile failed: ${err && err.message ? err.message.slice(0, 200) : String(err)}`);
+    }
+  }
+);
+
+/**
+ * Read-only check of `library/data/catalog.sqlite` on Google Drive.
+ */
+exports.getSqliteCatalogStatus = onCall(
+  {
+    region: "us-west1",
+    serviceAccount: "indexer@photo-gc.iam.gserviceaccount.com",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 4,
+  },
+  async (request) => {
+    assertAuthorized(request);
+    try {
+      const drive = await getDriveClient();
+      const libId = await resolveLibraryFolderId(drive);
+      if (!libId) return { found: false, reason: "library/ folder not found" };
+      const dataResp = await drive.files.list({
+        q: `'${libId}' in parents and name = 'data' and mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+        pageSize: 5,
+        fields: "files(id,name)",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      const dataFolder = (dataResp.data && dataResp.data.files && dataResp.data.files[0]) || null;
+      if (!dataFolder) return { found: false, reason: "library/data/ folder not found" };
+      const sqlResp = await drive.files.list({
+        q: `'${dataFolder.id}' in parents and name = 'catalog.sqlite' and trashed = false`,
+        pageSize: 5,
+        fields: "files(id,name,size,modifiedTime,capabilities(canEdit),owners(emailAddress))",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      const f = (sqlResp.data && sqlResp.data.files && sqlResp.data.files[0]) || null;
+      if (!f) {
+        return { found: false, dataFolderId: dataFolder.id, reason: "library/data/catalog.sqlite not found" };
+      }
+      return {
+        found: true,
+        dataFolderId: dataFolder.id,
+        fileId: f.id,
+        name: f.name,
+        sizeBytes: Number(f.size || 0),
+        modifiedTime: f.modifiedTime || null,
+        canEdit: Boolean(f.capabilities && f.capabilities.canEdit),
+        owner: (f.owners && f.owners[0] && f.owners[0].emailAddress) || "",
+      };
+    } catch (err) {
+      logger.error("getSqliteCatalogStatus failed", { error: err && err.message });
+      throw new HttpsError("internal", `SQLite status check failed: ${err && err.message ? err.message.slice(0, 200) : String(err)}`);
     }
   }
 );

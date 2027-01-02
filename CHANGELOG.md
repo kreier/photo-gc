@@ -5,6 +5,21 @@ All notable changes to `photo-gc` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2027-01-02
+
+### Added
+- **ADR-0011: Local SQLite Catalog Snapshot & Perceptual Similarity Hashing** (`docs/adr/0011-sqlite-catalog-snapshot-and-similarity-hashing.md`, `src/photo_gc/sqlite_catalog.py`, `scripts/build_catalog_sqlite.py`, `functions/compute_dhash.js`, `tests/test_sqlite_catalog.py`):
+  - Single-writer read-only `library/data/catalog.sqlite` snapshot (32-byte binary `BLOB` hashes, `int32` primary keys, nullable unique `gdrive_id`, `folders` / `images` / `files` / `decisions` / `transfers` / `meta` tables) finalized with `PRAGMA journal_mode = DELETE; VACUUM;` for safe Drive / Synology Cloud Sync.
+  - Added 64-bit horizontal difference hash (`dhash`) generator (`functions/compute_dhash.js`) reading existing `thumbs/{sha256}.webp` objects from Cloud Storage (zero Drive downloads) + 4×16-bit indexed band buckets (`dhash_b0..b3`) for sub-millisecond similarity queries catching WhatsApp/Viber downscaled copies and GPS-stripped JPEG re-encodes.
+  - Excluded `library/data/**`, `*.sqlite`, `*.sqlite3`, `*.sqlite-wal`, `*.sqlite-shm`, and `changes.jsonl` from Drive indexing in both `functions/scanner.js` and `src/photo_gc/config.py`.
+  - Added `getSqliteCatalogStatus` callable and **`library/data/catalog.sqlite`** panel under **System → Backup & Export**.
+- **Persistent Transfer Logs, Permission Diagnostics & Retry UI** (`functions/index.js`, `firestore.rules`, `public/js/catalog.js`, `public/js/curation.js`, `public/js/app.js`):
+  - Added allowlist-only `transferLogs/{transferId}` (and `catalogEvents/{eventId}`) in `firestore.rules`.
+  - Updated `consumeTemplateAndImport` and `moveFilesToEventFolder` to persist moved/failed file lists with exact Drive error messages, detect read-only `raw/` permissions (`capabilities.canMoveItemWithinDrive === false`), and never mark 0-move failures as `executed`.
+  - Added `reconcileEmptyTemplateImports` callable to recover previously created empty template folders (`event-001`..`event-010`) into `transferLogs/` with their waiting `raw/` files for 1-click Retry.
+  - Added **Import → Transfer Log** sub-tab with expandable moved/failed tables, **JSON/CSV Log** downloads (`transferLogToCsv`), **Reconcile Empty Imports**, and chunked **Retry Failed (N)** with live progress bar.
+- Bumped frontend version and PWA shell cache to `v1.6.0` (`photo-gc-shell-v48`).
+
 ## [1.5.14] - 2027-01-01
 
 ### Added

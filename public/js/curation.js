@@ -6,8 +6,8 @@
  * and in Node.js unit tests (`node --test`).
  */
 
-export const APP_VERSION = "1.5.14";
-export const SHELL_CACHE_NAME = "photo-gc-shell-v47";
+export const APP_VERSION = "1.6.0";
+export const SHELL_CACHE_NAME = "photo-gc-shell-v48";
 
 export const VALID_ROOT_ROLES = ["canonical", "staging", "quarantine"];
 
@@ -2789,6 +2789,25 @@ function extractFilenameStem(name) {
  * Find any existing `library/YYYY/...` event folders whose date prefix or
  * date range matches `dateKey` (`YYYY-MM-DD`).
  */
+/**
+ * Serialize a transfer log entry to CSV for download & spreadsheet auditing.
+ */
+export function transferLogToCsv(log = {}) {
+  const escCsv = (v) => {
+    const s = String(v ?? "");
+    return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  const header = ["transferId", "outcome", "driveFileId", "name", "fromParentId", "targetFolder", "error"];
+  const lines = [header.join(",")];
+  for (const f of log.movedFiles || []) {
+    lines.push([log.transferId, "moved", f.driveFileId, f.name, f.fromParentId || "", log.eventRelPath || "", ""].map(escCsv).join(","));
+  }
+  for (const f of log.failedFiles || []) {
+    lines.push([log.transferId, "failed", f.driveFileId, f.name, "", log.eventRelPath || "", f.error || ""].map(escCsv).join(","));
+  }
+  return lines.join("\n") + "\n";
+}
+
 export function findSameDayLibraryEvents(dateKey, libraryEvents = []) {
   const key = String(dateKey || "").trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return [];

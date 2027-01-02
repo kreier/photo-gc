@@ -80,6 +80,12 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "_templates/**",
     "library/_template/**",
     "library/_templates/**",
+    "library/data/**",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.sqlite-wal",
+    "*.sqlite-shm",
+    "changes.jsonl",
 )
 
 GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."

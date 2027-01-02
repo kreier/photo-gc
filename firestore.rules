@@ -155,6 +155,15 @@ service cloud.firestore {
       allow read, write: if isAuthorizedUser();
     }
 
+    // ADR-0011: Persistent import/move transfer audit logs & append-only catalog events.
+    match /transferLogs/{transferId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /catalogEvents/{eventId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
     // Legacy queued scan requests (routine scans now run directly in Cloud Functions).
     match /scanRequests/{requestId} {
       allow read, write: if isAuthorizedUser();

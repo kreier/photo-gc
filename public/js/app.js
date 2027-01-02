@@ -5,7 +5,7 @@
  * and ADR-0009 (Burst Stacks, Curation Picks/Ratings, Selective Cloud Export & bilder UI).
  */
 
-import { CatalogClient } from "./catalog.js?v=1.5.14";
+import { CatalogClient } from "./catalog.js?v=1.6.0";
 import {
   APP_VERSION,
   SHELL_CACHE_NAME,
@@ -54,9 +54,10 @@ import {
   summarizeClusterYears,
   summarizeGeotaggedPoints,
   syncMarkdownHeadingTitle,
+  transferLogToCsv,
   validateEventFrontmatter,
-} from "./curation.js?v=1.5.14";
-import { PhotoLightbox } from "./lightbox.js?v=1.5.14";
+} from "./curation.js?v=1.6.0";
+import { PhotoLightbox } from "./lightbox.js?v=1.6.0";
 
 function stateBadge(st) {
   const s = String(st || "unknown").toLowerCase();
@@ -418,6 +419,9 @@ document.addEventListener("DOMContentLoaded", () => {
       templatePoolLoading: false,
       executedKeys: [],
       executedKeysLoaded: false,
+      subTab: "piles", // "piles" | "logs"
+      transferLogs: [],
+      expandedLogIds: new Set(),
     },
     duplicates: { items: [], cursor: null, filterRelation: "canonical_dup" },
     quarantine: { items: [], cursor: null, filterState: "quarantined" },
@@ -5662,40 +5666,77 @@ document.addEventListener("DOMContentLoaded", () => {
 
         let moved = 0;
         let failed = 0;
+        let firstErr = "";
         const CHUNK = 30;
         const planId = `import_${slugifyEventSegment(sourceName || "all")}_${slugifyEventSegment(pile.key)}`;
+        const transferId = `partial_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const startedAt = new Date().toISOString();
         try {
+          await catalog.createOrUpdateTransferLog(transferId, {
+            type: "partial_import",
+            status: "in_progress",
+            eventFolderId: primaryEv.folderId,
+            eventRelPath: primaryEv.relPath,
+            source: sourceName || "all",
+            dateKey: pile.key,
+            planId,
+            requestedCount: ids.length,
+            movedCount: 0,
+            failedCount: 0,
+            movedFiles: [],
+            failedFiles: [],
+            actor: auth.currentUser?.email || null,
+            startedAt,
+          });
           for (let i = 0; i < ids.length; i += CHUNK) {
             const slice = ids.slice(i, i + CHUNK);
             const pct = Math.round((i / ids.length) * 100);
             if (bar) bar.style.width = `${Math.max(3, pct)}%`;
-            if (txt) txt.textContent = `Moving ${i + 1}–${Math.min(i + slice.length, ids.length)} / ${ids.length} (${moved} moved)…`;
+            if (txt) txt.textContent = `Moving ${i + 1}–${Math.min(i + slice.length, ids.length)} / ${ids.length} (${moved} moved, ${failed} failed)…`;
             const res = await catalog.moveFilesToEventFolder({
               eventFolderId: primaryEv.folderId,
               eventRelPath: primaryEv.relPath,
               driveFileIds: slice,
               planId,
+              transferId,
             });
             moved += Number(res.movedCount || 0);
             failed += Number(res.failedCount || 0);
+            if (!firstErr && res.failedFiles && res.failedFiles[0]?.error) {
+              firstErr = res.failedFiles[0].error;
+            }
           }
+          const finalStatus = failed && !moved ? "failed" : failed ? "partial" : "completed";
+          await catalog.createOrUpdateTransferLog(transferId, {
+            status: finalStatus,
+            lastError: firstErr || null,
+          });
           if (bar) bar.style.width = "100%";
-          if (txt) txt.textContent = `Done! Moved ${moved} file(s) into ${primaryEv.relPath}${failed ? ` (${failed} failed)` : ""}.`;
-          if (msg) msg.textContent = `Partial import complete (${moved} moved into ${primaryEv.relPath}).`;
-          await catalog.saveImportPlan(planId, {
-            source: sourceName || "all",
-            dateKey: pile.key,
-            year: pile.year,
-            targetFolderName: primaryEv.currentName,
-            targetRelPath: primaryEv.relPath,
-            status: "executed",
-            movedCount: moved,
-            executedAt: new Date().toISOString(),
-          }).catch(() => {});
-          if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
-          if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
-          state.folders = [];
-          if (typeof onResolved === "function") onResolved("partial_imported");
+          const summaryMsg = `${finalStatus === "failed" ? "FAILED" : finalStatus === "partial" ? "Partial" : "Done"}! Moved ${moved} / ${ids.length} file(s) into ${primaryEv.relPath}${failed ? ` (${failed} failed${firstErr ? `: ${firstErr}` : ""})` : ""}.`;
+          if (txt) txt.textContent = summaryMsg;
+          if (msg) msg.textContent = `${summaryMsg} Logged in Import → Transfer Log (${transferId}).`;
+          if (moved > 0 || finalStatus === "completed") {
+            await catalog.saveImportPlan(planId, {
+              source: sourceName || "all",
+              dateKey: pile.key,
+              year: pile.year,
+              targetFolderName: primaryEv.currentName,
+              targetRelPath: primaryEv.relPath,
+              transferId,
+              status: finalStatus === "completed" ? "executed" : "partial",
+              movedCount: moved,
+              failedCount: failed,
+              executedAt: new Date().toISOString(),
+            }).catch(() => {});
+            if (finalStatus === "completed") {
+              if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
+              if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
+            }
+            state.folders = [];
+            if (typeof onResolved === "function") onResolved("partial_imported");
+          } else {
+            if (btn) btn.disabled = false;
+          }
         } catch (err) {
           if (msg) msg.textContent = `Partial import failed: ${err.message}`;
           if (btn) btn.disabled = false;
@@ -6189,6 +6230,7 @@ document.addEventListener("DOMContentLoaded", () => {
           };
           const readmeContent = formatEventReadme(meta, `# ${meta.title}`);
           const planId = `import_${slugifyEventSegment(activeSource || "all")}_${slugifyEventSegment(pile.key)}`;
+          const transferId = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
           // Step 1: Consume 1 template slot (move, rename & overwrite README.md in ~1s)
           setTransferProgress(10, `Creating library/${yearStr}/${targetFolderName} from template…`);
@@ -6200,6 +6242,8 @@ document.addEventListener("DOMContentLoaded", () => {
             source: activeSource || "all",
             dateKey: pile.key,
             planId,
+            transferId,
+            expectedTotal: driveFileIds.length,
             meta,
           });
           if (state.importView.templatePool) {
@@ -6208,66 +6252,87 @@ document.addEventListener("DOMContentLoaded", () => {
             );
           }
 
-          // Step 2: Move files in chunks of 30 with live progress bar
+          // Step 2: Move files in chunks of 30 with live progress bar + persistent transfer log
           const CHUNK_SIZE = 30;
           let totalMoved = 0;
           let totalFailed = 0;
+          let firstError = "";
           for (let offset = 0; offset < driveFileIds.length; offset += CHUNK_SIZE) {
             const chunk = driveFileIds.slice(offset, offset + CHUNK_SIZE);
             const pct = 10 + Math.round((offset / driveFileIds.length) * 90);
             setTransferProgress(
               pct,
-              `Moving ${offset + 1}–${Math.min(offset + chunk.length, driveFileIds.length)} / ${driveFileIds.length} files (${totalMoved} moved)…`
+              `Moving ${offset + 1}–${Math.min(offset + chunk.length, driveFileIds.length)} / ${driveFileIds.length} files (${totalMoved} moved, ${totalFailed} failed)…`
             );
             const chunkRes = await catalog.moveFilesToEventFolder({
               eventFolderId: initRes.eventFolderId,
               eventRelPath: initRes.eventRelPath,
               driveFileIds: chunk,
               planId,
+              transferId,
             });
             totalMoved += Number(chunkRes.movedCount || 0);
             totalFailed += Number(chunkRes.failedCount || 0);
+            if (!firstError && chunkRes.failedFiles && chunkRes.failedFiles[0]?.error) {
+              firstError = chunkRes.failedFiles[0].error;
+            }
             const donePct = 10 + Math.round((Math.min(offset + chunk.length, driveFileIds.length) / driveFileIds.length) * 90);
-            setTransferProgress(donePct, `Moved ${totalMoved} / ${driveFileIds.length} file(s)…`);
+            setTransferProgress(donePct, `Moved ${totalMoved} / ${driveFileIds.length} file(s)${totalFailed ? ` · ${totalFailed} failed` : ""}…`);
           }
 
-          // Step 3: Mark pile executed locally & update parent list immediately
+          const finalStatus = totalFailed && !totalMoved ? "failed" : totalFailed ? "partial" : "completed";
+          await catalog.createOrUpdateTransferLog(transferId, {
+            status: finalStatus,
+            lastError: firstError || null,
+          }).catch(() => {});
+          await catalog.saveImportPlan(planId, {
+            status: finalStatus === "completed" ? "executed" : finalStatus,
+            transferId,
+            movedCount: totalMoved,
+            failedCount: totalFailed,
+          }).catch(() => {});
+
+          // Step 3: Only hide pile when ALL moves succeeded — keep failed/partial visible & logged!
           state.folders = []; // force fresh Events/Folders reload next visit
-          if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
-          if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
-          if (activeSource && !state.importView.executedKeys.includes(`${activeSource.toLowerCase()}::${pile.key}`)) {
-            state.importView.executedKeys.push(`${activeSource.toLowerCase()}::${pile.key}`);
+          if (finalStatus === "completed") {
+            if (!Array.isArray(state.importView.executedKeys)) state.importView.executedKeys = [];
+            if (!state.importView.executedKeys.includes(pile.key)) state.importView.executedKeys.push(pile.key);
+            if (activeSource && !state.importView.executedKeys.includes(`${activeSource.toLowerCase()}::${pile.key}`)) {
+              state.importView.executedKeys.push(`${activeSource.toLowerCase()}::${pile.key}`);
+            }
           }
-          // Update in-memory stats/imports pile so totals drop right away
           pile.imported = Number(pile.imported || 0) + totalMoved;
           pile.unimported = Math.max(0, Number(pile.unimported || 0) - totalMoved);
-          if (state.importsDoc) {
+          if (state.importsDoc && totalMoved > 0) {
             state.importsDoc.totalImported = Number(state.importsDoc.totalImported || 0) + totalMoved;
             state.importsDoc.totalUnimported = Math.max(0, Number(state.importsDoc.totalUnimported || 0) - totalMoved);
           }
 
-          // Refresh live template pool count & parent view
           catalog.getTemplatePoolStatus().then((pRes) => {
             state.importView.templatePool = pRes;
             if (typeof onImported === "function") onImported(pile.key);
           }).catch(() => {});
           if (typeof onImported === "function") onImported(pile.key);
 
-          // Remove imported pile from active modal queue so Next opens the next unimported event
-          piles.splice(idx, 1);
-
           const msgText =
-            `Imported ${totalMoved} file(s) into ${initRes.eventRelPath} (used ${initRes.usedTemplateName}, ${initRes.remainingTemplates} templates left)` +
-            (totalFailed ? ` · ${totalFailed} failed` : "") +
-            (truncated ? " · capped at 1,500 files" : "");
+            finalStatus === "failed"
+              ? `Folder created (${initRes.eventRelPath}, ${initRes.usedTemplateName}), but 0 / ${driveFileIds.length} files moved (${totalFailed} failed). ${firstError || "See Import → Transfer Log."}`
+              : `Imported ${totalMoved} / ${driveFileIds.length} file(s) into ${initRes.eventRelPath} (used ${initRes.usedTemplateName}, ${initRes.remainingTemplates} templates left)` +
+                (totalFailed ? ` · ${totalFailed} failed (check Transfer Log)` : "") +
+                (truncated ? " · capped at 1,500 files" : "");
           setTransferProgress(100, msgText);
           if (saveMsg) saveMsg.textContent = msgText;
-          showScanNotice(`<span><strong>${esc(msgText)}</strong></span>`, totalFailed ? "warn" : "ok");
+          showScanNotice(`<span><strong>${esc(msgText)}</strong></span>`, finalStatus === "failed" ? "err" : totalFailed ? "warn" : "ok");
 
-          if (idx < piles.length) {
-            setTimeout(() => { if (backdrop.isConnected) renderStep(); }, 900);
-          } else {
-            setTimeout(() => { if (backdrop.isConnected) closeModal(); }, 900);
+          if (finalStatus === "completed") {
+            piles.splice(idx, 1);
+            if (idx < piles.length) {
+              setTimeout(() => { if (backdrop.isConnected) renderStep(); }, 900);
+            } else {
+              setTimeout(() => { if (backdrop.isConnected) closeModal(); }, 900);
+            }
+          } else if (execBtn) {
+            execBtn.disabled = false;
           }
         } catch (err) {
           if (saveMsg) saveMsg.textContent = `Live import failed: ${err.message}`;
@@ -7551,8 +7616,237 @@ document.addEventListener("DOMContentLoaded", () => {
     else await renderDuplicatesInto(body);
   }
 
+  async function renderTransferLogsInto(container) {
+    container.innerHTML = `<p class="muted">Loading transfer logs…</p>`;
+    const logs = await catalog.fetchTransferLogs(80).catch(() => []);
+    state.importView.transferLogs = logs;
+
+    const totalFailedTransfers = logs.filter((l) => l.status === "failed" || l.status === "partial").length;
+    const totalMovedAll = logs.reduce((s, l) => s + Number(l.movedCount || 0), 0);
+    const totalFailedFiles = logs.reduce((s, l) => s + Number(l.failedCount || 0), 0);
+
+    const drawLogs = () => {
+      const rows = (state.importView.transferLogs || [])
+        .map((log) => {
+          const id = String(log.transferId || log.id);
+          const expanded = state.importView.expandedLogIds.has(id);
+          const movedList = Array.isArray(log.movedFiles) ? log.movedFiles : [];
+          const failedList = Array.isArray(log.failedFiles) ? log.failedFiles : [];
+          const detailHtml = expanded
+            ? `<div style="margin-top:0.55rem;padding-top:0.55rem;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:0.55rem;">
+                 ${
+                   failedList.length
+                     ? `<div>
+                          <div style="font-size:0.78rem;font-weight:600;color:var(--err);margin-bottom:0.25rem;">Failed files (${failedList.length})</div>
+                          <div class="table-wrap" style="max-height:220px;overflow:auto;">
+                            <table>
+                              <thead><tr><th>File</th><th>Drive ID</th><th>Error</th></tr></thead>
+                              <tbody>${failedList
+                                .slice(0, 200)
+                                .map((f) => `<tr><td class="mono">${esc(f.name || f.driveFileId)}</td><td class="mono muted" style="font-size:0.7rem;">${esc(f.driveFileId)}</td><td style="font-size:0.76rem;color:var(--err);">${esc(f.error || "Unknown error")}</td></tr>`)
+                                .join("")}</tbody>
+                            </table>
+                          </div>
+                        </div>`
+                     : ""
+                 }
+                 ${
+                   movedList.length
+                     ? `<div>
+                          <div style="font-size:0.78rem;font-weight:600;margin-bottom:0.25rem;">Moved files (${movedList.length})</div>
+                          <div class="mono muted" style="font-size:0.72rem;max-height:140px;overflow:auto;">${movedList.slice(0, 120).map((f) => esc(f.name || f.driveFileId)).join(" · ")}</div>
+                        </div>`
+                     : ""
+                 }
+               </div>`
+            : "";
+
+          return `<div class="item-card" data-log-card="${esc(id)}">
+            <div class="item-row" style="flex-wrap:wrap;gap:0.4rem;">
+              <div class="chip-row" style="align-items:center;flex-wrap:wrap;">
+                ${stateBadge(log.status)}
+                <strong class="mono" style="font-size:0.82rem;">${esc(log.eventRelPath || log.eventFolderId || id)}</strong>
+                ${log.usedTemplateName ? `<span class="badge info">${esc(log.usedTemplateName)}</span>` : ""}
+                <span class="badge muted">${Number(log.movedCount || 0)} moved</span>
+                ${Number(log.failedCount || 0) > 0 ? `<span class="badge err">${Number(log.failedCount || 0)} failed</span>` : ""}
+              </div>
+              <span class="muted" style="font-size:0.74rem;">${esc(formatTimestamp(log.updatedAt || log.startedAt))}</span>
+            </div>
+            ${log.lastError ? `<div style="font-size:0.76rem;color:var(--err);margin-top:0.25rem;">${esc(log.lastError)}</div>` : ""}
+            <div class="chip-row" style="margin-top:0.4rem;flex-wrap:wrap;">
+              <button type="button" class="secondary icon-btn" data-log-toggle="${esc(id)}">${expanded ? "Hide Details" : "Details"}</button>
+              <button type="button" class="secondary icon-btn" data-log-json="${esc(id)}">JSON Log</button>
+              <button type="button" class="secondary icon-btn" data-log-csv="${esc(id)}">CSV Log</button>
+              ${
+                failedList.length > 0 && log.eventFolderId
+                  ? `<button type="button" class="warn-btn icon-btn" data-log-retry="${esc(id)}">Retry Failed (${failedList.length})</button>`
+                  : ""
+              }
+            </div>
+            <div class="hidden" data-log-prog="${esc(id)}" style="margin-top:0.4rem;">
+              <div class="progress-track" style="height:7px;"><div class="progress-fill" data-log-bar="${esc(id)}" style="width:0%;"></div></div>
+              <div class="mono muted" data-log-msg="${esc(id)}" style="font-size:0.72rem;margin-top:0.15rem;"></div>
+            </div>
+            ${detailHtml}
+          </div>`;
+        })
+        .join("");
+
+      container.innerHTML = `
+        <div class="panel" style="margin-bottom:0.75rem;">
+          <div class="item-row" style="flex-wrap:wrap;gap:0.5rem;">
+            <div>
+              <div class="section-heading" style="margin-bottom:0.2rem;">Persistent Transfer &amp; Import Log (ADR-0011)</div>
+              <div class="muted" style="font-size:0.8rem;">
+                ${logs.length} transfer record(s) · <strong>${totalMovedAll.toLocaleString()}</strong> moved ·
+                <strong>${totalFailedFiles.toLocaleString()}</strong> failed (${totalFailedTransfers} needing retry).
+                If moves fail with permission errors, grant <strong>Editor</strong> access to <code>indexer@photo-gc.iam.gserviceaccount.com</code> on <code>raw/</code> (or <code>raw/iCloud</code>, <code>raw/sCloud</code>, <code>raw/S24</code>), then click <strong>Retry Failed</strong>.
+              </div>
+            </div>
+            <div class="chip-row">
+              <button type="button" class="icon-btn" id="btnReconcileImports" title="Scan template-imported event folders (event-001..event-010) and populate their waiting raw/ files into the Transfer Log for 1-click Retry">Reconcile Empty Imports</button>
+              <button type="button" class="secondary icon-btn" id="btnRefreshTransferLogs">Refresh</button>
+            </div>
+          </div>
+          <div id="transferLogActionMsg" class="muted" style="font-size:0.78rem;margin-top:0.35rem;"></div>
+        </div>
+        <div class="list-stack">${rows || `<div class="panel muted">No transfer logs yet. Click <strong>Reconcile Empty Imports</strong> to check previously created template folders (e.g. <code>event-001</code>…<code>event-010</code>).</div>`}</div>`;
+
+      const logById = new Map((state.importView.transferLogs || []).map((l) => [String(l.transferId || l.id), l]));
+      container.querySelector("#btnRefreshTransferLogs")?.addEventListener("click", () => renderTransferLogsInto(container));
+      container.querySelector("#btnReconcileImports")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const msg = document.getElementById("transferLogActionMsg");
+        btn.disabled = true;
+        if (msg) msg.textContent = "Inspecting template-imported folders on Drive & waiting raw/ files…";
+        try {
+          const res = await catalog.reconcileEmptyTemplateImports();
+          if (msg) msg.textContent = `Reconciled ${res.checked || 0} template import(s). Reloading logs…`;
+          await renderTransferLogsInto(container);
+        } catch (err) {
+          if (msg) msg.textContent = `Reconcile failed: ${err.message}`;
+          btn.disabled = false;
+        }
+      });
+      container.querySelectorAll("[data-log-toggle]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const id = b.dataset.logToggle;
+          if (state.importView.expandedLogIds.has(id)) state.importView.expandedLogIds.delete(id);
+          else state.importView.expandedLogIds.add(id);
+          drawLogs();
+        });
+      });
+      container.querySelectorAll("[data-log-json]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const l = logById.get(b.dataset.logJson);
+          if (l) downloadJsonFile(`${l.transferId || "transfer"}.json`, l);
+        });
+      });
+      container.querySelectorAll("[data-log-csv]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const l = logById.get(b.dataset.logCsv);
+          if (l) downloadTextFile(`${l.transferId || "transfer"}.csv`, transferLogToCsv(l), "text/csv;charset=utf-8");
+        });
+      });
+      container.querySelectorAll("[data-log-retry]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const id = b.dataset.logRetry;
+          const log = logById.get(id);
+          if (!log || !log.eventFolderId) return;
+          const ids = (log.failedFiles || []).map((f) => String(f.driveFileId || "")).filter(Boolean);
+          if (!ids.length) return;
+          if (!state.eventCuration.driveEditConfig?.enabled) {
+            showScanNotice(`<span>Turn ON <strong>Drive Edit Mode</strong> in the Events tab first.</span>`, "warn");
+            return;
+          }
+          const ok = window.confirm(`Retry moving ${ids.length} failed file(s) into ${log.eventRelPath}?`);
+          if (!ok) return;
+          b.disabled = true;
+          const pWrap = container.querySelector(`[data-log-prog="${CSS.escape(id)}"]`);
+          const pBar = container.querySelector(`[data-log-bar="${CSS.escape(id)}"]`);
+          const pMsg = container.querySelector(`[data-log-msg="${CSS.escape(id)}"]`);
+          if (pWrap) pWrap.classList.remove("hidden");
+
+          const retryId = `retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          let moved = 0;
+          let failed = 0;
+          const stillFailed = [];
+          const CHUNK = 30;
+          try {
+            await catalog.createOrUpdateTransferLog(retryId, {
+              type: "retry_import",
+              status: "in_progress",
+              parentTransferId: id,
+              eventFolderId: log.eventFolderId,
+              eventRelPath: log.eventRelPath,
+              source: log.source || "all",
+              dateKey: log.dateKey || "",
+              requestedCount: ids.length,
+              movedCount: 0,
+              failedCount: 0,
+              movedFiles: [],
+              failedFiles: [],
+              actor: auth.currentUser?.email || null,
+              startedAt: new Date().toISOString(),
+            });
+            for (let i = 0; i < ids.length; i += CHUNK) {
+              const slice = ids.slice(i, i + CHUNK);
+              if (pBar) pBar.style.width = `${Math.max(4, Math.round((i / ids.length) * 100))}%`;
+              if (pMsg) pMsg.textContent = `Retrying ${i + 1}–${Math.min(i + slice.length, ids.length)} / ${ids.length} (${moved} moved, ${failed} failed)…`;
+              const res = await catalog.moveFilesToEventFolder({
+                eventFolderId: log.eventFolderId,
+                eventRelPath: log.eventRelPath,
+                driveFileIds: slice,
+                transferId: retryId,
+              });
+              moved += Number(res.movedCount || 0);
+              failed += Number(res.failedCount || 0);
+              if (Array.isArray(res.failedFiles)) stillFailed.push(...res.failedFiles);
+            }
+            const nextStatus = failed && !moved ? "failed" : failed ? "partial" : "completed";
+            await catalog.createOrUpdateTransferLog(retryId, {
+              status: nextStatus,
+              lastError: stillFailed[0]?.error || null,
+            });
+            await catalog.createOrUpdateTransferLog(id, {
+              status: nextStatus,
+              movedCount: Number(log.movedCount || 0) + moved,
+              failedCount: failed,
+              failedFiles: stillFailed.slice(0, 500),
+              lastError: stillFailed[0]?.error || null,
+            });
+            if (pBar) pBar.style.width = "100%";
+            if (pMsg) pMsg.textContent = `Retry finished: ${moved} moved, ${failed} still failed.`;
+            state.folders = [];
+            setTimeout(() => renderTransferLogsInto(container), 700);
+          } catch (err) {
+            if (pMsg) pMsg.textContent = `Retry error: ${err.message}`;
+            b.disabled = false;
+          }
+        });
+      });
+    };
+
+    drawLogs();
+  }
+
   async function renderImportTab() {
-    await renderImportHelperInto(viewContent);
+    const sub = state.importView.subTab || "piles";
+    viewContent.innerHTML = `
+      <div class="subtabs" role="tablist" aria-label="Import sections">
+        <button class="subtab-btn ${sub === "piles" ? "active" : ""}" type="button" data-import-subtab="piles">Import Piles</button>
+        <button class="subtab-btn ${sub === "logs" ? "active" : ""}" type="button" data-import-subtab="logs">Transfer Log</button>
+      </div>
+      <div id="importTabBody"></div>`;
+    viewContent.querySelectorAll("[data-import-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.importView.subTab = btn.dataset.importSubtab;
+        renderImportTab();
+      });
+    });
+    const body = document.getElementById("importTabBody");
+    if (sub === "logs") await renderTransferLogsInto(body);
+    else await renderImportHelperInto(body);
   }
 
   // --- Tab 4: Exports (ADR-0009 Selective Cloud Export Subset & Burst Collapsing) ---
@@ -9344,6 +9638,21 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
       </div>
 
       <div class="panel">
+        <div class="section-heading">SQLite Catalog Snapshot (<code>library/data/catalog.sqlite</code> — ADR-0011)</div>
+        <p class="muted" style="font-size:0.82rem;margin-bottom:0.55rem;">
+          Single-writer read-only SQLite snapshot (~35–55 MB for 187k files / 108.8k unique SHA-256) with 32-byte binary hashes, <code>dhash</code> perceptual similarity bands (for catching WhatsApp / Viber downscaled copies &amp; stripped-GPS re-encodes), and permanent <code>decisions</code> / <code>transfers</code> history.
+        </p>
+        <div class="chip-row" style="margin-bottom:0.5rem;">
+          <button type="button" class="secondary icon-btn" id="btnCheckSqliteStatus">Check Drive Snapshot</button>
+          <span id="sqliteStatusText" class="muted" style="font-size:0.78rem;">Not checked yet</span>
+        </div>
+        <pre class="json-box" style="font-size:0.72rem;"># 1. Compute 64-bit dHash from existing WebP thumbs (0 Drive downloads)
+GOOGLE_APPLICATION_CREDENTIALS=./service-account.json node functions/compute_dhash.js --out dhash.jsonl
+# 2. Build clean snapshot + similarity summary + upload to library/data/catalog.sqlite
+PYTHONPATH=src .venv/bin/python scripts/build_catalog_sqlite.py --service-account service-account.json --dhash-file dhash.jsonl --analyze --upload</pre>
+      </div>
+
+      <div class="panel">
         <div class="section-heading">Restore / Import Curation Snapshot</div>
         <p class="muted" style="font-size:0.82rem;margin-bottom:0.65rem;">
           Restores tombstones, burst stacks, and file curation (matching by <code>driveFileId</code> first, then exact <code>sha256</code> even if files were moved or re-indexed).
@@ -9372,6 +9681,25 @@ PYTHONPATH=src .venv/bin/python -m photo_gc export-manifest --profile icloud --o
       } finally {
         btn.disabled = false;
         btn.textContent = "Download Curation & Tombstones (.json)";
+      }
+    });
+
+    document.getElementById("btnCheckSqliteStatus")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const out = document.getElementById("sqliteStatusText");
+      btn.disabled = true;
+      if (out) out.textContent = "Checking library/data/catalog.sqlite on Google Drive…";
+      try {
+        const res = await catalog.getSqliteCatalogStatus();
+        if (out) {
+          out.textContent = res.found
+            ? `Found (${formatBytes(res.sizeBytes)}) · updated ${formatTimestamp(res.modifiedTime)} · ${res.canEdit ? "SA can overwrite ✓" : "SA read-only ✗"} · id: ${res.fileId}`
+            : `Not found: ${res.reason || "missing"}`;
+        }
+      } catch (err) {
+        if (out) out.textContent = `Check failed: ${err.message}`;
+      } finally {
+        btn.disabled = false;
       }
     });
 

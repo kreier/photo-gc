@@ -15,3 +15,4 @@ This directory contains the Architecture Decision Records for `photo-gc`.
 | [0008](0008-canonical-archive-quarantine-and-tombstone-ledger.md) | Multi-Zone Canonical Archive, DS216+II Sync, Quarantine, and Deletion Tombstone Ledger | Accepted |
 | [0009](0009-burst-stacks-curation-and-cloud-photo-export.md) | Burst Stacks, Curation Picks, and Selective Export to iCloud & Google Photos | Accepted |
 | [0010](0010-event-folders-readme-frontmatter-and-visibility-tiers.md) | Event Folder Naming, `README.md` Frontmatter, `catalog.json` & Visibility Tiers | Accepted |
+| [0011](0011-sqlite-catalog-snapshot-and-similarity-hashing.md) | Local SQLite Catalog Snapshot, Append-Only Transfer/Change Log & Perceptual Similarity Hashing | Accepted |

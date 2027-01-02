@@ -36,6 +36,12 @@ const DEFAULT_EXCLUDE_PATTERNS = [
   "_templates/**",
   "library/_template/**",
   "library/_templates/**",
+  "library/data/**",
+  "*.sqlite",
+  "*.sqlite3",
+  "*.sqlite-wal",
+  "*.sqlite-shm",
+  "changes.jsonl",
 ];
 
 const VALID_ROOT_ROLES = new Set(["canonical", "staging", "quarantine"]);

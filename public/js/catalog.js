@@ -15,7 +15,7 @@ import {
   formatTimestamp,
   parseTagList,
   swapDuplicateOperationPayload,
-} from "./curation.js?v=1.5.14";
+} from "./curation.js?v=1.6.0";
 
 const SAFE_OP_TYPES = new Set([
   "move",
@@ -759,6 +759,8 @@ export class CatalogClient {
     source = "",
     dateKey = "",
     planId = "",
+    transferId = "",
+    expectedTotal = 0,
     meta = {},
   } = {}) {
     if (!this.functions) {
@@ -773,6 +775,8 @@ export class CatalogClient {
       source,
       dateKey,
       planId,
+      transferId,
+      expectedTotal,
       meta,
     });
     return res && res.data ? res.data : {};
@@ -783,12 +787,50 @@ export class CatalogClient {
     eventRelPath,
     driveFileIds = [],
     planId = "",
+    transferId = "",
   } = {}) {
     if (!this.functions) {
       throw new Error("Firebase Functions SDK is not loaded.");
     }
     const fn = this.functions.httpsCallable("moveFilesToEventFolder", { timeout: 180000 });
-    const res = await fn({ eventFolderId, eventRelPath, driveFileIds, planId });
+    const res = await fn({ eventFolderId, eventRelPath, driveFileIds, planId, transferId });
+    return res && res.data ? res.data : {};
+  }
+
+  async createOrUpdateTransferLog(transferId, fields = {}) {
+    const now = new Date().toISOString();
+    await this.db
+      .collection("transferLogs")
+      .doc(String(transferId))
+      .set({ ...fields, transferId: String(transferId), updatedAt: now }, { merge: true });
+    this._recordWrites(1);
+  }
+
+  async fetchTransferLogs(limitCount = 50) {
+    const snap = await this.db
+      .collection("transferLogs")
+      .orderBy("updatedAt", "desc")
+      .limit(limitCount)
+      .get();
+    this._recordReads(snap.size);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+
+  async reconcileEmptyTemplateImports() {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("reconcileEmptyTemplateImports", { timeout: 180000 });
+    const res = await fn({});
+    return res && res.data ? res.data : {};
+  }
+
+  async getSqliteCatalogStatus() {
+    if (!this.functions) {
+      throw new Error("Firebase Functions SDK is not loaded.");
+    }
+    const fn = this.functions.httpsCallable("getSqliteCatalogStatus", { timeout: 60000 });
+    const res = await fn({});
     return res && res.data ? res.data : {};
   }
 
